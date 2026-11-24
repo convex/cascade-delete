@@ -1,0 +1,320 @@
+import {
+  createFunctionHandle,
+  type FunctionReference,
+  type GenericDataModel,
+  type GenericMutationCtx,
+  type GenericQueryCtx,
+  type GenericSchema,
+  type RegisteredMutation,
+  type SchemaDefinition,
+  type TableNamesInDataModel,
+  type DocumentByName,
+  type IndexNames,
+  type NamedTableInfo,
+  type IndexRangeBuilder,
+  type IndexRange,
+} from "convex/server";
+import { ConvexError, v, type GenericId, type Infer } from "convex/values";
+import type { ComponentApi } from "../component/_generated/component.js";
+import {
+  vTarget,
+  type BlockedBy,
+  type Counts,
+  type Status,
+  type Target,
+} from "../component/shared.js";
+import {
+  resolvePlan,
+  type CascadeRules,
+  type DataModelOf,
+  type Plan,
+} from "./rules.js";
+import { recordOps, rootBlocker, walk, type Budget, type StackEntry } from "./walk.js";
+
+export type { CascadeRules, OnDelete, RuleSpec } from "./rules.js";
+export type { BlockedBy, Status } from "../component/shared.js";
+
+/** Small deletes finish inside this budget, atomically with the caller. */
+const INLINE_BUDGET: Budget = { writes: 128, reads: 2048, ranges: 256 };
+/** How many of a job's stack frames one step loads. */
+const MAX_FRAMES = 64;
+
+const vStepArgs = {
+  jobId: v.optional(v.string()),
+  gen: v.optional(v.number()),
+  start: v.optional(
+    v.object({
+      target: vTarget,
+      stepHandle: v.string(),
+      metadata: v.optional(v.any()),
+    }),
+  ),
+};
+
+const vStepResult = v.object({
+  status: v.union(v.literal("done"), v.literal("running"), v.literal("skipped")),
+  jobId: v.optional(v.string()),
+  deleted: v.number(),
+  nulled: v.number(),
+});
+
+type StepArgs = { jobId?: string; gen?: number; start?: { target: Target; stepHandle: string; metadata?: any } };
+export type DeleteResult = Infer<typeof vStepResult>;
+
+/** The data a restrict error carries. */
+export type RestrictedError = { kind: "restricted" } & BlockedBy;
+
+/** True if `e` is the error a delete throws when a restrict rule stops it. */
+export function isRestrictedError(e: unknown): e is ConvexError<RestrictedError> {
+  return e instanceof ConvexError && (e.data as any)?.kind === "restricted";
+}
+
+function restrictedError(b: BlockedBy) {
+  return new ConvexError<RestrictedError>({ kind: "restricted", ...b });
+}
+
+function budgetFor(batchSize: number): Budget {
+  return {
+    writes: batchSize,
+    reads: Math.max(64, batchSize * 16),
+    ranges: Math.max(16, batchSize * 2),
+  };
+}
+
+function dedupKey(target: Target) {
+  return target.kind === "row"
+    ? `row:${target.id}`
+    : `range:${target.table}:${target.index}`;
+}
+
+type StepMutation = RegisteredMutation<"internal", StepArgs, Promise<DeleteResult>>;
+// Loose on purpose: the exact type would be circular (cascade.ts exports both
+// the step and the client that references it).
+type StepRef = FunctionReference<"mutation", "internal", any, any>;
+type RunMutationCtx = Pick<GenericMutationCtx<GenericDataModel>, "runMutation" | "runQuery">;
+type RunQueryCtx = Pick<GenericQueryCtx<GenericDataModel>, "runQuery">;
+
+/**
+ * Declares ON DELETE for every `v.id` field in the schema, once.
+ *
+ * ```ts
+ * // convex/cascade.ts
+ * const rules = defineCascade(components.cascade, schema, {
+ *   channels: { workspaceId: "cascade" },
+ *   messages: { channelId: "cascade", authorId: "setNull" },
+ *   invoices: { workspaceId: "restrict" },
+ * });
+ * export const step = rules.step(internalMutation);
+ * export const cascade = rules.client(internal.cascade.step);
+ * ```
+ *
+ * Every `v.id` field needs a rule (`"noAction"` to opt out), and each one
+ * that acts needs an index starting with the field. Both are checked here,
+ * when the module loads.
+ */
+export function defineCascade<S extends SchemaDefinition<GenericSchema, boolean>>(
+  component: ComponentApi,
+  schema: S,
+  rules: CascadeRules<DataModelOf<S>>,
+) {
+  const plan = resolvePlan(schema, rules as any);
+  return {
+    /**
+     * The mutation that does the deleting, built with your own
+     * `internalMutation` so triggers (convex-helpers `Triggers`, aggregates)
+     * see every delete. Export it from the same file as `rules.client`.
+     */
+    step(internalMutation: (def: any) => any): StepMutation {
+      return internalMutation({
+        args: vStepArgs,
+        returns: vStepResult,
+        handler: (ctx: GenericMutationCtx<GenericDataModel>, args: StepArgs) =>
+          runStep(ctx, component, plan, args),
+      });
+    },
+    /** What the rest of your code calls: delete, deleteRange, status... */
+    client(step: StepRef) {
+      return new Cascade<DataModelOf<S>>(component, step);
+    },
+  };
+}
+
+async function runStep(
+  ctx: GenericMutationCtx<GenericDataModel>,
+  component: ComponentApi,
+  plan: Plan,
+  args: StepArgs,
+): Promise<DeleteResult> {
+  if (args.start) {
+    const { target, stepHandle, metadata } = args.start;
+    const key = dedupKey(target);
+    const existing = await ctx.runQuery(component.jobs.active, { dedupKey: key });
+    if (existing) return { status: "running", jobId: existing, deleted: 0, nulled: 0 };
+
+    const stack: StackEntry[] = [];
+    const counts: Counts = { deleted: 0, nulled: 0, byTable: {} };
+    if (target.kind === "row") {
+      const doc = await ctx.db.get(target.table as any, target.id as any);
+      if (!doc) return { status: "skipped", deleted: 0, nulled: 0 };
+      const blockedBy = await rootBlocker(ctx.db, plan, target.table, target.id);
+      if (blockedBy) throw restrictedError(blockedBy);
+      // Root first: the row the app deleted goes now; what's under it follows.
+      await ctx.db.delete(target.table as any, target.id as any);
+      counts.deleted = 1;
+      counts.byTable[target.table] = 1;
+      if (plan.into.has(target.table)) {
+        stack.push({ frame: { kind: "row", table: target.table, id: target.id, root: true } });
+      }
+    } else {
+      stack.push({ frame: { ...target } });
+    }
+
+    const r = await walk(ctx.db, plan, stack, INLINE_BUDGET, { hasMoreBelow: false });
+    // In the first transaction a restrict anywhere rolls the whole delete back.
+    if (r.blockedBy) throw restrictedError(r.blockedBy);
+    const total = {
+      deleted: counts.deleted + r.counts.deleted,
+      nulled: r.counts.nulled,
+      byTable: { ...r.counts.byTable },
+    };
+    for (const [t, n] of Object.entries(counts.byTable)) {
+      total.byTable[t] = (total.byTable[t] ?? 0) + n;
+    }
+    if (r.stack.length === 0) {
+      return { status: "done", deleted: total.deleted, nulled: total.nulled };
+    }
+    const jobId = await ctx.runMutation(component.jobs.start, {
+      target,
+      dedupKey: key,
+      stepHandle,
+      frames: r.stack.map((e) => e.frame),
+      counts: total,
+      metadata,
+    });
+    return { status: "running", jobId, deleted: total.deleted, nulled: total.nulled };
+  }
+
+  if (args.jobId === undefined || args.gen === undefined) {
+    throw new Error("cascade step needs { jobId, gen } or { start }");
+  }
+  const job = await ctx.runQuery(component.jobs.load, {
+    jobId: args.jobId,
+    gen: args.gen,
+    maxFrames: MAX_FRAMES,
+  });
+  if (!job) return { status: "skipped", deleted: 0, nulled: 0 };
+  const stack: StackEntry[] = job.frames.map((f) => ({ frame: f.frame, frameId: f.frameId }));
+  const r = await walk(ctx.db, plan, stack, budgetFor(job.batchSize), {
+    hasMoreBelow: job.hasMoreBelow,
+  });
+  const state = await ctx.runMutation(component.jobs.commit, {
+    jobId: args.jobId,
+    gen: args.gen,
+    popped: r.popped,
+    pushed: r.stack.filter((e) => !e.frameId).map((e) => e.frame),
+    counts: r.counts,
+    blockedBy: r.blockedBy,
+  });
+  return {
+    status: state === "done" ? "done" : "running",
+    jobId: args.jobId,
+    deleted: r.counts.deleted,
+    nulled: r.counts.nulled,
+  };
+}
+
+type RangeBuilder<DM extends GenericDataModel, T extends TableNamesInDataModel<DM>, I extends IndexNames<NamedTableInfo<DM, T>>> = (
+  q: IndexRangeBuilder<DocumentByName<DM, T>, NamedTableInfo<DM, T>["indexes"][I]>,
+) => IndexRange;
+
+/** The app-facing client. Get one from `defineCascade(...).client(...)`. */
+export class Cascade<DM extends GenericDataModel> {
+  constructor(
+    private component: ComponentApi,
+    private step: StepRef,
+  ) {}
+
+  /**
+   * Deletes a row and applies every ON DELETE rule under it. The row itself
+   * goes at once. Small trees finish in this transaction (`status: "done"`);
+   * bigger ones carry on in the background (`status: "running"`, with a
+   * `jobId` for `status`). Throws a restricted error (see
+   * `isRestrictedError`) if a restrict rule stops it, rolling it all back.
+   * `"skipped"` means the row was already gone.
+   */
+  async delete<T extends TableNamesInDataModel<DM>>(
+    ctx: RunMutationCtx,
+    table: T,
+    id: GenericId<T>,
+    opts?: { metadata?: unknown },
+  ): Promise<DeleteResult> {
+    return await ctx.runMutation(this.step, {
+      start: {
+        target: { kind: "row", table, id },
+        stepHandle: await createFunctionHandle(this.step),
+        metadata: opts?.metadata,
+      },
+    });
+  }
+
+  /**
+   * Deletes every row in an index range, with ON DELETE rules applied to each,
+   * in batches. For TTL clean-up, call it from a cron:
+   *
+   * ```ts
+   * await cascade.deleteRange(ctx, "events", "by_createdAt",
+   *   (q) => q.lt("createdAt", Date.now() - 30 * DAY));
+   * ```
+   *
+   * While a sweep of the same table and index is running, another call
+   * just returns that job.
+   */
+  async deleteRange<
+    T extends TableNamesInDataModel<DM>,
+    I extends IndexNames<NamedTableInfo<DM, T>>,
+  >(
+    ctx: RunMutationCtx,
+    table: T,
+    index: I,
+    range: RangeBuilder<DM, T, I>,
+    opts?: { metadata?: unknown },
+  ): Promise<DeleteResult> {
+    return await ctx.runMutation(this.step, {
+      start: {
+        target: { kind: "range", table, index: index as string, ops: recordOps(range as any) },
+        stepHandle: await createFunctionHandle(this.step),
+        metadata: opts?.metadata,
+      },
+    });
+  }
+
+  /** A job's state and counts. Call it from your own query, after your auth checks. */
+  async status(ctx: RunQueryCtx, jobId: string): Promise<Status | null> {
+    return await ctx.runQuery(this.component.jobs.status, { jobId });
+  }
+
+  /** The latest delete job for a row, if there was one. */
+  async statusFor(ctx: RunQueryCtx, id: string): Promise<Status | null> {
+    return await ctx.runQuery(this.component.jobs.statusFor, { dedupKey: `row:${id}` });
+  }
+
+  /** True while a background delete started from this row is unfinished. */
+  async isDeleting(ctx: RunQueryCtx, id: string): Promise<boolean> {
+    return (await ctx.runQuery(this.component.jobs.active, { dedupKey: `row:${id}` })) !== null;
+  }
+
+  /** Recent jobs, newest first, for an admin page. */
+  async list(ctx: RunQueryCtx, opts?: { state?: Status["state"]; limit?: number }) {
+    return await ctx.runQuery(this.component.jobs.list, opts ?? {});
+  }
+
+  /** Stops a job. What's deleted stays deleted. */
+  async cancel(ctx: RunMutationCtx, jobId: string) {
+    await ctx.runMutation(this.component.jobs.cancel, { jobId });
+  }
+
+  /** Carries on a blocked or failed job from where it stopped. */
+  async retry(ctx: RunMutationCtx, jobId: string) {
+    await ctx.runMutation(this.component.jobs.retry, { jobId });
+  }
+}

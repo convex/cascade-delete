@@ -1,0 +1,277 @@
+# @convex-dev/cascade: design (draft v0.1)
+
+The name is a working one. This component gives Convex apps `ON DELETE` for
+`v.id` references (`cascade`, `setNull`, `restrict`), and it works on parents of
+any size. A delete runs in small batches across transactions, picks up where it
+left off after a failure, and shows progress the app can display. The same
+machinery deletes everything in an index range, for TTL clean-up.
+
+Why: when agents port open-source Postgres and Rails apps to Convex, this is the
+4th biggest ask on the Convex Port scorecard (87 asks from 6 of 15 ports). Without it,
+apps hand-code cascades with unbounded `.collect()`, which breaks once a parent
+has thousands of children, or they write one-off `take(N)` loops that reschedule
+themselves. The Convex guidelines will name this component, so the API has to be
+hard for an agent to misuse.
+
+This draft merges three independent designs: mine, Fable 5.2's and Gemini 4
+Neon's (24 Nov 2026, from the same brief). Where they disagreed, the choice and
+the reason are noted. Root order was settled with Mike (see below).
+
+## What exists and why it isn't enough
+
+- `@sholajegede/convex-cascading-deletes` 0.1.2: an action that calls app
+  callbacks one row at a time. The README says it batches through the scheduler,
+  but the code doesn't. There's no atomicity, no resume, and no setNull or restrict.
+- `@00akshatsinha00/convex-cascading-delete` 0.1.0: its "batched" mode
+  `.collect()`s the whole tree in one mutation and stores every id in one job
+  doc, so it fails at the size it exists for. It has a nice progress hook.
+- convex-ents: does scheduled, paginated cascades, but only if you adopt its
+  whole schema layer.
+- convex-helpers Triggers: same transaction only.
+
+## App-facing API
+
+```ts
+// convex/cascade.ts
+import { defineCascade } from "@convex-dev/cascade";
+import schema from "./schema";
+import { components, internal } from "./_generated/api";
+import { internalMutation } from "./functions"; // the app's trigger-wrapped builder
+
+const rules = defineCascade(schema, {
+  channels:  { workspaceId: "cascade" },
+  messages:  { channelId: "cascade", authorId: "setNull" },
+  reactions: { messageId: "cascade" },
+  invoices:  { workspaceId: "restrict" },
+  auditLogs: { actorId: "noAction" },        // explicit opt-out
+});
+
+export const step = rules.step(internalMutation);
+export const cascade = rules.client(components.cascade, internal.cascade.step);
+```
+
+- **Every `v.id` field needs a rule** (Fable). The keys are typed from the data
+  model, so a missing one is a type error and a throw when the module loads.
+  This is what fixes "the agent forgot ON DELETE". `noAction` is the explicit
+  way out.
+- **Nested `{ table: { field: action } }` rather than `"table.field"` strings**
+  (Neon): it autocompletes better and leaves room for
+  `{ action: "cascade", index: "by_author_date" }`.
+- **Checks when the module loads**, each with an error that says how to fix it:
+  - the child table has an index whose first field is the field, and the error
+    prints the exact `.index(...)` line to add;
+  - a `setNull` field accepts `null` (patched to null) or is `v.optional`
+    (field removed);
+  - arrays of ids are rejected, with a pointer to join tables;
+  - a `cascade` path that leads into a `restrict` throws unless it is marked
+    `{ action: "restrict", allowPartialBlock: true }` (Neon). Otherwise an agent
+    copying a Postgres schema won't realise a big delete can stop half-way.
+- **`step` is built from `rules`, not from the client**, so the types aren't
+  circular (`cascade` → `internal.cascade.step` → `cascade`). Fable spotted this;
+  it mirrors `migrations.runner(internal.migrations.x)`. It still needs a compile
+  check.
+
+```ts
+// delete a row, from any mutation
+await cascade.delete(ctx, "workspaces", id);
+// → { status: "done", deleted, nulled }
+// | { status: "running", jobId, deleted, nulled }
+// throws ConvexError({ kind: "restricted", table, id, by }) if restrict blocks it
+
+// TTL, from a mutation the app's crons.ts calls
+await cascade.deleteRange(ctx, "events", "by_createdAt",
+  (q) => q.lt("createdAt", Date.now() - 30 * DAY));
+
+// progress, inside the app's own query so it does its own auth
+cascade.status(ctx, idOrJobId)
+// → null | { state, deleted, nulled, byTable, blockedBy?, error? }
+cascade.isDeleting(ctx, id)
+cascade.cancel(ctx, jobId); cascade.retry(ctx, jobId)
+```
+
+- `deleteRange` runs the builder against a recording proxy (`eq/gt/gte/lt/lte`),
+  stores the bounds as data and replays them on every step (Fable). Only one
+  sweep can run per table and index, so an overlapping cron call does nothing.
+- There is no total or percentage, because counting up front would need the
+  unbounded read we're avoiding.
+
+## Component
+
+Tables:
+
+- `jobs`: `kind` (row or range), the root or the range bounds, `dedupKey`,
+  `state` (running, blocked, failed, canceled or done), `gen`, `batchSize`,
+  `failures`, `stepHandle`, `blockedBy`, `error`, `metadata`.
+- `frames`: `jobId`, `seq`, `{ table, id }`, indexed `by_job_seq`. Each pending
+  frame is its own row, not an array in the job doc, so a deep chain can't hit
+  the 1 MiB or 8,192-element limits (Neon). It also means progress subscribers
+  don't re-download the stack.
+- `progress`: the counters, kept apart from `jobs` so `isDeleting` subscribers
+  don't re-run on every batch (Fable).
+
+Steps run through a Workpool nested in the component (both reviewers, and I
+agree). A scheduled mutation that dies on a limit is not retried, and its
+try/catch never runs, so a self-rescheduling chain would sit in "running"
+forever. Workpool's `onComplete` fires even then. It halves `batchSize`, backs
+off and retries; after 5 failures in a row the job is marked `failed` with the
+error. On success the batch size grows back slowly, which also copes with big
+documents and expensive triggers. A `gen` token stops two chains running for
+one job.
+
+## One step
+
+The step always runs as the app's `step` mutation, so every write goes through
+the app's trigger-wrapped `ctx.db`.
+
+1. Load the job and up to 16 top frames. Exit if the job isn't `running` or
+   `gen` doesn't match.
+2. Work the top frame while the budget lasts. The defaults are 128 writes,
+   about 4 MiB read and about 2k range reads, and the budget shrinks on failure.
+   For each relation pointing at the frame's table:
+   - `restrict`: `first()`. A hit stops the job as blocked.
+   - `setNull`: `take(n)` and patch.
+   - `cascade` into a **leaf table** (nothing points at it): `take(n)` and
+     delete directly. No frames are pushed, so 200k messages cost no frames.
+   - `cascade` into a **non-leaf table**: `take(min(16, n))` and push a frame
+     for each row.
+3. When every relation of a frame reads empty, the frame is finished: delete its
+   row (the root's row is already gone, see root order) and pop it.
+4. `commitStep` adds to the counters, pops and pushes frames, and marks the job
+   done when no frames are left. All of this is in the same transaction as the
+   app deletes.
+
+**No cursors.** Every row a step handles is either deleted or patched out of
+`withIndex(field, eq(parentId))`, so "the first K rows" is always the work that
+remains and resume costs nothing. All three designs agreed on this. Fable's
+extra point: the transaction that deletes a parent has read every child range
+as empty, so OCC guarantees no concurrent insert is left orphaned. A design with
+cursors can't give that.
+
+**Inline first step.** `cascade.delete` runs the first step with a small budget
+through `ctx.runMutation(step)`. That gives small and large deletes the same
+code path and the same triggers, and a caught restrict rolls back only the
+sub-transaction (Fable). If it finishes, no job row is written. If not, the job
+is created and enqueued in the caller's transaction.
+
+## Hard cases
+
+- **Restrict:** checked at every row before anything under it is touched, not
+  just at the root (both reviewers). A hit inside the inline first step throws,
+  and everything rolls back as in Postgres. A hit later puts the job in
+  `blocked`, naming the row and its blocker, with nothing undone; `retry`
+  continues once it's cleared. Treat `blocked` as an ordinary state, and the
+  load-time path check makes it opt-in.
+- **Inserts under a parent being deleted:** later steps sweep them up. An app
+  that keeps inserting keeps the job alive, so it should check `isDeleting`.
+- **Diamonds:** whichever path reaches a row first deletes it, and the other
+  range no longer contains it.
+- **Cycles** (self-referencing folders, A ↔ B): see root order. If a step writes
+  nothing and goes no deeper three times in a row, the job fails with "no
+  progress".
+- **Overlapping deletes:** a second delete of the same root returns the
+  existing job. Nested roots both run and both tolerate rows that have already
+  gone.
+- **Triggers:** they fire on every write because the step uses the app's
+  builder. A trigger that does `(await ctx.db.get(parentId))!` will break
+  whenever a parent goes before its children. The docs will say to guard it.
+- **Cancel:** sets the state and bumps `gen`. Rows already deleted stay deleted.
+
+## Left out of v0.1
+
+- arrays of ids and unions of id types;
+- skipping blocked rows in a sweep (that needs cursors);
+- fan-out across parallel workers within one job;
+- totals and ETAs;
+- undo and soft delete;
+- `_storage` clean-up and per-relation hooks (triggers cover them);
+- automatic crons;
+- a guard that makes a raw `ctx.db.delete(parent)` throw, and a lint rule for
+  the same (good v0.2 candidates).
+
+## Root order (decided 24 Nov 2026: root first, the rest post-order)
+
+The row the user deleted goes in the first transaction, and everything under it
+is walked post-order (a row is deleted once everything pointing at it is gone).
+
+- It matches what a user and a Postgres port expect: the thing they deleted is
+  gone at once, and apps that check `db.get(parentId)` before inserting refuse
+  new children for free.
+- Below the root, every row that's deleted has had its child ranges read as
+  empty in the same transaction, so OCC guarantees nothing under it is left
+  orphaned, and a blocked job leaves the remaining subtree intact.
+- Only the root's direct children ever point at a missing row, and only while
+  the job runs. Triggers on those tables must not assume the parent exists.
+- Cycles below the root: a row already on the current path counts as cleared,
+  so A ↔ B can't deadlock (Fable).
+
+Rejected: root last (Fable; the workspace stays visible for minutes unless the
+app checks `isDeleting`) and every row on reach (Neon; leaves loose rows at
+every level and a blocked job leaves children pointing at nothing).
+
+## Risks
+
+1. **Restrict isn't Postgres's default.** Postgres's default is NO ACTION, so
+   ports will write `restrict` everywhere, and big deletes will end `blocked`
+   half-way. The load-time path check and the exhaustive rule (which makes
+   `noAction` a deliberate choice) are the guard; watch what agents actually
+   write.
+2. **Budget blindness.** A mutation can't measure its own read cost or a
+   trigger's, so pacing relies on Workpool catching failures and halving the
+   batch size. Heavy triggers will waste a few failed steps before the size
+   settles.
+3. **Raw `ctx.db.delete` still skips everything.** Until the v0.2 guard or lint
+   rule lands, the guidelines have to say "delete through `cascade.delete`".
+
+## Still to verify before building
+
+- that `ctx.runMutation` from a mutation runs as a sub-transaction that rolls
+  back when its throw is caught;
+- that a Workpool nested in a component can run an app function handle (Fable
+  checked that `enqueue` accepts `function://` strings);
+- that the `rules.step` / `rules.client` split compiles without circular types;
+- the per-transaction index-range read limit.
+
+## Decided while building (2026-11-24)
+
+The prototype is in `src/` with an example app in `example/convex`. There are
+22 tests (`npm test`), and a run on a local backend deleted a workspace with
+7,412 rows under it in 46 steps (about 7 s) with trigger-kept counts right.
+
+- **Types:** `CascadeRules<DataModel>` makes every `v.id` field to a single
+  app table a required key, and only allows `setNull` where the field can be
+  null or missing. `rules.client(internal.cascade.step)` in the same file as
+  `export const step` compiles, but only because the client takes the step as a
+  loose `FunctionReference<"mutation", "internal", any, any>`. The exact type was
+  circular and came out as `unknown`.
+- **The inline step runs as `ctx.runMutation(step, { start })`**, so the first
+  batch uses the app's builder too. It does up to 128 writes. A restrict
+  anywhere in it throws `ConvexError({ kind: "restricted", ... })` and rolls
+  everything back.
+- **Background steps** are queued by a Workpool nested in the component
+  (`maxParallelism` 4), which accepts the app's function handle. `onComplete`
+  grows the batch size by 1.5× after a success, up to 256 writes. A failure
+  halves it and backs off 1 s, 2 s, 4 s and so on. Five failures in a row mark
+  the job `failed` with the error. Tested with a trigger that throws on one row:
+  everything before that row is deleted in smaller batches, the job fails, and
+  `retry` finishes it once the row is fixed.
+- **Per-step budget:** writes = batch size, reads = 16× that (64 at least),
+  index ranges = 2× that (16 at least).
+- **Non-leaf children are pushed 16 at a time**, as frames. Children in leaf
+  tables are deleted straight from the range, so 200k messages under a channel
+  cost no frames. A step loads at most 64 frames and stops when it has finished
+  the ones it loaded.
+- **The job doc doesn't change on every step.** The seq for a new frame comes
+  from the current top frame, not a counter on the job, so `isDeleting`
+  subscribers only re-run when the state changes.
+- **The state moves** are listed in one place, `transitions` in
+  `src/component/shared.ts`. The component isn't on the state machines library
+  because it's a Convex repo and that library is private.
+
+Not done yet:
+
+- cleaning up finished jobs, frames and progress rows (a component cron);
+- the "no progress" guard Fable suggested (fail after 3 steps with no writes);
+- a React hook, an admin page and a demo;
+- a guard or lint rule against a raw `ctx.db.delete` on a table that has rules;
+- testing against the hosted cloud with a bigger tree (100k+ rows), and with real
+  convex-helpers Triggers rather than the example's stand-in.

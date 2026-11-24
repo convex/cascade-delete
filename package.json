@@ -1,0 +1,68 @@
+{
+  "name": "@convex-dev/cascade",
+  "description": "ON DELETE for Convex: cascade, setNull and restrict on v.id references, for parents of any size, plus batched delete-by-index-range for TTL clean-up.",
+  "version": "0.0.1",
+  "license": "Apache-2.0",
+  "private": true,
+  "keywords": ["convex", "component", "cascade", "delete", "foreign key", "on delete", "ttl"],
+  "type": "module",
+  "scripts": {
+    "dev": "convex dev --start 'npm run dev:build'",
+    "dev:build": "chokidar 'tsconfig*.json' 'src/**/*.ts' -i '**/*.test.ts' -c 'npm run build:codegen' --initial",
+    "predev": "convex init && npm run build:codegen",
+    "build": "tsc --project ./tsconfig.build.json",
+    "build:codegen": "npx convex codegen --component-dir ./src/component && npm run build",
+    "build:clean": "rm -rf dist *.tsbuildinfo && npm run build:codegen",
+    "typecheck": "tsc --noEmit && tsc -p example/convex",
+    "lint": "eslint .",
+    "test": "vitest run --typecheck",
+    "test:watch": "vitest --typecheck --clearScreen false",
+    "prepare": "npm run build"
+  },
+  "files": ["dist", "src", "!src/**/*.test.ts", "CHANGELOG.md"],
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./test": "./src/test.ts",
+    "./_generated/component.js": {
+      "types": "./dist/component/_generated/component.d.ts"
+    },
+    "./_generated/component": {
+      "types": "./dist/component/_generated/component.d.ts"
+    },
+    "./convex.config.js": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    },
+    "./convex.config": {
+      "types": "./dist/component/convex.config.d.ts",
+      "default": "./dist/component/convex.config.js"
+    }
+  },
+  "peerDependencies": {
+    "convex": "^1.44.0"
+  },
+  "dependencies": {
+    "@convex-dev/workpool": "^0.5.0"
+  },
+  "devDependencies": {
+    "@convex-dev/eslint-plugin": "^5.0.0",
+    "@edge-runtime/vm": "^5.0.0",
+    "@eslint/js": "9.39.5",
+    "@types/node": "^24.13.3",
+    "chokidar-cli": "3.0.0",
+    "convex": "^1.51.0",
+    "convex-test": "0.0.75",
+    "eslint": "9.39.5",
+    "globals": "^17.9.0",
+    "prettier": "3.9.6",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "typescript-eslint": "8.66.0",
+    "vitest": "4.1.11"
+  },
+  "types": "./dist/client/index.d.ts",
+  "module": "./dist/client/index.js"
+}
