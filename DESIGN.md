@@ -282,3 +282,7 @@ Not done yet:
   and wiring real convex-helpers Triggers in the example;
 - a React hook, an admin page and a demo;
 - testing against the hosted cloud with a bigger tree (100k+ rows).
+- before publishing: drop `"private": true` and the "not published" line in the
+  README, and maybe run a held-out eval (new table names, self-referencing ids,
+  nested `restrict`, a 30+ table schema, a trigger that pushes a batch over the
+  write limit).
