@@ -10,19 +10,19 @@ import { triggers } from "./triggers";
  * App mutation builders with both real convex-helpers Triggers and the
  * `@convex-dev/cascade` direct-delete guard.
  *
- * Notice the order: `cascade.wrapDB` wraps outside `triggers.wrapDB`.
- * - Calling `ctx.db.delete(...)` on a protected parent table throws immediately
- *   before any triggers run, pointing you to `cascade.delete(...)`.
- * - Calling `ctx.db.delete(...)` on a leaf table runs normally and fires triggers.
- * - Even if a guarded `internalMutation` is passed to `rules.step(...)`,
- *   `cascade` unwraps its own guard while keeping `triggers.wrapDB` active.
+ * Wrapping `triggers.wrapDB` outside `cascade.wrapDB` ensures:
+ * - Direct `ctx.db.delete(...)` on a protected parent table throws
+ *   `DirectDeleteError` in both app mutations AND trigger handlers.
+ * - Leaf tables (like `reactions`) delete normally and fire triggers.
+ * - `cascade.step` authorizes each of its own deletes one at a time (consuming
+ *   the token before triggers drain), so triggers still run and stay guarded.
  */
 export const mutation = customMutation(
   rawMutation,
-  customCtx((ctx) => cascade.wrapDB(triggers.wrapDB(ctx))),
+  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
 );
 
 export const internalMutation = customMutation(
   rawInternalMutation,
-  customCtx((ctx) => cascade.wrapDB(triggers.wrapDB(ctx))),
+  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
 );

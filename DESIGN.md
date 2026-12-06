@@ -278,14 +278,16 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   `cascade.wrapDB` (and `rules.wrapDB`) wraps `ctx.db` with a Proxy that throws
   `DirectDeleteError` on both 1-arg and 2-arg `ctx.db.delete(...)` calls against
   any table with active ON DELETE rules, while allowing leaf tables and
-  `"noAction"` targets. `cascade.step` unwraps a non-enumerable bypass symbol so
-  it passes through the guard while keeping `convex-helpers` `Triggers` active
-  underneath (and detects the wrong wrapper order with a clear setup error).
+  `"noAction"` targets. Wrapping `triggers.wrapDB(cascade.wrapDB(ctx))` guards
+  both app mutations AND deletes inside trigger handlers: `cascade.step` uses a
+  per-context single-use authorization token (consumed before triggers drain),
+  so triggers still run and remain guarded even during a cascade step.
   `example/convex/` now uses real `convex-helpers` `Triggers` (`triggers.ts` →
   `cascade.ts` → `functions.ts`, acyclic). `@convex-dev/cascade/eslint` ships a
   `no-direct-delete` rule that auto-discovers protected tables from `schema.ts`
-  and `defineCascade(...)`, and `llms.txt` ships copy-paste agent instructions
-  in the npm package.
+  and `defineCascade(...)` (and errors loudly instead of silently disabling
+  itself if discovery is incomplete), and `llms.txt` ships copy-paste agent
+  instructions in the npm package.
 
 Not done yet:
 

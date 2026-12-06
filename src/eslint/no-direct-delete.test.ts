@@ -1,9 +1,12 @@
 // @vitest-environment node
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
 import { Linter } from "eslint";
 import tseslint from "typescript-eslint";
 import cascadePlugin, {
+  analyzeProtectedTables,
   computeProtectedTables,
   discoverProtectedTables,
 } from "./index.js";
@@ -41,8 +44,66 @@ describe("discoverProtectedTables", () => {
         auditOnly: { targetId: { action: "noAction" } },
       });
     `;
-    const tables = computeProtectedTables(schemaSource, cascadeSource);
-    expect([...tables].sort()).toEqual(["users", "workspaces"]);
+    const analysis = analyzeProtectedTables(schemaSource, cascadeSource);
+    expect(analysis.status).toBe("ok");
+    expect(analysis.reasons).toEqual([]);
+    expect([...analysis.tables].sort()).toEqual(["users", "workspaces"]);
+  });
+
+  test("handles variable tables, shorthand schema props, rules variables, and satisfies/as assertions", () => {
+    // 1. Table defined in a local variable and passed by shorthand
+    const schemaWithVar = `
+      const channels = defineTable({ workspaceId: v.id("workspaces") }).index("by_ws", ["workspaceId"]);
+      const messagesTable = defineTable(v.object({ channelId: v.id("channels") }));
+      export default defineSchema({
+        workspaces: defineTable({ name: v.string() }),
+        channels,
+        messages: messagesTable,
+      });
+    `;
+    // 2. Rules held in a typed variable with satisfies
+    const cascadeWithVar = `
+      const r: CascadeRules<DataModel> = {
+        channels: { workspaceId: "cascade" },
+        messages: { channelId: "cascade" as const },
+      } satisfies Record<string, unknown>;
+      export const rules = defineCascade(components.cascade, schema, r);
+    `;
+    const a1 = analyzeProtectedTables(schemaWithVar, cascadeWithVar);
+    expect(a1.status).toBe("ok");
+    expect([...a1.tables].sort()).toEqual(["channels", "workspaces"]);
+
+    // 3. Inline rules object with `satisfies Foo`
+    const cascadeWithSatisfies = `
+      export const rules = defineCascade(components.cascade, schema, {
+        channels: { workspaceId: "cascade" },
+        messages: { channelId: "noAction" },
+      } satisfies Foo);
+    `;
+    const a2 = analyzeProtectedTables(schemaWithVar, cascadeWithSatisfies);
+    expect(a2.status).toBe("ok");
+    expect([...a2.tables].sort()).toEqual(["workspaces"]);
+    expect([...computeProtectedTables(schemaWithVar, cascadeWithSatisfies)]).toEqual([
+      "workspaces",
+    ]);
+  });
+
+  test("marks discovery incomplete with reasons when schema or rules use unresolved external/spread syntax", () => {
+    const schemaWithSpread = `
+      export default defineSchema({
+        workspaces: defineTable({ name: v.string() }),
+        ...importedTables,
+      });
+    `;
+    const cascadeWithImport = `
+      import { myRules } from "./rules";
+      export const rules = defineCascade(components.cascade, schema, myRules);
+    `;
+    const analysis = analyzeProtectedTables(schemaWithSpread, cascadeWithImport);
+    expect(analysis.status).toBe("incomplete");
+    expect(analysis.reasons.length).toBeGreaterThanOrEqual(2);
+    expect(analysis.reasons.some((r) => r.includes("...importedTables"))).toBe(true);
+    expect(analysis.reasons.some((r) => r.includes("myRules"))).toBe(true);
   });
 
   test("auto-discovers protected tables from example/convex", () => {
@@ -104,6 +165,54 @@ describe("@convex-dev/cascade/eslint no-direct-delete", () => {
       "convex/workspaces.ts",
     );
     expect(good).toHaveLength(0);
+  });
+
+  test("reports discovery-incomplete instead of silently disabling when rules cannot be resolved", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cascade-eslint-test-"));
+    try {
+      const convexDir = path.join(tmpDir, "convex");
+      fs.mkdirSync(convexDir);
+      fs.writeFileSync(
+        path.join(convexDir, "schema.ts"),
+        `export default defineSchema({ workspaces: defineTable({ name: v.string() }) });`,
+      );
+      fs.writeFileSync(
+        path.join(convexDir, "cascade.ts"),
+        `import { externalRules } from "./external";
+         export const rules = defineCascade(components.cascade, schema, externalRules);`,
+      );
+
+      const linter = new Linter({ configType: "flat", cwd: tmpDir });
+      const config = [
+        {
+          files: ["**/*.ts"],
+          languageOptions: { parser: tseslint.parser },
+        },
+        ...(cascadePlugin.configs.recommended as any),
+      ];
+
+      const onDelete = linter.verify(
+        `export async function remove(ctx: any, id: any) {
+          await ctx.db.delete("workspaces", id);
+        }`,
+        config as any,
+        path.join(convexDir, "workspaces.ts"),
+      );
+      expect(onDelete).toHaveLength(1);
+      expect(onDelete[0].message).toContain("Could not auto-discover all protected tables");
+      expect(onDelete[0].message).toContain("externalRules");
+
+      const onCascade = linter.verify(
+        `import { externalRules } from "./external";
+         export const rules = defineCascade(components.cascade, schema, externalRules);`,
+        config as any,
+        path.join(convexDir, "cascade.ts"),
+      );
+      expect(onCascade).toHaveLength(1);
+      expect(onCascade[0].message).toContain("Could not auto-discover all protected tables");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   test("auto-discovers tables and catches 1-arg ctx.db.delete(id) with type-aware linting", () => {

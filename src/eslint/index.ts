@@ -1,4 +1,10 @@
-import { discoverProtectedTables } from "./discover.js";
+import {
+  analyzeProtectedTables,
+  computeProtectedTables,
+  discoverProtectedTables,
+  discoverProtectedTablesDetailed,
+  type DiscoveryResult,
+} from "./discover.js";
 
 export type NoDirectDeleteOptions = {
   /**
@@ -115,6 +121,8 @@ export const noDirectDelete = {
     messages: {
       "no-direct-delete":
         'Direct ctx.db.delete() on "{{table}}" bypasses @convex-dev/cascade ON DELETE rules. Use cascade.delete(ctx, "{{table}}", id) instead.',
+      "discovery-incomplete":
+        'Could not auto-discover all protected tables ({{reason}}). Pass explicit { tables: [...] } to "@convex-dev/cascade/no-direct-delete" so direct deletes cannot go unchecked.',
     },
     schema: [
       {
@@ -136,15 +144,20 @@ export const noDirectDelete = {
     if (filename.includes("_generated")) return {};
 
     const options: NoDirectDeleteOptions = context.options?.[0] ?? {};
-    const protectedTables: Set<string> = options.tables
-      ? new Set(options.tables)
-      : discoverProtectedTables(filename, {
+    const discovery: DiscoveryResult = options.tables
+      ? { status: "ok", tables: new Set(options.tables), reasons: [] }
+      : discoverProtectedTablesDetailed(filename, {
           schemaFile: options.schemaFile,
           cascadeFile: options.cascadeFile,
           cwd: context.cwd,
         });
 
-    if (protectedTables.size === 0) return {};
+    if (discovery.status === "none") return {};
+    if (discovery.status === "ok" && discovery.tables.size === 0) return {};
+
+    const protectedTables = discovery.tables;
+    const incompleteReason =
+      discovery.status === "incomplete" ? discovery.reasons.join("; ") : null;
 
     const services = context.sourceCode?.parserServices ?? context.parserServices;
     const checker = services?.program?.getTypeChecker?.();
@@ -153,6 +166,20 @@ export const noDirectDelete = {
 
     return {
       CallExpression(node: any) {
+        // Surface incomplete discovery directly on `defineCascade(...)` too.
+        if (
+          incompleteReason &&
+          node.callee?.type === "Identifier" &&
+          node.callee.name === "defineCascade"
+        ) {
+          context.report({
+            node,
+            messageId: "discovery-incomplete",
+            data: { reason: incompleteReason },
+          });
+          return;
+        }
+
         if (
           node.callee?.type !== "MemberExpression" ||
           node.callee.computed ||
@@ -212,6 +239,15 @@ export const noDirectDelete = {
             return;
           }
         }
+
+        // Never quietly pass a direct delete when auto-discovery was incomplete.
+        if (incompleteReason) {
+          context.report({
+            node,
+            messageId: "discovery-incomplete",
+            data: { reason: incompleteReason },
+          });
+        }
       },
     };
   },
@@ -249,5 +285,11 @@ const plugin = {
   recommended: createRecommendedConfig,
 };
 
-export { computeProtectedTables, discoverProtectedTables } from "./discover.js";
+export {
+  analyzeProtectedTables,
+  computeProtectedTables,
+  discoverProtectedTables,
+  discoverProtectedTablesDetailed,
+  type DiscoveryResult,
+};
 export default plugin;

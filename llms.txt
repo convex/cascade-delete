@@ -65,7 +65,7 @@ export const internalMutation = customMutation(
 
 ### Setup WITH `convex-helpers` `Triggers` (acyclic layout)
 
-Keep `triggers` in `convex/triggers.ts` so `cascade.ts` and `functions.ts` do not form an import cycle. ALWAYS wrap `cascade.wrapDB` **outside** `triggers.wrapDB`:
+Keep `triggers` in `convex/triggers.ts` so `cascade.ts` and `functions.ts` do not form an import cycle. Wrap `triggers.wrapDB` **outside** `cascade.wrapDB` (`triggers.wrapDB(cascade.wrapDB(ctx))`) so deletes executed inside trigger handlers are guarded too:
 
 ```ts
 // convex/triggers.ts
@@ -85,14 +85,14 @@ import { internalMutation as rawInternalMutation } from "./_generated/server";
 import schema from "./schema";
 import { triggers } from "./triggers";
 
-const triggeredInternalMutation = customMutation(
-  rawInternalMutation,
-  customCtx(triggers.wrapDB),
-);
-
 const rules = defineCascade(components.cascade, schema, { /* ... */ });
 
-export const step = rules.step(triggeredInternalMutation);
+const stepInternalMutation = customMutation(
+  rawInternalMutation,
+  customCtx((ctx) => triggers.wrapDB(rules.wrapDB(ctx))),
+);
+
+export const step = rules.step(stepInternalMutation);
 export const cascade = rules.client(internal.cascade.step);
 ```
 
@@ -108,11 +108,11 @@ import { triggers } from "./triggers";
 
 export const mutation = customMutation(
   rawMutation,
-  customCtx((ctx) => cascade.wrapDB(triggers.wrapDB(ctx))),
+  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
 );
 export const internalMutation = customMutation(
   rawInternalMutation,
-  customCtx((ctx) => cascade.wrapDB(triggers.wrapDB(ctx))),
+  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
 );
 ```
 

@@ -1,5 +1,5 @@
 import { Triggers } from "convex-helpers/server/triggers";
-import type { DataModel, TableNames } from "./_generated/dataModel";
+import type { DataModel, Id, TableNames } from "./_generated/dataModel";
 import type { MutationCtx } from "./_generated/server";
 
 const TRACKED_TABLES: ReadonlyArray<Exclude<TableNames, "rowCounts">> = [
@@ -51,6 +51,24 @@ for (const table of TRACKED_TABLES) {
           const count = (heavyDeletesByTx.get(ctx.innerDb) ?? 0) + 1;
           heavyDeletesByTx.set(ctx.innerDb, count);
           if (count > 2) throw new Error("batch too large for heavy rows");
+        }
+      }
+      // Test hook: a trigger that mistakenly tries to bypass cascade by
+      // calling ctx.db.delete("workspaces", ...) when a user is deleted.
+      if (table === "users") {
+        const userDoc = change.oldDoc as { name?: string; workspaceId: Id<"workspaces"> };
+        if (userDoc.name === "rogue-trigger") {
+          // eslint-disable-next-line @convex-dev/cascade/no-direct-delete -- intentionally testing runtime guard inside triggers
+          await ctx.db.delete("workspaces", userDoc.workspaceId);
+        }
+      }
+      // Test hook: a trigger on a leaf table (reactions) that tries to bypass
+      // cascade by directly deleting the message it pointed at.
+      if (table === "reactions") {
+        const reactionDoc = change.oldDoc as { emoji?: string; messageId: Id<"messages"> };
+        if (reactionDoc.emoji === "rogue") {
+          // eslint-disable-next-line @convex-dev/cascade/no-direct-delete -- intentionally testing runtime guard inside triggers
+          await ctx.db.delete("messages", reactionDoc.messageId);
         }
       }
       await bumpRowCount(ctx, table, -1);

@@ -5,11 +5,6 @@ import { internalMutation as rawInternalMutation } from "./_generated/server";
 import schema from "./schema";
 import { triggers } from "./triggers";
 
-const triggeredInternalMutation = customMutation(
-  rawInternalMutation,
-  customCtx(triggers.wrapDB),
-);
-
 export const rules = defineCascade(components.cascade, schema, {
   users: { workspaceId: "cascade" },
   channels: { workspaceId: "cascade" },
@@ -21,5 +16,10 @@ export const rules = defineCascade(components.cascade, schema, {
   events: { userId: "cascade" },
 });
 
-export const step = rules.step(triggeredInternalMutation);
+const stepInternalMutation = customMutation(
+  rawInternalMutation,
+  customCtx((ctx) => triggers.wrapDB(rules.wrapDB(ctx))),
+);
+
+export const step = rules.step(stepInternalMutation);
 export const cascade = rules.client(internal.cascade.step);

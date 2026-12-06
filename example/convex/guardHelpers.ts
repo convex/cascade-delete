@@ -29,7 +29,7 @@ export const deleteLeafReaction = mutation({
   },
 });
 
-/** Proves `rules.step(guardedInternalMutation)` unwraps `cascade.wrapDB` while keeping `Triggers` active. */
+/** Proves `rules.step(guardedInternalMutation)` works with `triggers.wrapDB(cascade.wrapDB(ctx))`. */
 export const guardedStep = rules.step(internalMutation);
 const guardedClient = rules.client(internal.guardHelpers.guardedStep);
 
@@ -38,15 +38,15 @@ export const removeViaGuardedStep = mutation({
   handler: async (ctx, { id }) => await guardedClient.delete(ctx, "workspaces", id),
 });
 
-/** Intentionally wrong wrapper order (`triggers` outside `cascade`) to verify the helpful error. */
-const wrongOrderInternalMutation = customMutation(
+/** Proves `cascade.wrapDB(triggers.wrapDB(ctx))` (reverse order) also works cleanly for `cascade.step`. */
+const outerGuardInternalMutation = customMutation(
   rawInternalMutation,
-  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
+  customCtx((ctx) => cascade.wrapDB(triggers.wrapDB(ctx))),
 );
-export const wrongOrderStep = rules.step(wrongOrderInternalMutation);
-const wrongOrderClient = rules.client(internal.guardHelpers.wrongOrderStep);
+export const outerGuardStep = rules.step(outerGuardInternalMutation);
+const outerGuardClient = rules.client(internal.guardHelpers.outerGuardStep);
 
-export const removeViaWrongOrderStep = mutation({
+export const removeViaOuterGuardStep = mutation({
   args: { id: v.id("workspaces") },
-  handler: async (ctx, { id }) => await wrongOrderClient.delete(ctx, "workspaces", id),
+  handler: async (ctx, { id }) => await outerGuardClient.delete(ctx, "workspaces", id),
 });

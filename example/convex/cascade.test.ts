@@ -631,7 +631,7 @@ describe("direct-delete guard (cascade.wrapDB)", () => {
     expect((await rowCounts(t)).reactions).toBe(1);
   });
 
-  test("cascade.step unwraps cascade.wrapDB while still firing convex-helpers Triggers", async () => {
+  test("cascade.step works with triggers.wrapDB(cascade.wrapDB(ctx)) and keeps Triggers firing", async () => {
     const t = initConvexTest();
     const a = await t.mutation(internal.seed.workspace, {
       name: "through-guarded-step",
@@ -648,16 +648,54 @@ describe("direct-delete guard (cascade.wrapDB)", () => {
     for (const table of TABLES) expect(tracked[table] ?? 0).toBe(actual[table]);
   });
 
-  test("throws a clear setup error if triggers.wrapDB is placed outside cascade.wrapDB", async () => {
+  test("cascade.step also works with cascade.wrapDB(triggers.wrapDB(ctx))", async () => {
     const t = initConvexTest();
     const a = await t.mutation(internal.seed.workspace, {
-      name: "wrong-order",
+      name: "outer-guard",
       users: 1,
-      channels: 0,
-      messagesPerChannel: 0,
+      channels: 1,
+      messagesPerChannel: 2,
     });
+    const r = await t.mutation(api.guardHelpers.removeViaOuterGuardStep, { id: a.workspaceId });
+    expect(r.status).toBe("done");
+    await settle(t);
+    expect((await counts(t)).workspaces).toBe(0);
+    expect((await rowCounts(t)).messages).toBe(0);
+  });
+
+  test("blocks direct ctx.db.delete inside a trigger handler during an app mutation", async () => {
+    const t = initConvexTest();
+    const a = await t.mutation(internal.seed.workspace, {
+      name: "trigger-guard-app",
+      users: 1,
+      channels: 1,
+      messagesPerChannel: 1,
+    });
+    const [msg] = await t.run((ctx) => ctx.db.query("messages").collect());
+    const rogueReaction = await t.run((ctx) =>
+      ctx.db.insert("reactions", { emoji: "rogue", messageId: msg._id, userId: a.userIds[0] }),
+    );
+    const before = await counts(t);
     await expect(
-      t.mutation(api.guardHelpers.removeViaWrongOrderStep, { id: a.workspaceId }),
-    ).rejects.toThrow(/Wrap cascade\.wrapDB outside triggers\.wrapDB/);
+      t.mutation(api.guardHelpers.deleteLeafReaction, { id: rogueReaction }),
+    ).rejects.toThrow(/Cannot call ctx\.db\.delete\(\) directly on "messages".*cascade\.delete/);
+    expect(await counts(t)).toEqual(before);
+  });
+
+  test("blocks direct ctx.db.delete inside a trigger handler fired during cascade.step", async () => {
+    const t = initConvexTest();
+    const a = await t.mutation(internal.seed.workspace, {
+      name: "trigger-guard-step",
+      users: 1,
+      channels: 1,
+      messagesPerChannel: 1,
+    });
+    await t.run((ctx) => ctx.db.patch("users", a.userIds[0], { name: "rogue-trigger" }));
+    const before = await counts(t);
+    await expect(
+      t.mutation(api.workspaces.remove, { id: a.workspaceId }),
+    ).rejects.toThrow(/Cannot call ctx\.db\.delete\(\) directly on "workspaces".*cascade\.delete/);
+    // Inline step rolled back completely.
+    expect(await counts(t)).toEqual(before);
   });
 });

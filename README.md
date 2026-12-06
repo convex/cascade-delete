@@ -111,14 +111,15 @@ import {
 import { cascade } from "./cascade";
 import { triggers } from "./triggers"; // optional convex-helpers Triggers
 
-// Always wrap cascade.wrapDB outside triggers.wrapDB:
+// Wrap triggers.wrapDB outside cascade.wrapDB so deletes inside trigger
+// handlers are guarded too:
 export const mutation = customMutation(
   rawMutation,
-  customCtx((ctx) => cascade.wrapDB(triggers.wrapDB(ctx))),
+  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
 );
 export const internalMutation = customMutation(
   rawInternalMutation,
-  customCtx((ctx) => cascade.wrapDB(triggers.wrapDB(ctx))),
+  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
 );
 ```
 

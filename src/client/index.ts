@@ -27,7 +27,7 @@ import {
 import {
   DirectDeleteError,
   isDirectDeleteError,
-  unwrapCascadeDB,
+  stepDBFor,
   wrapDBWithGuard,
   type ProtectedRelationSummary,
 } from "./guard.js";
@@ -136,8 +136,9 @@ export function defineCascade<S extends SchemaDefinition<GenericSchema, boolean>
     /**
      * Wraps `ctx.db` so direct `ctx.db.delete(...)` calls on protected parent
      * tables throw a `DirectDeleteError` pointing to `cascade.delete(...)`.
-     * Plug into `customMutation` (outside `triggers.wrapDB` when using
-     * `convex-helpers` Triggers).
+     * When using `convex-helpers` `Triggers`, wrap `triggers.wrapDB` outside
+     * `cascade.wrapDB` (`triggers.wrapDB(cascade.wrapDB(ctx))`) so deletes
+     * inside trigger handlers are guarded too.
      */
     wrapDB<C extends { db: GenericDatabaseWriter<DataModelOf<S>> }>(ctx: C): C {
       return wrapDBWithGuard(ctx, plan);
@@ -168,95 +169,85 @@ async function runStep(
   plan: Plan,
   args: StepArgs,
 ): Promise<DeleteResult> {
-  const db = unwrapCascadeDB(ctx.db);
-  try {
-    if (args.start) {
-      const { target, stepHandle, metadata } = args.start;
-      const key = dedupKey(target);
-      const existing = await ctx.runQuery(component.jobs.active, { dedupKey: key });
-      if (existing) return { status: "running", jobId: existing, deleted: 0, nulled: 0 };
+  const db = stepDBFor(ctx);
+  if (args.start) {
+    const { target, stepHandle, metadata } = args.start;
+    const key = dedupKey(target);
+    const existing = await ctx.runQuery(component.jobs.active, { dedupKey: key });
+    if (existing) return { status: "running", jobId: existing, deleted: 0, nulled: 0 };
 
-      const stack: StackEntry[] = [];
-      const counts: Counts = { deleted: 0, nulled: 0, byTable: {} };
-      if (target.kind === "row") {
-        const doc = await db.get(target.table as any, target.id as any);
-        if (!doc) return { status: "skipped", deleted: 0, nulled: 0 };
-        const blockedBy = await rootBlocker(db, plan, target.table, target.id);
-        if (blockedBy) throw restrictedError(blockedBy);
-        // Root first: the row the app deleted goes now; what's under it follows.
-        await db.delete(target.table as any, target.id as any);
-        counts.deleted = 1;
-        counts.byTable[target.table] = 1;
-        if (plan.into.has(target.table)) {
-          stack.push({ frame: { kind: "row", table: target.table, id: target.id, root: true } });
-        }
-      } else {
-        stack.push({ frame: { ...target } });
+    const stack: StackEntry[] = [];
+    const counts: Counts = { deleted: 0, nulled: 0, byTable: {} };
+    if (target.kind === "row") {
+      const doc = await db.get(target.table as any, target.id as any);
+      if (!doc) return { status: "skipped", deleted: 0, nulled: 0 };
+      const blockedBy = await rootBlocker(db, plan, target.table, target.id);
+      if (blockedBy) throw restrictedError(blockedBy);
+      // Root first: the row the app deleted goes now; what's under it follows.
+      await db.delete(target.table as any, target.id as any);
+      counts.deleted = 1;
+      counts.byTable[target.table] = 1;
+      if (plan.into.has(target.table)) {
+        stack.push({ frame: { kind: "row", table: target.table, id: target.id, root: true } });
       }
-
-      const r = await walk(db, plan, stack, inlineBudgetFor(plan.maxRelations), {
-        hasMoreBelow: false,
-      });
-      // In the first transaction a restrict anywhere rolls the whole delete back.
-      if (r.blockedBy) throw restrictedError(r.blockedBy);
-      const total = {
-        deleted: counts.deleted + r.counts.deleted,
-        nulled: r.counts.nulled,
-        byTable: { ...r.counts.byTable },
-      };
-      for (const [t, n] of Object.entries(counts.byTable)) {
-        total.byTable[t] = (total.byTable[t] ?? 0) + n;
-      }
-      if (r.stack.length === 0) {
-        return { status: "done", deleted: total.deleted, nulled: total.nulled };
-      }
-      const jobId = await ctx.runMutation(component.jobs.start, {
-        target,
-        dedupKey: key,
-        stepHandle,
-        frames: r.stack.map((e) => e.frame),
-        counts: total,
-        metadata,
-      });
-      return { status: "running", jobId, deleted: total.deleted, nulled: total.nulled };
+    } else {
+      stack.push({ frame: { ...target } });
     }
 
-    if (args.jobId === undefined || args.gen === undefined) {
-      throw new Error("cascade step needs { jobId, gen } or { start }");
-    }
-    const job = await ctx.runQuery(component.jobs.load, {
-      jobId: args.jobId,
-      gen: args.gen,
-      maxFrames: MAX_FRAMES,
+    const r = await walk(db, plan, stack, inlineBudgetFor(plan.maxRelations), {
+      hasMoreBelow: false,
     });
-    if (!job) return { status: "skipped", deleted: 0, nulled: 0 };
-    const stack: StackEntry[] = job.frames.map((f) => ({ frame: f.frame, frameId: f.frameId }));
-    const r = await walk(db, plan, stack, budgetFor(job.batchSize, plan.maxRelations), {
-      hasMoreBelow: job.hasMoreBelow,
-    });
-    const state = await ctx.runMutation(component.jobs.commit, {
-      jobId: args.jobId,
-      gen: args.gen,
-      popped: r.popped,
-      pushed: r.stack.filter((e) => !e.frameId).map((e) => e.frame),
-      counts: r.counts,
-      blockedBy: r.blockedBy,
-    });
-    return {
-      status: state === "done" ? "done" : "running",
-      jobId: args.jobId,
-      deleted: r.counts.deleted,
+    // In the first transaction a restrict anywhere rolls the whole delete back.
+    if (r.blockedBy) throw restrictedError(r.blockedBy);
+    const total = {
+      deleted: counts.deleted + r.counts.deleted,
       nulled: r.counts.nulled,
+      byTable: { ...r.counts.byTable },
     };
-  } catch (err) {
-    if (isDirectDeleteError(err)) {
-      throw new Error(
-        `cascade.step's internalMutation blocked its own delete on "${err.table}". Wrap cascade.wrapDB outside triggers.wrapDB — e.g. cascade.wrapDB(triggers.wrapDB(ctx)) — or pass an unguarded trigger-wrapped internalMutation to rules.step().`,
-        { cause: err },
-      );
+    for (const [t, n] of Object.entries(counts.byTable)) {
+      total.byTable[t] = (total.byTable[t] ?? 0) + n;
     }
-    throw err;
+    if (r.stack.length === 0) {
+      return { status: "done", deleted: total.deleted, nulled: total.nulled };
+    }
+    const jobId = await ctx.runMutation(component.jobs.start, {
+      target,
+      dedupKey: key,
+      stepHandle,
+      frames: r.stack.map((e) => e.frame),
+      counts: total,
+      metadata,
+    });
+    return { status: "running", jobId, deleted: total.deleted, nulled: total.nulled };
   }
+
+  if (args.jobId === undefined || args.gen === undefined) {
+    throw new Error("cascade step needs { jobId, gen } or { start }");
+  }
+  const job = await ctx.runQuery(component.jobs.load, {
+    jobId: args.jobId,
+    gen: args.gen,
+    maxFrames: MAX_FRAMES,
+  });
+  if (!job) return { status: "skipped", deleted: 0, nulled: 0 };
+  const stack: StackEntry[] = job.frames.map((f) => ({ frame: f.frame, frameId: f.frameId }));
+  const r = await walk(db, plan, stack, budgetFor(job.batchSize, plan.maxRelations), {
+    hasMoreBelow: job.hasMoreBelow,
+  });
+  const state = await ctx.runMutation(component.jobs.commit, {
+    jobId: args.jobId,
+    gen: args.gen,
+    popped: r.popped,
+    pushed: r.stack.filter((e) => !e.frameId).map((e) => e.frame),
+    counts: r.counts,
+    blockedBy: r.blockedBy,
+  });
+  return {
+    status: state === "done" ? "done" : "running",
+    jobId: args.jobId,
+    deleted: r.counts.deleted,
+    nulled: r.counts.nulled,
+  };
 }
 
 type RangeBuilder<DM extends GenericDataModel, T extends TableNamesInDataModel<DM>, I extends IndexNames<NamedTableInfo<DM, T>>> = (
