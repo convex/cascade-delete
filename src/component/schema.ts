@@ -14,6 +14,8 @@ export default defineSchema({
     stepHandle: v.string(),
     batchSize: v.number(),
     failures: v.number(),
+    /** Consecutive steps with no writes, popped frames, or fresh pushed frames. */
+    noProgress: v.optional(v.number()),
     blockedBy: v.optional(vBlockedBy),
     error: v.optional(v.string()),
     metadata: v.optional(v.any()),
@@ -21,14 +23,18 @@ export default defineSchema({
     finishedAt: v.optional(v.number()),
   })
     .index("by_dedupKey", ["dedupKey"])
-    .index("by_state", ["state"]),
+    .index("by_state_finishedAt", ["state", "finishedAt"]),
 
   /** The job's stack, one row per entry, top = highest seq. */
   frames: defineTable({
     jobId: v.id("jobs"),
     seq: v.number(),
     frame: vFrame,
-  }).index("by_job_seq", ["jobId", "seq"]),
+    /** `table:id` for row frames, used to detect deep cycles on commit. */
+    rowKey: v.optional(v.string()),
+  })
+    .index("by_job_seq", ["jobId", "seq"])
+    .index("by_job_rowKey", ["jobId", "rowKey"]),
 
   /** Counters, kept apart from jobs so status readers don't re-run on them. */
   progress: defineTable({

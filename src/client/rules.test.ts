@@ -105,6 +105,21 @@ describe("resolvePlan", () => {
     );
     expect(problems({ ...ok, ghosts: {} })).toContain(`"ghosts" has rules`);
   });
+
+  test("tracks maxRelations across wide schemas", () => {
+    const tables: Record<string, any> = {
+      users: defineTable({ name: v.string() }),
+    };
+    const wideRules: Record<string, Record<string, "cascade">> = {};
+    for (let i = 0; i < 20; i++) {
+      tables[`child_${i}`] = defineTable({ userId: v.id("users") }).index("by_userId", [
+        "userId",
+      ]);
+      wideRules[`child_${i}`] = { userId: "cascade" };
+    }
+    const plan = resolvePlan(defineSchema(tables), wideRules);
+    expect(plan.maxRelations).toBe(20);
+  });
 });
 
 describe("types", () => {

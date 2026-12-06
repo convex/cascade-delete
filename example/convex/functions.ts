@@ -10,6 +10,7 @@ import {
  * the counts wrong, which is why the cascade step is built with it.
  */
 function counted(ctx: MutationCtx): MutationCtx {
+  let heavyDeletes = 0;
   const bump = async (table: string, by: number) => {
     if (table === "rowCounts") return;
     const row = await ctx.db
@@ -26,9 +27,13 @@ function counted(ctx: MutationCtx): MutationCtx {
     return id;
   }) as any;
   db.delete = (async (table: any, id?: any) => {
-    // Test hook: a trigger that fails, to show how a job handles errors.
-    if (table === "messages" && (await ctx.db.get("messages", id))?.body === "explode") {
-      throw new Error("trigger failed");
+    // Test hooks for failure and adaptive batch shrinking.
+    if (table === "messages") {
+      const body = (await ctx.db.get("messages", id))?.body;
+      if (body === "explode") throw new Error("trigger failed");
+      if (body === "heavy" && ++heavyDeletes > 2) {
+        throw new Error("batch too large for heavy rows");
+      }
     }
     await ctx.db.delete(table, id);
     await bump(table, -1);

@@ -250,16 +250,24 @@ The prototype is in `src/` with an example app in `example/convex`. There are
 - **Background steps** are queued by a Workpool nested in the component
   (`maxParallelism` 4), which accepts the app's function handle. `onComplete`
   grows the batch size by 1.5× after a success, up to 256 writes. A failure
-  halves it and backs off 1 s, 2 s, 4 s and so on. Five failures in a row mark
-  the job `failed` with the error. Tested with a trigger that throws on one row:
-  everything before that row is deleted in smaller batches, the job fails, and
-  `retry` finishes it once the row is fixed.
+  quarters it (`256 → 64 → 16 → 4 → 1`) and backs off up to 16 s. Five failures
+  in a row mark the job `failed` with the error, never giving up before trying
+  batch size 1. Tested with heavy rows that fail above 2 deletes per mutation
+  (shrinks to 1 and finishes) and with a trigger that throws on one row (fails,
+  then `retry` finishes once fixed).
 - **Per-step budget:** writes = batch size, reads = 16× that (64 at least),
-  index ranges = 2× that (16 at least).
+  index ranges = max(16, maxRelations + 4, 2× batch size) so wide schemas never
+  stall checking empty relations.
 - **Non-leaf children are pushed 16 at a time**, as frames. Children in leaf
   tables are deleted straight from the range, so 200k messages under a channel
   cost no frames. A step loads at most 64 frames and stops when it has finished
   the ones it loaded.
+- **No-progress guard & cleanup cron:** 3 consecutive steps with no writes, no
+  popped frames, and no fresh pushed frames mark the job `failed` (catching
+  deep cycles or infinite concurrent inserts without false-failing deep trees).
+  A daily component cron (`src/component/crons.ts`) prunes `done`/`canceled`
+  jobs older than 7 days along with their progress rows and leftover frames in
+  bounded batches; `cascade.cleanup` exposes the same cleanup manually.
 - **The job doc doesn't change on every step.** The seq for a new frame comes
   from the current top frame, not a counter on the job, so `isDeleting`
   subscribers only re-run when the state changes.
@@ -269,9 +277,8 @@ The prototype is in `src/` with an example app in `example/convex`. There are
 
 Not done yet:
 
-- cleaning up finished jobs, frames and progress rows (a component cron);
-- the "no progress" guard Fable suggested (fail after 3 steps with no writes);
+- deciding how raw `ctx.db.delete` should behave (auto-cascade via
+  convex-helpers Triggers vs throw-on-raw-delete guard vs `cascade.delete` only)
+  and wiring real convex-helpers Triggers in the example;
 - a React hook, an admin page and a demo;
-- a guard or lint rule against a raw `ctx.db.delete` on a table that has rules;
-- testing against the hosted cloud with a bigger tree (100k+ rows), and with real
-  convex-helpers Triggers rather than the example's stand-in.
+- testing against the hosted cloud with a bigger tree (100k+ rows).

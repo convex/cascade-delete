@@ -111,7 +111,11 @@ export const vStatus = v.object({
 });
 export type Status = Infer<typeof vStatus>;
 
-/** Writes per step to start with; failures halve it, successes grow it back. */
+/** Writes per step to start with; failures shrink it toward 1, successes grow it back. */
 export const DEFAULT_BATCH_SIZE = 256;
-/** Failed steps in a row before a job is marked failed. */
+/** Failed steps in a row before a job is marked failed (never before reaching batch size 1). */
 export const MAX_FAILURES = 5;
+/** Consecutive steps with no writes, pops, or fresh pushes before a job is marked failed. */
+export const MAX_NO_PROGRESS = 3;
+/** Finished (done/canceled) jobs older than this are pruned by the component cleanup cron. */
+export const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;

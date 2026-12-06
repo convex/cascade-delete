@@ -38,6 +38,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      cleanup: FunctionReference<
+        "mutation",
+        "internal",
+        { maxDeletes?: number; olderThanMs?: number },
+        { deletedJobs: number; deletedRows: number; hasMore: boolean },
+        Name
+      >;
       commit: FunctionReference<
         "mutation",
         "internal",

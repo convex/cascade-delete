@@ -35,7 +35,9 @@ export type { CascadeRules, OnDelete, RuleSpec } from "./rules.js";
 export type { BlockedBy, Status } from "../component/shared.js";
 
 /** Small deletes finish inside this budget, atomically with the caller. */
-const INLINE_BUDGET: Budget = { writes: 128, reads: 2048, ranges: 256 };
+function inlineBudgetFor(maxRelations: number): Budget {
+  return { writes: 128, reads: 2048, ranges: Math.max(256, maxRelations + 4) };
+}
 /** How many of a job's stack frames one step loads. */
 const MAX_FRAMES = 64;
 
@@ -73,11 +75,11 @@ function restrictedError(b: BlockedBy) {
   return new ConvexError<RestrictedError>({ kind: "restricted", ...b });
 }
 
-function budgetFor(batchSize: number): Budget {
+function budgetFor(batchSize: number, maxRelations: number): Budget {
   return {
     writes: batchSize,
     reads: Math.max(64, batchSize * 16),
-    ranges: Math.max(16, batchSize * 2),
+    ranges: Math.max(16, maxRelations + 4, batchSize * 2),
   };
 }
 
@@ -169,7 +171,9 @@ async function runStep(
       stack.push({ frame: { ...target } });
     }
 
-    const r = await walk(ctx.db, plan, stack, INLINE_BUDGET, { hasMoreBelow: false });
+    const r = await walk(ctx.db, plan, stack, inlineBudgetFor(plan.maxRelations), {
+      hasMoreBelow: false,
+    });
     // In the first transaction a restrict anywhere rolls the whole delete back.
     if (r.blockedBy) throw restrictedError(r.blockedBy);
     const total = {
@@ -204,7 +208,7 @@ async function runStep(
   });
   if (!job) return { status: "skipped", deleted: 0, nulled: 0 };
   const stack: StackEntry[] = job.frames.map((f) => ({ frame: f.frame, frameId: f.frameId }));
-  const r = await walk(ctx.db, plan, stack, budgetFor(job.batchSize), {
+  const r = await walk(ctx.db, plan, stack, budgetFor(job.batchSize, plan.maxRelations), {
     hasMoreBelow: job.hasMoreBelow,
   });
   const state = await ctx.runMutation(component.jobs.commit, {
@@ -316,5 +320,14 @@ export class Cascade<DM extends GenericDataModel> {
   /** Carries on a blocked or failed job from where it stopped. */
   async retry(ctx: RunMutationCtx, jobId: string) {
     await ctx.runMutation(this.component.jobs.retry, { jobId });
+  }
+
+  /**
+   * Prunes finished (`done` / `canceled`) jobs, their progress rows, and any
+   * leftover frames older than `olderThanMs` (default 7 days). A daily
+   * component cron also runs this automatically.
+   */
+  async cleanup(ctx: RunMutationCtx, opts?: { olderThanMs?: number; maxDeletes?: number }) {
+    return await ctx.runMutation(this.component.jobs.cleanup, opts ?? {});
   }
 }

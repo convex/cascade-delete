@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { isRestrictedError } from "@convex-dev/cascade";
-import { api, internal } from "./_generated/api";
+import { api, components, internal } from "./_generated/api";
 import { initConvexTest } from "./setup.test";
 
 const TABLES = [
@@ -287,6 +287,41 @@ describe("failures", () => {
     expect(await counts(t)).toMatchObject({ messages: 0, channels: 0 });
   });
 
+  test("heavy rows shrink batchSize down to 1 and finish cleanly", async () => {
+    const t = initConvexTest();
+    const a = await t.mutation(internal.seed.workspace, {
+      name: "heavy-ws",
+      users: 0,
+      channels: 2,
+      messagesPerChannel: 0,
+    });
+    const channels = await t.run((ctx) =>
+      ctx.db
+        .query("channels")
+        .withIndex("by_workspaceId", (q) => q.eq("workspaceId", a.workspaceId))
+        .collect(),
+    );
+    // Fill the first channel with 140 normal messages so the inline step hands
+    // off to the background, and the second channel with 10 "heavy" messages
+    // that fail whenever a single step tries to delete more than 2 of them.
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 140; i++) {
+        await ctx.db.insert("messages", { body: `m${i}`, channelId: channels[1]._id });
+      }
+      for (let i = 0; i < 10; i++) {
+        await ctx.db.insert("messages", { body: "heavy", channelId: channels[0]._id });
+      }
+    });
+
+    const r = await t.mutation(api.workspaces.remove, { id: a.workspaceId });
+    expect(r.status).toBe("running");
+    await settle(t);
+
+    const status = await t.query(api.workspaces.deleteStatus, { id: a.workspaceId });
+    expect(status?.state).toBe("done");
+    expect(await counts(t)).toMatchObject({ workspaces: 0, channels: 0, messages: 0 });
+  });
+
   test("cancel stops a job and leaves the rest alone", async () => {
     const t = initConvexTest();
     const a = await t.mutation(internal.seed.workspace, {
@@ -301,6 +336,220 @@ describe("failures", () => {
     const s = await t.query(api.workspaces.deleteStatus, { id: a.workspaceId });
     expect(s?.state).toBe("canceled");
     expect((await counts(t)).messages).toBe(500 - (r.deleted - 1));
+  });
+});
+
+describe("cycles & no-progress guard", () => {
+  test("resolves both short (A <-> B) and deep (>64) folder cycles", async () => {
+    const t = initConvexTest();
+    const ws = await t.mutation(internal.seed.workspace, {
+      name: "cycles",
+      users: 0,
+      channels: 0,
+      messagesPerChannel: 0,
+    });
+    await t.run(async (ctx) => {
+      // Short 2-node cycle
+      const a = await ctx.db.insert("folders", {
+        name: "a",
+        workspaceId: ws.workspaceId,
+        parentId: null,
+      });
+      const b = await ctx.db.insert("folders", {
+        name: "b",
+        workspaceId: ws.workspaceId,
+        parentId: a,
+      });
+      await ctx.db.patch("folders", a, { parentId: b });
+
+      // Deep 75-node cycle (deeper than MAX_FRAMES = 64)
+      const ring = [];
+      for (let i = 0; i < 75; i++) {
+        ring.push(
+          await ctx.db.insert("folders", {
+            name: `ring-${i}`,
+            workspaceId: ws.workspaceId,
+            parentId: null,
+          }),
+        );
+      }
+      for (let i = 0; i < ring.length; i++) {
+        await ctx.db.patch("folders", ring[i], {
+          parentId: ring[(i + 1) % ring.length],
+        });
+      }
+    });
+
+    await t.mutation(api.workspaces.remove, { id: ws.workspaceId });
+    await settle(t);
+    expect(await counts(t)).toMatchObject({ workspaces: 0, folders: 0 });
+  });
+
+  test("fails cleanly after 3 consecutive steps with no progress", async () => {
+    const t = initConvexTest();
+    const jobId = await t.run(async (ctx) => {
+      return await ctx.runMutation(components.cascade.jobs.start, {
+        target: { kind: "row", table: "workspaces", id: "fake-ws" },
+        dedupKey: "row:fake-ws",
+        stepHandle: "function://noop",
+        frames: [{ kind: "row", table: "workspaces", id: "fake-ws", root: true }],
+        counts: { deleted: 1, nulled: 0, byTable: { workspaces: 1 } },
+      });
+    });
+
+    const emptyCounts = { deleted: 0, nulled: 0, byTable: {} };
+    // Pushing a fresh frame (deep descent) counts as progress and does not fail.
+    for (let i = 0; i < 4; i++) {
+      const state = await t.run((ctx) =>
+        ctx.runMutation(components.cascade.jobs.commit, {
+          jobId,
+          gen: 0,
+          popped: [],
+          pushed: [{ kind: "row", table: "folders", id: `f${i}`, root: false }],
+          counts: emptyCounts,
+        }),
+      );
+      expect(state).toBe("running");
+    }
+
+    // Re-pushing a frame already on the stack or doing nothing 3 times fails.
+    const s1 = await t.run((ctx) =>
+      ctx.runMutation(components.cascade.jobs.commit, {
+        jobId,
+        gen: 0,
+        popped: [],
+        pushed: [{ kind: "row", table: "folders", id: "f0", root: false }],
+        counts: emptyCounts,
+      }),
+    );
+    expect(s1).toBe("running");
+
+    const s2 = await t.run((ctx) =>
+      ctx.runMutation(components.cascade.jobs.commit, {
+        jobId,
+        gen: 0,
+        popped: [],
+        pushed: [],
+        counts: emptyCounts,
+      }),
+    );
+    expect(s2).toBe("running");
+
+    const s3 = await t.run((ctx) =>
+      ctx.runMutation(components.cascade.jobs.commit, {
+        jobId,
+        gen: 0,
+        popped: [],
+        pushed: [],
+        counts: emptyCounts,
+      }),
+    );
+    expect(s3).toBe("failed");
+
+    const status = await t.run((ctx) =>
+      ctx.runQuery(components.cascade.jobs.status, { jobId }),
+    );
+    expect(status?.state).toBe("failed");
+    expect(status?.error).toContain("no progress");
+  });
+});
+
+describe("cleanup", () => {
+  test("prunes old done/canceled jobs and their frames while keeping recent and active ones", async () => {
+    const t = initConvexTest();
+    const DAY = 24 * 60 * 60 * 1000;
+    vi.setSystemTime(new Date("2026-11-01T00:00:00Z"));
+
+    // 1) Old done job
+    const oldDoneWs = await t.mutation(internal.seed.workspace, {
+      name: "old-done",
+      users: 0,
+      channels: 1,
+      messagesPerChannel: 200,
+    });
+    const oldDone = await t.mutation(api.workspaces.remove, { id: oldDoneWs.workspaceId });
+    await settle(t);
+
+    // 2) Old canceled job (leaves frames behind until cleanup)
+    const oldCanceledWs = await t.mutation(internal.seed.workspace, {
+      name: "old-canceled",
+      users: 0,
+      channels: 1,
+      messagesPerChannel: 300,
+    });
+    const oldCanceled = await t.mutation(api.workspaces.remove, {
+      id: oldCanceledWs.workspaceId,
+    });
+    await t.mutation(api.workspaces.cancelDelete, { jobId: oldCanceled.jobId! });
+    await settle(t);
+
+    // 3) Old blocked job (must NOT be deleted by cleanup)
+    const oldBlockedWs = await t.mutation(internal.seed.workspace, {
+      name: "old-blocked",
+      users: 2,
+      channels: 0,
+      messagesPerChannel: 0,
+      eventsPerUser: 200,
+    });
+    await t.run((ctx) =>
+      ctx.db.insert("payouts", { amount: 5, userId: oldBlockedWs.userIds[0] }),
+    );
+    const oldBlocked = await t.mutation(api.workspaces.remove, {
+      id: oldBlockedWs.workspaceId,
+    });
+    await settle(t);
+
+    // Advance 10 days and create a recent done job.
+    vi.setSystemTime(new Date("2026-11-11T00:00:00Z"));
+    const recentDoneWs = await t.mutation(internal.seed.workspace, {
+      name: "recent-done",
+      users: 0,
+      channels: 1,
+      messagesPerChannel: 200,
+    });
+    const recentDone = await t.mutation(api.workspaces.remove, {
+      id: recentDoneWs.workspaceId,
+    });
+    await settle(t);
+
+    // Clean up with a small maxDeletes to exercise multi-batch cleanup.
+    let totalJobs = 0;
+    let hasMore = true;
+    while (hasMore) {
+      const res = await t.mutation(api.workspaces.cleanupJobs, {
+        olderThanMs: 7 * DAY,
+        maxDeletes: 2,
+      });
+      totalJobs += res.deletedJobs;
+      hasMore = res.hasMore;
+    }
+    expect(totalJobs).toBe(2);
+
+    expect(
+      await t.run((ctx) =>
+        ctx.runQuery(components.cascade.jobs.status, { jobId: oldDone.jobId! }),
+      ),
+    ).toBeNull();
+    expect(
+      await t.run((ctx) =>
+        ctx.runQuery(components.cascade.jobs.status, { jobId: oldCanceled.jobId! }),
+      ),
+    ).toBeNull();
+    // Blocked and recent jobs are preserved.
+    expect(
+      (
+        await t.run((ctx) =>
+          ctx.runQuery(components.cascade.jobs.status, { jobId: oldBlocked.jobId! }),
+        )
+      )?.state,
+    ).toBe("blocked");
+    expect(
+      (
+        await t.run((ctx) =>
+          ctx.runQuery(components.cascade.jobs.status, { jobId: recentDone.jobId! }),
+        )
+      )?.state,
+    ).toBe("done");
   });
 });
 

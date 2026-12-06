@@ -107,6 +107,7 @@ export async function walk(
         continue;
       }
       for (const doc of docs) {
+        if (writes > 0 && spent()) break;
         // Each row a range matches is a root: check, delete, then clear below.
         const blockedBy = await restricted(f.table, doc._id);
         if (blockedBy) return done(blockedBy);

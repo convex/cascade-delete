@@ -87,6 +87,8 @@ export type Relation = {
 export type Plan = {
   /** Relations pointing at each parent table: restrict first, then setNull, then cascade. */
   into: Map<string, Relation[]>;
+  /** Max number of incoming relations on any single table, for sizing range budgets. */
+  maxRelations: number;
 };
 
 type FieldInfo =
@@ -236,6 +238,10 @@ export function resolvePlan(
     list.push(rel);
     into.set(r.parent, list);
   }
-  for (const list of into.values()) list.sort((a, b) => ORDER[a.action] - ORDER[b.action]);
-  return { into };
+  let maxRelations = 0;
+  for (const list of into.values()) {
+    list.sort((a, b) => ORDER[a.action] - ORDER[b.action]);
+    if (list.length > maxRelations) maxRelations = list.length;
+  }
+  return { into, maxRelations };
 }

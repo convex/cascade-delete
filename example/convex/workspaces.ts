@@ -46,3 +46,14 @@ export const cancelDelete = mutation({
     return null;
   },
 });
+
+/** Prunes old finished jobs (normally run by the component's daily cron). */
+export const cleanupJobs = mutation({
+  args: { olderThanMs: v.optional(v.number()), maxDeletes: v.optional(v.number()) },
+  returns: v.object({
+    deletedJobs: v.number(),
+    deletedRows: v.number(),
+    hasMore: v.boolean(),
+  }),
+  handler: async (ctx, args) => await cascade.cleanup(ctx, args),
+});

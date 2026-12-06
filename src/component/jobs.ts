@@ -12,19 +12,27 @@ import type { Doc, Id } from "./_generated/dataModel.js";
 import {
   canMove,
   DEFAULT_BATCH_SIZE,
+  DEFAULT_RETENTION_MS,
   MAX_FAILURES,
+  MAX_NO_PROGRESS,
   vBlockedBy,
   vCounts,
   vFrame,
   vStatus,
   vTarget,
   type Counts,
+  type Frame,
   type State,
 } from "./shared.js";
 
 const pool = new Workpool(components.workpool, { maxParallelism: 4 });
 
 const ACTIVE: State[] = ["running", "blocked", "failed"];
+const CLEANUP_STATES: State[] = ["done", "canceled"];
+
+function rowKeyOf(frame: Frame): string | undefined {
+  return frame.kind === "row" ? `${frame.table}:${frame.id}` : undefined;
+}
 
 async function activeJob(ctx: QueryCtx, dedupKey: string) {
   const recent = await ctx.db
@@ -116,11 +124,12 @@ export const start = mutation({
       stepHandle: args.stepHandle,
       batchSize: DEFAULT_BATCH_SIZE,
       failures: 0,
+      noProgress: 0,
       metadata: args.metadata,
       startedAt: Date.now(),
     });
     for (const [seq, frame] of args.frames.entries()) {
-      await ctx.db.insert("frames", { jobId, seq, frame });
+      await ctx.db.insert("frames", { jobId, seq, frame, rowKey: rowKeyOf(frame) });
     }
     await ctx.db.insert("progress", { jobId, ...args.counts, steps: 1 });
     await enqueueStep(ctx, { _id: jobId, gen: 0, stepHandle: args.stepHandle });
@@ -186,10 +195,33 @@ export const commit = mutation({
       const frameId = ctx.db.normalizeId("frames", id);
       if (frameId) await ctx.db.delete("frames", frameId);
     }
+    const strictProgress =
+      args.counts.deleted > 0 || args.counts.nulled > 0 || args.popped.length > 0;
+    let madeProgress = strictProgress;
+    if (!madeProgress && !args.blockedBy && args.pushed.length > 0) {
+      // Only check the stack when a step did no writes/pops: descending a deep
+      // tree pushes fresh frames, while a cycle deeper than MAX_FRAMES re-pushes
+      // rows already on the stack.
+      for (const frame of args.pushed) {
+        const key = rowKeyOf(frame);
+        if (!key) {
+          madeProgress = true;
+          break;
+        }
+        const existing = await ctx.db
+          .query("frames")
+          .withIndex("by_job_rowKey", (q) => q.eq("jobId", job._id).eq("rowKey", key))
+          .first();
+        if (!existing) {
+          madeProgress = true;
+          break;
+        }
+      }
+    }
     const top = await topFrame(ctx, job._id);
     let seq = top ? top.seq + 1 : 0;
     for (const frame of args.pushed) {
-      await ctx.db.insert("frames", { jobId: job._id, seq: seq++, frame });
+      await ctx.db.insert("frames", { jobId: job._id, seq: seq++, frame, rowKey: rowKeyOf(frame) });
     }
     const p = await progressOf(ctx, job._id);
     await ctx.db.patch("progress", p._id, {
@@ -205,6 +237,24 @@ export const commit = mutation({
       move(job, "done");
       await ctx.db.patch("jobs", job._id, { state: "done", finishedAt: Date.now() });
       return "done";
+    }
+    if (madeProgress) {
+      if ((job.noProgress ?? 0) !== 0) {
+        await ctx.db.patch("jobs", job._id, { noProgress: 0 });
+      }
+    } else {
+      const noProgress = (job.noProgress ?? 0) + 1;
+      if (noProgress >= MAX_NO_PROGRESS) {
+        move(job, "failed");
+        await ctx.db.patch("jobs", job._id, {
+          state: "failed",
+          noProgress,
+          error: `Cascade job made no progress for ${MAX_NO_PROGRESS} consecutive steps (check for cycles or concurrent inserts)`,
+          finishedAt: Date.now(),
+        });
+        return "failed";
+      }
+      await ctx.db.patch("jobs", job._id, { noProgress });
     }
     return "running";
   },
@@ -232,7 +282,8 @@ export const onStepComplete = internalMutation({
     }
     if (result.kind === "canceled") return null;
     const failures = job.failures + 1;
-    if (failures >= MAX_FAILURES) {
+    // Never give up before we have actually tried batchSize = 1.
+    if (failures >= MAX_FAILURES && job.batchSize <= 1) {
       move(job, "failed");
       await ctx.db.patch("jobs", job._id, {
         state: "failed",
@@ -244,10 +295,10 @@ export const onStepComplete = internalMutation({
     }
     await ctx.db.patch("jobs", job._id, {
       failures,
-      batchSize: Math.max(1, Math.floor(job.batchSize / 2)),
+      batchSize: Math.max(1, Math.floor(job.batchSize / 4)),
       error: result.error,
     });
-    await enqueueStep(ctx, job, 1000 * 2 ** (failures - 1));
+    await enqueueStep(ctx, job, 1000 * 2 ** Math.min(failures - 1, 4));
     return null;
   },
 });
@@ -304,7 +355,7 @@ export const list = query({
     const jobs = state
       ? await ctx.db
           .query("jobs")
-          .withIndex("by_state", (q) => q.eq("state", state))
+          .withIndex("by_state_finishedAt", (q) => q.eq("state", state))
           .order("desc")
           .take(n)
       : await ctx.db.query("jobs").order("desc").take(n);
@@ -346,12 +397,109 @@ export const retry = mutation({
       state: "running",
       gen,
       failures: 0,
+      noProgress: 0,
       batchSize: DEFAULT_BATCH_SIZE,
       blockedBy: undefined,
       error: undefined,
       finishedAt: undefined,
     });
     await enqueueStep(ctx, { ...job, gen });
+    return null;
+  },
+});
+
+const vCleanupResult = v.object({
+  deletedJobs: v.number(),
+  deletedRows: v.number(),
+  hasMore: v.boolean(),
+});
+
+async function cleanupBatch(
+  ctx: MutationCtx,
+  olderThanMs: number,
+  maxDeletes: number,
+) {
+  const cutoff = Date.now() - olderThanMs;
+  let deletedJobs = 0;
+  let deletedRows = 0;
+  let hasMore = false;
+
+  for (const state of CLEANUP_STATES) {
+    if (deletedRows >= maxDeletes) {
+      hasMore = true;
+      break;
+    }
+    const jobs = await ctx.db
+      .query("jobs")
+      .withIndex("by_state_finishedAt", (q) =>
+        q.eq("state", state).gte("finishedAt", 0).lt("finishedAt", cutoff),
+      )
+      .take(50);
+    if (jobs.length === 50) hasMore = true;
+
+    for (const job of jobs) {
+      if (deletedRows >= maxDeletes) {
+        hasMore = true;
+        break;
+      }
+      const frameLimit = Math.max(1, maxDeletes - deletedRows);
+      const frames = await ctx.db
+        .query("frames")
+        .withIndex("by_job_seq", (q) => q.eq("jobId", job._id))
+        .take(frameLimit + 1);
+      const framesToDelete = frames.slice(0, frameLimit);
+      for (const frame of framesToDelete) {
+        await ctx.db.delete("frames", frame._id);
+        deletedRows++;
+      }
+      if (frames.length > frameLimit) {
+        hasMore = true;
+        break;
+      }
+      const progress = await ctx.db
+        .query("progress")
+        .withIndex("by_job", (q) => q.eq("jobId", job._id))
+        .unique();
+      if (progress) {
+        await ctx.db.delete("progress", progress._id);
+        deletedRows++;
+      }
+      await ctx.db.delete("jobs", job._id);
+      deletedRows++;
+      deletedJobs++;
+    }
+  }
+
+  return { deletedJobs, deletedRows, hasMore };
+}
+
+/** Prunes finished (done/canceled) jobs older than `olderThanMs` (default 7 days). */
+export const cleanup = mutation({
+  args: {
+    olderThanMs: v.optional(v.number()),
+    maxDeletes: v.optional(v.number()),
+  },
+  returns: vCleanupResult,
+  handler: async (ctx, args) => {
+    return await cleanupBatch(
+      ctx,
+      args.olderThanMs ?? DEFAULT_RETENTION_MS,
+      Math.min(args.maxDeletes ?? 256, 1000),
+    );
+  },
+});
+
+/** Called by the component's daily cron; reschedules itself until caught up. */
+export const cleanupScheduled = internalMutation({
+  args: { olderThanMs: v.optional(v.number()) },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const res = await cleanupBatch(ctx, args.olderThanMs ?? DEFAULT_RETENTION_MS, 256);
+    if (res.hasMore) {
+      await ctx.scheduler.runAfter(0, internal.jobs.cleanupScheduled, {
+        olderThanMs: args.olderThanMs,
+      });
+    }
     return null;
   },
 });
