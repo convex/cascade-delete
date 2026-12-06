@@ -88,6 +88,29 @@ export const deleteStatus = query({
 //     deleted, nulled, byTable, blockedBy?, error? }
 ```
 
+## React hooks (`@convex-dev/cascade/react`)
+
+Subscribe to live progress or drive a delete button (handling inline small
+deletes, background jobs, inline `restrict` errors, and `retry` / `cancel` in
+one hook):
+
+```tsx
+import { useCascadeDelete, useCascadeProgress, useCascadeJobs } from "@convex-dev/cascade/react";
+
+const del = useCascadeDelete({
+  delete: api.workspaces.remove,
+  status: api.workspaces.jobStatus,
+  retry: api.workspaces.retryDelete,
+  cancel: api.workspaces.cancelDelete,
+});
+
+// Or subscribe to an existing delete by document id or jobId:
+const progress = useCascadeProgress(api.workspaces.deleteStatus, { id: workspaceId });
+
+// Or list recent jobs for an admin panel:
+const { jobs, running, blocked, failed } = useCascadeJobs(api.workspaces.listJobs, {});
+```
+
 ## Guard against raw `ctx.db.delete`
 
 To make sure app code (or an agent) never accidentally bypasses your rules with

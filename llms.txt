@@ -157,6 +157,10 @@ const result = await cascade.delete(ctx, "workspaces", id);
   - `await cascade.isDeleting(ctx, id)`
   - `await cascade.list(ctx, { state?, limit? })`
   - `await cascade.cancel(ctx, jobId)` / `await cascade.retry(ctx, jobId)` / `await cascade.cleanup(ctx)`
+- Optional React hooks from `@convex-dev/cascade/react`:
+  - `useCascadeDelete({ delete, status, retry?, cancel? })` — triggers delete, handles inline `done`/`restricted` and background `running`/`blocked`/`failed`/`done` uniformly.
+  - `useCascadeProgress(queryRef, args | "skip")` — live progress for a single `status` or `statusFor` query.
+  - `useCascadeJobs(listQueryRef, args | "skip")` — live job list with `running`, `blocked`, `failed`, and `activeCount` groupings.
 
 ## 5. Trigger safety gotcha
 

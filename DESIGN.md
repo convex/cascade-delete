@@ -289,9 +289,14 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   itself if discovery is incomplete), and `llms.txt` ships copy-paste agent
   instructions in the npm package.
 
+- **React hooks (`@convex-dev/cascade/react`):** `useCascadeProgress`,
+  `useCascadeDelete`, and `useCascadeJobs` wrap Convex's `useQuery` /
+  `useMutation` with `"use client"`, unifying inline small deletes (`done` /
+  `restricted`) with live background job tracking, `retry`, and `cancel`.
+
 Not done yet:
 
-- a React hook, an admin page and a demo;
+- an admin/progress demo UI in `example/`;
 - testing against the hosted cloud with a bigger tree (100k+ rows);
 - before publishing: drop `"private": true` and the "not published" line in the
   README, and maybe run a held-out eval (new table names, self-referencing ids,

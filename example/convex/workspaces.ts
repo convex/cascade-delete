@@ -27,6 +27,29 @@ export const deleteStatus = query({
   handler: async (ctx, { id }) => await cascade.statusFor(ctx, id),
 });
 
+/** Progress of a specific delete job, for `useCascadeDelete`. */
+export const jobStatus = query({
+  args: { jobId: v.string() },
+  handler: async (ctx, { jobId }) => await cascade.status(ctx, jobId),
+});
+
+/** Recent cascade delete jobs, newest first, for an admin view (`useCascadeJobs`). */
+export const listJobs = query({
+  args: {
+    state: v.optional(
+      v.union(
+        v.literal("running"),
+        v.literal("blocked"),
+        v.literal("failed"),
+        v.literal("canceled"),
+        v.literal("done"),
+      ),
+    ),
+    limit: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => await cascade.list(ctx, args),
+});
+
 /** Carries on a delete that stopped on a restrict rule, once it's cleared. */
 export const retryDelete = mutation({
   args: { jobId: v.string() },
