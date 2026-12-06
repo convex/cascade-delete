@@ -1,7 +1,7 @@
 # Convex Cascade
 
 `ON DELETE` for Convex. You declare once what happens to each `v.id` reference
-when the row it points at is deleted (`cascade`, `setNull`, `restrict` or
+when the document it points at is deleted (`cascade`, `setNull`, `restrict` or
 `noAction`), and `cascade.delete` follows those rules for a parent of any size.
 Small deletes finish in your mutation. Big ones carry on in the background in
 batches, pick up where they left off after a failure, and report progress you
@@ -53,7 +53,7 @@ export const cascade = rules.client(internal.cascade.step);
   `v.union(v.id(...), v.null())` (it's set to `null`).
 - Build `step` with the same `internalMutation` the rest of your app uses. If
   you use convex-helpers `Triggers`, that's the wrapped one, so aggregates and
-  counts stay right for every row the cascade deletes.
+  counts stay right for every document the cascade deletes.
 - Arrays of ids aren't supported, since Convex can't index arrays. Use a join
   table.
 
@@ -69,10 +69,10 @@ export const removeWorkspace = mutation({
 ```
 
 The workspace itself is gone as soon as this returns. Everything under it is
-deleted bottom-up: a row goes only after everything pointing at it is gone.
+deleted bottom-up: a document goes only after everything pointing at it is gone.
 If a `restrict` rule stops the delete in this first transaction, it throws
 (check with `isRestrictedError`) and nothing changes. If it stops a background
-delete, the job goes `blocked` and names the row in the way; clear it and call
+delete, the job goes `blocked` and names the document in the way; clear it and call
 `cascade.retry(ctx, jobId)`.
 
 Progress, from your own query (so you do your own auth checks):
@@ -99,7 +99,7 @@ export const purgeOld = internalMutation({
 });
 ```
 
-Each matched row is deleted with its rules applied. If the last sweep of the
+Each matched document is deleted with its rules applied. If the last sweep of the
 same table and index is still running, the call returns that job instead of
 starting another.
 
