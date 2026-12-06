@@ -2,6 +2,7 @@ import {
   createFunctionHandle,
   type FunctionReference,
   type GenericDataModel,
+  type GenericDatabaseWriter,
   type GenericMutationCtx,
   type GenericQueryCtx,
   type GenericSchema,
@@ -24,6 +25,13 @@ import {
   type Target,
 } from "../component/shared.js";
 import {
+  DirectDeleteError,
+  isDirectDeleteError,
+  unwrapCascadeDB,
+  wrapDBWithGuard,
+  type ProtectedRelationSummary,
+} from "./guard.js";
+import {
   resolvePlan,
   type CascadeRules,
   type DataModelOf,
@@ -33,6 +41,7 @@ import { recordOps, rootBlocker, walk, type Budget, type StackEntry } from "./wa
 
 export type { CascadeRules, OnDelete, RuleSpec } from "./rules.js";
 export type { BlockedBy, Status } from "../component/shared.js";
+export { DirectDeleteError, isDirectDeleteError, type ProtectedRelationSummary };
 
 /** Small deletes finish inside this budget, atomically with the caller. */
 function inlineBudgetFor(maxRelations: number): Budget {
@@ -120,7 +129,19 @@ export function defineCascade<S extends SchemaDefinition<GenericSchema, boolean>
   rules: CascadeRules<DataModelOf<S>>,
 ) {
   const plan = resolvePlan(schema, rules as any);
+  const protectedTables: ReadonlyArray<string> = Object.freeze([...plan.into.keys()]);
   return {
+    /** Tables that have at least one active ON DELETE rule pointing at them. */
+    protectedTables,
+    /**
+     * Wraps `ctx.db` so direct `ctx.db.delete(...)` calls on protected parent
+     * tables throw a `DirectDeleteError` pointing to `cascade.delete(...)`.
+     * Plug into `customMutation` (outside `triggers.wrapDB` when using
+     * `convex-helpers` Triggers).
+     */
+    wrapDB<C extends { db: GenericDatabaseWriter<DataModelOf<S>> }>(ctx: C): C {
+      return wrapDBWithGuard(ctx, plan);
+    },
     /**
      * The mutation that does the deleting, built with your own
      * `internalMutation` so triggers (convex-helpers `Triggers`, aggregates)
@@ -136,7 +157,7 @@ export function defineCascade<S extends SchemaDefinition<GenericSchema, boolean>
     },
     /** What the rest of your code calls: delete, deleteRange, status... */
     client(step: StepRef) {
-      return new Cascade<DataModelOf<S>>(component, step);
+      return new Cascade<DataModelOf<S>>(component, step, plan, protectedTables);
     },
   };
 }
@@ -147,84 +168,95 @@ async function runStep(
   plan: Plan,
   args: StepArgs,
 ): Promise<DeleteResult> {
-  if (args.start) {
-    const { target, stepHandle, metadata } = args.start;
-    const key = dedupKey(target);
-    const existing = await ctx.runQuery(component.jobs.active, { dedupKey: key });
-    if (existing) return { status: "running", jobId: existing, deleted: 0, nulled: 0 };
+  const db = unwrapCascadeDB(ctx.db);
+  try {
+    if (args.start) {
+      const { target, stepHandle, metadata } = args.start;
+      const key = dedupKey(target);
+      const existing = await ctx.runQuery(component.jobs.active, { dedupKey: key });
+      if (existing) return { status: "running", jobId: existing, deleted: 0, nulled: 0 };
 
-    const stack: StackEntry[] = [];
-    const counts: Counts = { deleted: 0, nulled: 0, byTable: {} };
-    if (target.kind === "row") {
-      const doc = await ctx.db.get(target.table as any, target.id as any);
-      if (!doc) return { status: "skipped", deleted: 0, nulled: 0 };
-      const blockedBy = await rootBlocker(ctx.db, plan, target.table, target.id);
-      if (blockedBy) throw restrictedError(blockedBy);
-      // Root first: the row the app deleted goes now; what's under it follows.
-      await ctx.db.delete(target.table as any, target.id as any);
-      counts.deleted = 1;
-      counts.byTable[target.table] = 1;
-      if (plan.into.has(target.table)) {
-        stack.push({ frame: { kind: "row", table: target.table, id: target.id, root: true } });
+      const stack: StackEntry[] = [];
+      const counts: Counts = { deleted: 0, nulled: 0, byTable: {} };
+      if (target.kind === "row") {
+        const doc = await db.get(target.table as any, target.id as any);
+        if (!doc) return { status: "skipped", deleted: 0, nulled: 0 };
+        const blockedBy = await rootBlocker(db, plan, target.table, target.id);
+        if (blockedBy) throw restrictedError(blockedBy);
+        // Root first: the row the app deleted goes now; what's under it follows.
+        await db.delete(target.table as any, target.id as any);
+        counts.deleted = 1;
+        counts.byTable[target.table] = 1;
+        if (plan.into.has(target.table)) {
+          stack.push({ frame: { kind: "row", table: target.table, id: target.id, root: true } });
+        }
+      } else {
+        stack.push({ frame: { ...target } });
       }
-    } else {
-      stack.push({ frame: { ...target } });
+
+      const r = await walk(db, plan, stack, inlineBudgetFor(plan.maxRelations), {
+        hasMoreBelow: false,
+      });
+      // In the first transaction a restrict anywhere rolls the whole delete back.
+      if (r.blockedBy) throw restrictedError(r.blockedBy);
+      const total = {
+        deleted: counts.deleted + r.counts.deleted,
+        nulled: r.counts.nulled,
+        byTable: { ...r.counts.byTable },
+      };
+      for (const [t, n] of Object.entries(counts.byTable)) {
+        total.byTable[t] = (total.byTable[t] ?? 0) + n;
+      }
+      if (r.stack.length === 0) {
+        return { status: "done", deleted: total.deleted, nulled: total.nulled };
+      }
+      const jobId = await ctx.runMutation(component.jobs.start, {
+        target,
+        dedupKey: key,
+        stepHandle,
+        frames: r.stack.map((e) => e.frame),
+        counts: total,
+        metadata,
+      });
+      return { status: "running", jobId, deleted: total.deleted, nulled: total.nulled };
     }
 
-    const r = await walk(ctx.db, plan, stack, inlineBudgetFor(plan.maxRelations), {
-      hasMoreBelow: false,
+    if (args.jobId === undefined || args.gen === undefined) {
+      throw new Error("cascade step needs { jobId, gen } or { start }");
+    }
+    const job = await ctx.runQuery(component.jobs.load, {
+      jobId: args.jobId,
+      gen: args.gen,
+      maxFrames: MAX_FRAMES,
     });
-    // In the first transaction a restrict anywhere rolls the whole delete back.
-    if (r.blockedBy) throw restrictedError(r.blockedBy);
-    const total = {
-      deleted: counts.deleted + r.counts.deleted,
+    if (!job) return { status: "skipped", deleted: 0, nulled: 0 };
+    const stack: StackEntry[] = job.frames.map((f) => ({ frame: f.frame, frameId: f.frameId }));
+    const r = await walk(db, plan, stack, budgetFor(job.batchSize, plan.maxRelations), {
+      hasMoreBelow: job.hasMoreBelow,
+    });
+    const state = await ctx.runMutation(component.jobs.commit, {
+      jobId: args.jobId,
+      gen: args.gen,
+      popped: r.popped,
+      pushed: r.stack.filter((e) => !e.frameId).map((e) => e.frame),
+      counts: r.counts,
+      blockedBy: r.blockedBy,
+    });
+    return {
+      status: state === "done" ? "done" : "running",
+      jobId: args.jobId,
+      deleted: r.counts.deleted,
       nulled: r.counts.nulled,
-      byTable: { ...r.counts.byTable },
     };
-    for (const [t, n] of Object.entries(counts.byTable)) {
-      total.byTable[t] = (total.byTable[t] ?? 0) + n;
+  } catch (err) {
+    if (isDirectDeleteError(err)) {
+      throw new Error(
+        `cascade.step's internalMutation blocked its own delete on "${err.table}". Wrap cascade.wrapDB outside triggers.wrapDB — e.g. cascade.wrapDB(triggers.wrapDB(ctx)) — or pass an unguarded trigger-wrapped internalMutation to rules.step().`,
+        { cause: err },
+      );
     }
-    if (r.stack.length === 0) {
-      return { status: "done", deleted: total.deleted, nulled: total.nulled };
-    }
-    const jobId = await ctx.runMutation(component.jobs.start, {
-      target,
-      dedupKey: key,
-      stepHandle,
-      frames: r.stack.map((e) => e.frame),
-      counts: total,
-      metadata,
-    });
-    return { status: "running", jobId, deleted: total.deleted, nulled: total.nulled };
+    throw err;
   }
-
-  if (args.jobId === undefined || args.gen === undefined) {
-    throw new Error("cascade step needs { jobId, gen } or { start }");
-  }
-  const job = await ctx.runQuery(component.jobs.load, {
-    jobId: args.jobId,
-    gen: args.gen,
-    maxFrames: MAX_FRAMES,
-  });
-  if (!job) return { status: "skipped", deleted: 0, nulled: 0 };
-  const stack: StackEntry[] = job.frames.map((f) => ({ frame: f.frame, frameId: f.frameId }));
-  const r = await walk(ctx.db, plan, stack, budgetFor(job.batchSize, plan.maxRelations), {
-    hasMoreBelow: job.hasMoreBelow,
-  });
-  const state = await ctx.runMutation(component.jobs.commit, {
-    jobId: args.jobId,
-    gen: args.gen,
-    popped: r.popped,
-    pushed: r.stack.filter((e) => !e.frameId).map((e) => e.frame),
-    counts: r.counts,
-    blockedBy: r.blockedBy,
-  });
-  return {
-    status: state === "done" ? "done" : "running",
-    jobId: args.jobId,
-    deleted: r.counts.deleted,
-    nulled: r.counts.nulled,
-  };
 }
 
 type RangeBuilder<DM extends GenericDataModel, T extends TableNamesInDataModel<DM>, I extends IndexNames<NamedTableInfo<DM, T>>> = (
@@ -233,10 +265,25 @@ type RangeBuilder<DM extends GenericDataModel, T extends TableNamesInDataModel<D
 
 /** The app-facing client. Get one from `defineCascade(...).client(...)`. */
 export class Cascade<DM extends GenericDataModel> {
+  /** Tables that have at least one active ON DELETE rule pointing at them. */
+  readonly protectedTables: ReadonlyArray<string>;
+
   constructor(
     private component: ComponentApi,
     private step: StepRef,
-  ) {}
+    private plan: Plan,
+    protectedTables: ReadonlyArray<string>,
+  ) {
+    this.protectedTables = protectedTables;
+  }
+
+  /**
+   * Wraps `ctx.db` so direct `ctx.db.delete(...)` calls on protected parent
+   * tables throw a `DirectDeleteError`. Bound as a property so you can pass
+   * `customCtx(cascade.wrapDB)` directly, matching `triggers.wrapDB`.
+   */
+  wrapDB = <C extends { db: GenericDatabaseWriter<DM> }>(ctx: C): C =>
+    wrapDBWithGuard(ctx, this.plan);
 
   /**
    * Deletes a row and applies every ON DELETE rule under it. The row itself

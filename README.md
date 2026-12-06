@@ -10,6 +10,8 @@ for TTL clean-up from a cron.
 
 Working name and a prototype: not published. See [DESIGN.md](DESIGN.md).
 
+> **Using an AI coding agent?** Point it at [`node_modules/@convex-dev/cascade/llms.txt`](./llms.txt) for copy-paste setup, wrapper order with `Triggers`, and gotchas.
+
 ## Install
 
 ```ts
@@ -85,6 +87,62 @@ export const deleteStatus = query({
 // → { state: "running" | "blocked" | "failed" | "canceled" | "done",
 //     deleted, nulled, byTable, blockedBy?, error? }
 ```
+
+## Guard against raw `ctx.db.delete`
+
+To make sure app code (or an agent) never accidentally bypasses your rules with
+a direct `ctx.db.delete(...)` on a parent table, add both the runtime guard and
+the ESLint rule:
+
+### Runtime guard (`cascade.wrapDB`)
+
+Wrap your custom `mutation` / `internalMutation` builders with `cascade.wrapDB`.
+Direct `ctx.db.delete(...)` calls on any table with active ON DELETE rules throw
+a `DirectDeleteError` pointing to `cascade.delete(...)`, while leaf tables still
+work normally.
+
+```ts
+// convex/functions.ts
+import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
+import {
+  internalMutation as rawInternalMutation,
+  mutation as rawMutation,
+} from "./_generated/server";
+import { cascade } from "./cascade";
+import { triggers } from "./triggers"; // optional convex-helpers Triggers
+
+// Always wrap cascade.wrapDB outside triggers.wrapDB:
+export const mutation = customMutation(
+  rawMutation,
+  customCtx((ctx) => cascade.wrapDB(triggers.wrapDB(ctx))),
+);
+export const internalMutation = customMutation(
+  rawInternalMutation,
+  customCtx((ctx) => cascade.wrapDB(triggers.wrapDB(ctx))),
+);
+```
+
+When using `convex-helpers` `Triggers`, keep `triggers` in its own
+`convex/triggers.ts` file so `cascade.ts` and `functions.ts` don't form an
+import cycle (see `example/convex/`).
+
+### ESLint rule (`@convex-dev/cascade/eslint`)
+
+```js
+// eslint.config.js
+import cascadePlugin from "@convex-dev/cascade/eslint";
+
+export default [
+  // ...your existing configs
+  ...cascadePlugin.configs.recommended,
+];
+```
+
+`recommended` auto-discovers protected parent tables from `convex/schema.ts` and
+`convex/cascade.ts` and flags direct `ctx.db.delete(...)` calls on them (both
+two-arg `ctx.db.delete("workspaces", id)` and, with typed linting, one-arg
+`ctx.db.delete(id)`). You can also pass explicit tables via
+`...cascadePlugin.recommended({ tables: ["workspaces", "users"] })`.
 
 ## TTL clean-up
 

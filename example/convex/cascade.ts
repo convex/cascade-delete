@@ -1,9 +1,16 @@
 import { defineCascade } from "@convex-dev/cascade";
+import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
 import { components, internal } from "./_generated/api";
-import { internalMutation } from "./functions";
+import { internalMutation as rawInternalMutation } from "./_generated/server";
 import schema from "./schema";
+import { triggers } from "./triggers";
 
-const rules = defineCascade(components.cascade, schema, {
+const triggeredInternalMutation = customMutation(
+  rawInternalMutation,
+  customCtx(triggers.wrapDB),
+);
+
+export const rules = defineCascade(components.cascade, schema, {
   users: { workspaceId: "cascade" },
   channels: { workspaceId: "cascade" },
   messages: { channelId: "cascade", authorId: "setNull" },
@@ -14,5 +21,5 @@ const rules = defineCascade(components.cascade, schema, {
   events: { userId: "cascade" },
 });
 
-export const step = rules.step(internalMutation);
+export const step = rules.step(triggeredInternalMutation);
 export const cascade = rules.client(internal.cascade.step);

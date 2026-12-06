@@ -274,14 +274,23 @@ The prototype is in `src/` with an example app in `example/convex`. There are
 - **The state moves** are listed in one place, `transitions` in
   `src/component/shared.ts`. The component isn't on the state machines library
   because it's a Convex repo and that library is private.
+- **Direct-delete guard, real `Triggers`, ESLint rule & agent instructions:**
+  `cascade.wrapDB` (and `rules.wrapDB`) wraps `ctx.db` with a Proxy that throws
+  `DirectDeleteError` on both 1-arg and 2-arg `ctx.db.delete(...)` calls against
+  any table with active ON DELETE rules, while allowing leaf tables and
+  `"noAction"` targets. `cascade.step` unwraps a non-enumerable bypass symbol so
+  it passes through the guard while keeping `convex-helpers` `Triggers` active
+  underneath (and detects the wrong wrapper order with a clear setup error).
+  `example/convex/` now uses real `convex-helpers` `Triggers` (`triggers.ts` →
+  `cascade.ts` → `functions.ts`, acyclic). `@convex-dev/cascade/eslint` ships a
+  `no-direct-delete` rule that auto-discovers protected tables from `schema.ts`
+  and `defineCascade(...)`, and `llms.txt` ships copy-paste agent instructions
+  in the npm package.
 
 Not done yet:
 
-- deciding how raw `ctx.db.delete` should behave (auto-cascade via
-  convex-helpers Triggers vs throw-on-raw-delete guard vs `cascade.delete` only)
-  and wiring real convex-helpers Triggers in the example;
 - a React hook, an admin page and a demo;
-- testing against the hosted cloud with a bigger tree (100k+ rows).
+- testing against the hosted cloud with a bigger tree (100k+ rows);
 - before publishing: drop `"private": true` and the "not published" line in the
   README, and maybe run a held-out eval (new table names, self-referencing ids,
   nested `restrict`, a 30+ table schema, a trigger that pushes a batch over the

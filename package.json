@@ -4,7 +4,15 @@
   "version": "0.0.1",
   "license": "Apache-2.0",
   "private": true,
-  "keywords": ["convex", "component", "cascade", "delete", "foreign key", "on delete", "ttl"],
+  "keywords": [
+    "convex",
+    "component",
+    "cascade",
+    "delete",
+    "foreign key",
+    "on delete",
+    "ttl"
+  ],
   "type": "module",
   "scripts": {
     "dev": "convex dev --start 'npm run dev:build'",
@@ -19,13 +27,24 @@
     "test:watch": "vitest --typecheck --clearScreen false",
     "prepare": "npm run build"
   },
-  "files": ["dist", "src", "!src/**/*.test.ts", "CHANGELOG.md"],
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts",
+    "llms.txt",
+    "CHANGELOG.md"
+  ],
   "exports": {
     "./package.json": "./package.json",
     ".": {
       "types": "./dist/client/index.d.ts",
       "default": "./dist/client/index.js"
     },
+    "./eslint": {
+      "types": "./dist/eslint/index.d.ts",
+      "default": "./dist/eslint/index.js"
+    },
+    "./llms.txt": "./llms.txt",
     "./test": "./src/test.ts",
     "./_generated/component.js": {
       "types": "./dist/component/_generated/component.d.ts"
@@ -55,6 +74,7 @@
     "@types/node": "^24.13.3",
     "chokidar-cli": "3.0.0",
     "convex": "^1.51.0",
+    "convex-helpers": "^0.1.138",
     "convex-test": "0.0.75",
     "eslint": "9.39.5",
     "globals": "^17.9.0",

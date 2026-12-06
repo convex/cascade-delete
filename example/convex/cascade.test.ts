@@ -583,3 +583,81 @@ describe("deleteRange (TTL)", () => {
     expect((await counts(t)).events).toBe(7);
   });
 });
+
+describe("direct-delete guard (cascade.wrapDB)", () => {
+  test("blocks 2-arg ctx.db.delete on a protected parent table", async () => {
+    const t = initConvexTest();
+    const a = await t.mutation(internal.seed.workspace, {
+      name: "guarded",
+      users: 1,
+      channels: 1,
+      messagesPerChannel: 1,
+    });
+    const before = await counts(t);
+    await expect(
+      t.mutation(api.guardHelpers.rawDeleteWorkspaceTwoArg, { id: a.workspaceId }),
+    ).rejects.toThrow(/Cannot call ctx\.db\.delete\(\) directly on "workspaces".*cascade\.delete/);
+    expect(await counts(t)).toEqual(before);
+  });
+
+  test("blocks 1-arg ctx.db.delete(id) on a protected parent table", async () => {
+    const t = initConvexTest();
+    const a = await t.mutation(internal.seed.workspace, {
+      name: "guarded-1arg",
+      users: 1,
+      channels: 0,
+      messagesPerChannel: 0,
+    });
+    const before = await counts(t);
+    await expect(
+      t.mutation(api.guardHelpers.rawDeleteWorkspaceOneArg, { id: a.workspaceId }),
+    ).rejects.toThrow(/Cannot call ctx\.db\.delete\(\) directly on "workspaces".*cascade\.delete/);
+    expect(await counts(t)).toEqual(before);
+  });
+
+  test("allows direct ctx.db.delete on a leaf table and keeps Triggers firing", async () => {
+    const t = initConvexTest();
+    await t.mutation(internal.seed.workspace, {
+      name: "leaf",
+      users: 1,
+      channels: 1,
+      messagesPerChannel: 1,
+      reactionsPerMessage: 2,
+    });
+    const reactions = await t.run((ctx) => ctx.db.query("reactions").collect());
+    expect(reactions).toHaveLength(2);
+    await t.mutation(api.guardHelpers.deleteLeafReaction, { id: reactions[0]._id });
+    expect((await counts(t)).reactions).toBe(1);
+    expect((await rowCounts(t)).reactions).toBe(1);
+  });
+
+  test("cascade.step unwraps cascade.wrapDB while still firing convex-helpers Triggers", async () => {
+    const t = initConvexTest();
+    const a = await t.mutation(internal.seed.workspace, {
+      name: "through-guarded-step",
+      users: 2,
+      channels: 2,
+      messagesPerChannel: 5,
+      reactionsPerMessage: 1,
+    });
+    const r = await t.mutation(api.guardHelpers.removeViaGuardedStep, { id: a.workspaceId });
+    expect(r.status).toBe("done");
+    await settle(t);
+    const tracked = await rowCounts(t);
+    const actual = await counts(t);
+    for (const table of TABLES) expect(tracked[table] ?? 0).toBe(actual[table]);
+  });
+
+  test("throws a clear setup error if triggers.wrapDB is placed outside cascade.wrapDB", async () => {
+    const t = initConvexTest();
+    const a = await t.mutation(internal.seed.workspace, {
+      name: "wrong-order",
+      users: 1,
+      channels: 0,
+      messagesPerChannel: 0,
+    });
+    await expect(
+      t.mutation(api.guardHelpers.removeViaWrongOrderStep, { id: a.workspaceId }),
+    ).rejects.toThrow(/Wrap cascade\.wrapDB outside triggers\.wrapDB/);
+  });
+});

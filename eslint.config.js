@@ -2,6 +2,7 @@ import globals from "globals";
 import pluginJs from "@eslint/js";
 import tseslint from "typescript-eslint";
 import convexPlugin from "@convex-dev/eslint-plugin";
+import cascadePlugin from "./dist/eslint/index.js";
 
 export default [
   {
@@ -16,6 +17,12 @@ export default [
         tsconfigRootDir: import.meta.dirname,
       },
       globals: globals.worker,
+    },
+  },
+  {
+    files: ["src/eslint/**/*.ts"],
+    languageOptions: {
+      globals: globals.node,
     },
   },
   pluginJs.configs.recommended,
@@ -34,4 +41,5 @@ export default [
       ],
     },
   },
+  ...cascadePlugin.configs.recommended,
 ];
