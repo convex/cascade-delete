@@ -10,10 +10,12 @@
 
 import type * as cascade from "../cascade.js";
 import type * as crons from "../crons.js";
+import type * as demo from "../demo.js";
 import type * as events from "../events.js";
 import type * as fs from "../fs.js";
 import type * as functions from "../functions.js";
 import type * as guardHelpers from "../guardHelpers.js";
+import type * as scaleTest from "../scaleTest.js";
 import type * as seed from "../seed.js";
 import type * as triggers from "../triggers.js";
 import type * as workspaces from "../workspaces.js";
@@ -27,10 +29,12 @@ import type {
 declare const fullApi: ApiFromModules<{
   cascade: typeof cascade;
   crons: typeof crons;
+  demo: typeof demo;
   events: typeof events;
   fs: typeof fs;
   functions: typeof functions;
   guardHelpers: typeof guardHelpers;
+  scaleTest: typeof scaleTest;
   seed: typeof seed;
   triggers: typeof triggers;
   workspaces: typeof workspaces;

@@ -1,0 +1,40 @@
+# <span className="step-n">2</span> Declare your rules
+
+Define every `v.id(...)` relationship once in `convex/cascade.ts`.
+
+```ts
+// convex/cascade.ts
+import { defineCascade } from "@convex-dev/cascade";
+import { components, internal } from "./_generated/api";
+import { internalMutation } from "./_generated/server";
+import schema from "./schema";
+
+const rules = defineCascade(components.cascade, schema, {
+  users:     { workspaceId: "cascade" },
+  channels:  { workspaceId: "cascade" },
+  messages:  { channelId: "cascade", authorId: "setNull" },
+  reactions: { messageId: "cascade", userId: "cascade" },
+  invoices:  { workspaceId: "restrict" },
+  payouts:   { userId: { action: "restrict", allowPartialBlock: true } },
+  auditLogs: { actorId: "noAction" },
+});
+
+export const step = rules.step(internalMutation);
+export const cascade = rules.client(internal.cascade.step);
+```
+
+## Built-in guardrails
+
+Every rule is checked **both at compile time and on module load**, with actionable error messages:
+
+| Action | Behavior | Requirement |
+| --- | --- | --- |
+| `"cascade"` | Delete children (and recursively apply their rules). | Child table needs an index starting with the field. |
+| `"setNull"` | Unsets `v.optional(v.id(...))` or patches `v.union(v.id(...), v.null())` to `null`. | Field must be nullable or optional, plus an index. |
+| `"restrict"` | Blocks deletion if any child exists. | Index on the child field. |
+| `"noAction"` | Explicit opt-out: leaves references untouched. | None (no index required). |
+
+- **Exhaustive `v.id` coverage:** Adding a new child table with a `v.id(...)` field immediately fails typecheck until you pick a rule, preventing forgotten cascades.
+- **Missing index hint:** If a child table lacks an index starting with the foreign-key field, the startup error prints the exact `.index("by_...", ["..."])` line to add.
+- **Explicit nested `restrict`:** If a `restrict` rule sits underneath a `cascade` path (like `workspaces → users → payouts`), `defineCascade` requires `{ action: "restrict", allowPartialBlock: true }` so you opt in explicitly to background `blocked` states.
+- **Arrays of IDs:** `v.array(v.id(...))` cannot be indexed in Convex; use a join table with one `v.id` per side instead.

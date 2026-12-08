@@ -1,0 +1,28 @@
+{
+  "name": "convex-cascade-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5194 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "deploy": "npm run build && npx wrangler deploy"
+  },
+  "dependencies": {
+    "convex": "^1.51.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@mdx-js/rollup": "^3.1.0",
+    "@shikijs/rehype": "^3.0.0",
+    "@types/mdx": "^2.0.13",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^6.0.0",
+    "remark-gfm": "^4.0.0",
+    "shiki": "^3.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vite": "^8.4.0"
+  }
+}

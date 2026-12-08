@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { ConvexProvider, ConvexReactClient } from "convex/react";
 import App from "./App";
 import "./styles.css";
+import "./standalone.css";
 
 const convexUrl = import.meta.env.VITE_CONVEX_URL;
 

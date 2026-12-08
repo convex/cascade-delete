@@ -301,10 +301,18 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   Queue (`useCascadeJobs`) with `Unlock & Retry` / `Cancel`, and live
   `Triggers` `rowCounts`.
 
+- **Hosted cloud scale test (100,051 docs + `Triggers`, 8 Dec 2026):** Deleted
+  1 root folder + 50 subfolders + 100,000 files on hosted Convex cloud
+  (`mikec:cascade-playground`) in 392 steps (8m 24s, ~255 docs/step, zero
+  failures) with `convex-helpers` `Triggers` `rowCounts` ending at
+  `{ folders: 0, files: 0, locks: 0 }`.
+- **Docs site (`site/`):** Dark-mode Vite + MDX + Shiki docs site
+  (`Guide` 1–5, live embedded `Playground`, `Reference` including copyable
+  `llms.txt`), deployed to Cloudflare Workers (`convex-cascade-docs`).
+
 Not done yet:
 
-- testing against the hosted cloud with a bigger tree (100k+ rows);
 - before publishing: drop `"private": true` and the "not published" line in the
-  README, and maybe run a held-out eval (new table names, self-referencing ids,
-  nested `restrict`, a 30+ table schema, a trigger that pushes a batch over the
-  write limit).
+  README, push to GitHub, and maybe run a held-out eval (new table names,
+  self-referencing ids, nested `restrict`, a 30+ table schema, a trigger that
+  pushes a batch over the write limit).

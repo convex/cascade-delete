@@ -1,0 +1,67 @@
+# <span className="step-n">4</span> Delete, progress & TTL
+
+Call `cascade.delete(...)` from any mutation:
+
+```ts
+import { isRestrictedError } from "@convex-dev/cascade";
+
+export const removeWorkspace = mutation({
+  args: { id: v.id("workspaces") },
+  handler: async (ctx, { id }) => {
+    return await cascade.delete(ctx, "workspaces", id, {
+      metadata: { name: "Acme Corp" },
+    });
+  },
+});
+// → { status: "done", deleted, nulled }            (small tree finished atomically)
+// → { status: "running", jobId, deleted, nulled }  (big tree continuing in background)
+// → { status: "skipped", deleted: 0, nulled: 0 }   (document was already gone)
+```
+
+## Hybrid sync / async semantics
+
+1. **Small trees (≤ 128 writes):** Finish atomically inside the caller's mutation. No job document is written, and any `restrict` anywhere in the tree throws `ConvexError` (`isRestrictedError(err) === true`) and rolls the entire transaction back.
+2. **Big trees (> 128 writes):** Direct `restrict` rules on the root are checked first. The **root document itself** is deleted immediately in step 1 so it disappears from your UI right away, and descendants are deleted bottom-up (post-order) in background Workpool batches.
+3. **Background `restrict`:** If a nested `restrict` is hit later in the background, the job transitions to `state: "blocked"` naming `blockedBy` (`{ table, id, field, parentTable, parentId }`). Clear the blocker and call `cascade.retry(ctx, jobId)`.
+
+## React hooks (`@convex-dev/cascade/react`)
+
+```tsx
+import {
+  useCascadeDelete,
+  useCascadeProgress,
+  useCascadeJobs,
+} from "@convex-dev/cascade/react";
+
+// Unified delete trigger + inline/background progress + restrict handling:
+const del = useCascadeDelete({
+  delete: api.workspaces.remove,
+  status: api.workspaces.jobStatus,
+  retry: api.workspaces.retryDelete,
+  cancel: api.workspaces.cancelDelete,
+});
+
+// Subscribe to a single job or document id:
+const progress = useCascadeProgress(api.workspaces.deleteStatus, { id: workspaceId });
+
+// Admin list grouped into running / blocked / failed:
+const { jobs, running, blocked, failed, activeCount } = useCascadeJobs(
+  api.workspaces.listJobs,
+  {},
+);
+```
+
+## Batched TTL clean-up (`deleteRange`)
+
+The same Workpool machinery sweeps index ranges from a cron, with automatic deduplication so overlapping cron runs join the active sweep:
+
+```ts
+// convex/events.ts
+export const purgeOld = internalMutation({
+  args: {},
+  handler: async (ctx) =>
+    await cascade.deleteRange(ctx, "events", "by_at", (q) =>
+      q.lt("at", Date.now() - 30 * 24 * 60 * 60 * 1000),
+    ),
+});
+```

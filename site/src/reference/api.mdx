@@ -1,0 +1,50 @@
+# API Reference
+
+## `@convex-dev/cascade`
+
+### `defineCascade(component, schema, rules)`
+
+Validates every `v.id(...)` field in `schema` against `rules` at both TypeScript compile time and module load time. Returns:
+
+- `step(internalMutation)`: creates the internal mutation executed on each batch step. Export as `export const step = rules.step(...)` in `convex/cascade.ts`.
+- `client(internal.cascade.step)`: creates the `Cascade` client.
+- `wrapDB(ctx)`: wraps `ctx.db` to throw `DirectDeleteError` on direct `ctx.db.delete(...)` calls against protected parent tables.
+- `protectedTables`: `ReadonlyArray<string>` of all parent tables with active rules (`cascade`, `setNull`, `restrict`).
+
+### `Cascade` client methods
+
+| Method | Description |
+| --- | --- |
+| `cascade.delete(ctx, table, id, opts?)` | Deletes a document and applies all rules under it. Returns `{ status: "done" \| "running" \| "skipped", jobId?, deleted, nulled }`. Throws `ConvexError` (`isRestrictedError`) on inline `restrict`. |
+| `cascade.deleteRange(ctx, table, index, range, opts?)` | Sweeps every document in an index range with ON DELETE rules applied. Deduplicates concurrent sweeps on the same `(table, index)`. |
+| `cascade.status(ctx, jobId)` | Returns `Status \| null` for a job id (call from your own auth-checked query). |
+| `cascade.statusFor(ctx, id)` | Returns the latest `Status \| null` for a document id. |
+| `cascade.isDeleting(ctx, id)` | Returns `boolean`: true while a background delete for `id` is active (`running`, `blocked`, or `failed`). |
+| `cascade.list(ctx, { state?, table?, limit? })` | Lists recent jobs, newest first. |
+| `cascade.listPage(ctx, { state?, table?, numItems, cursor })` | Cursor-paginated job listing for `usePaginatedQuery`. |
+| `cascade.retry(ctx, jobId)` | Resumes a `blocked` or `failed` job from where it stopped. |
+| `cascade.cancel(ctx, jobId)` | Stops a job (`canceled` is terminal; already-deleted documents stay deleted). |
+| `cascade.cleanup(ctx, { olderThanMs?, maxDeletes? })` | Prunes old `done` / `canceled` jobs, progress rows, and frames (also runs daily via component cron). |
+| `cascade.wrapDB(ctx)` | Bound arrow method matching `triggers.wrapDB`, for `customCtx(cascade.wrapDB)` or `triggers.wrapDB(cascade.wrapDB(ctx))`. |
+
+### Error helpers
+
+- `isRestrictedError(err)`: type guard for inline `restrict` `ConvexError({ kind: "restricted", table, id, field, parentTable, parentId })`.
+- `DirectDeleteError` / `isDirectDeleteError(err)`: thrown by `cascade.wrapDB` when code calls `ctx.db.delete(...)` directly on a protected parent table.
+
+## `@convex-dev/cascade/react`
+
+- `useCascadeDelete({ delete, status, retry?, cancel? })`: triggers delete and unifies inline `done`/`restricted`/`skipped` with live background progress (`running`/`blocked`/`failed`/`canceled`/`done`).
+- `useCascadeProgress(queryRef, args | "skip")`: derives state booleans, counts, `byTable`, `blockedBy`, `error`, and `durationMs` from `cascade.status` or `cascade.statusFor`.
+- `useCascadeJobs(listQueryRef, args | "skip")`: groups `running`, `blocked`, and `failed` jobs with `activeCount`.
+
+## `@convex-dev/cascade/test`
+
+```ts
+import { convexTest } from "convex-test";
+import cascadeTest from "@convex-dev/cascade/test";
+import schema from "./schema";
+
+const t = convexTest(schema, modules);
+cascadeTest.register(t); // registers cascade and its nested workpool
+```

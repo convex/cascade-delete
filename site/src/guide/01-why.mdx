@@ -1,0 +1,46 @@
+# <span className="step-n">1</span> Why `@convex-dev/cascade`
+
+`ON DELETE` rules for Convex (`cascade`, `setNull`, `restrict`, `noAction`) that work on parents of any size.
+
+When agents port SQL apps to Convex, cascading deletes are one of the highest-friction gaps. Left to hand-roll them, agents either:
+
+- write unbounded `.collect()` loops that blow past Convex's per-transaction limits once a parent grows, or
+- write 150-250 lines of bespoke `ctx.scheduler.runAfter` chains with no Workpool recovery (so a single limit error silently leaves a delete half-finished forever) and forget to update them when a new child table is added later.
+
+With `@convex-dev/cascade`, you declare every `v.id(...)` delete rule once. Missing a field is a **TypeScript error and a startup error**. Small trees finish atomically in your mutation; large trees delete the root immediately and clean up descendants bottom-up in background Workpool batches.
+
+<div className="stat-grid">
+  <div className="stat-card">
+    <b>4 / 4</b>
+    <span>Voluntary agent adoption (Round 8 SQL-port eval)</span>
+  </div>
+  <div className="stat-card">
+    <b>-25–32%</b>
+    <span>Less Convex backend code on delete tasks</span>
+  </div>
+  <div className="stat-card">
+    <b>-14–21%</b>
+    <span>Lower agent run cost vs hand-rolled loops</span>
+  </div>
+  <div className="stat-card">
+    <b>2 / 2 vs 0 / 4</b>
+    <span>Survived tight 900-write transaction limit via batch shrinking</span>
+  </div>
+</div>
+
+## Install
+
+```bash
+npm install @convex-dev/cascade
+```
+
+Register the component in `convex/convex.config.ts`:
+
+```ts
+import { defineApp } from "convex/server";
+import cascade from "@convex-dev/cascade/convex.config.js";
+
+const app = defineApp();
+app.use(cascade);
+export default app;
+```

@@ -1,0 +1,37 @@
+# ESLint plugin (`@convex-dev/cascade/eslint`)
+
+Zero-dependency ESLint flat-config plugin that catches accidental direct `ctx.db.delete(...)` calls on tables with active ON DELETE rules before runtime.
+
+## Zero-config setup
+
+```js
+// eslint.config.js
+import cascadePlugin from "@convex-dev/cascade/eslint";
+
+export default [
+  // ...your existing configs
+  ...cascadePlugin.configs.recommended,
+];
+```
+
+`recommended` automatically:
+
+1. Discovers protected parent tables by reading `convex/schema.ts` and `convex/cascade.ts` (including local table variables, shorthand `defineSchema({ channels })`, rules variables, and `as` / `satisfies` assertions).
+2. Flags 2-arg `ctx.db.delete("workspaces", id)` in both typed and untyped ESLint setups.
+3. Flags 1-arg `ctx.db.delete(workspaceId)` and union table names when type-aware linting (`parserOptions.project`) is enabled.
+4. Allows leaf tables, `"noAction"` targets, and non-DB `.delete()` calls (`Set.delete`, `Map.delete`).
+5. **Never fails silently:** if `defineCascade(...)` exists in `convex/` but uses unresolvable external imports or `...spread`, ESLint reports a `discovery-incomplete` diagnostic pointing you to explicit `tables`.
+
+## Explicit tables option
+
+```js
+import cascadePlugin from "@convex-dev/cascade/eslint";
+
+export default [
+  ...cascadePlugin.recommended({
+    tables: ["workspaces", "users", "channels", "messages", "folders"],
+  }),
+];
+```
+
+You can also pass `schemaFile` and `cascadeFile` if your schema or cascade file lives at a non-standard path.

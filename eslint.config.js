@@ -6,7 +6,7 @@ import cascadePlugin from "./dist/eslint/index.js";
 
 export default [
   {
-    ignores: ["dist/**", "example/dist/**", "*.config.{js,mjs,cjs,ts}", "example/*.config.{js,mjs,cjs,ts}", "**/_generated/"],
+    ignores: ["dist/**", "example/dist/**", "site/**", "*.config.{js,mjs,cjs,ts}", "example/*.config.{js,mjs,cjs,ts}", "**/_generated/"],
   },
   {
     files: ["src/**/*.ts", "example/convex/**/*.ts"],

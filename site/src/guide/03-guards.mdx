@@ -1,0 +1,64 @@
+# <span className="step-n">3</span> Guards & Triggers
+
+Convex itself doesn't know about `@convex-dev/cascade`. Without a guard, a developer (or coding agent) can accidentally call `ctx.db.delete("workspaces", id)` directly and silently orphan every child document.
+
+`@convex-dev/cascade` prevents bypasses at **two layers**: a runtime guard (`cascade.wrapDB`) and an ESLint rule (`@convex-dev/cascade/eslint`).
+
+## 1. Runtime guard (`cascade.wrapDB`) + `convex-helpers` `Triggers`
+
+Keep `triggers` in `convex/triggers.ts` so `cascade.ts` and `functions.ts` don't form an import cycle. Wrap `triggers.wrapDB` **outside** `cascade.wrapDB` (`triggers.wrapDB(cascade.wrapDB(ctx))`) so deletes executed inside trigger handlers are guarded too:
+
+```ts
+// convex/triggers.ts
+import { Triggers } from "convex-helpers/server/triggers";
+import type { DataModel } from "./_generated/dataModel";
+
+export const triggers = new Triggers<DataModel>();
+// triggers.register("messages", async (ctx, change) => { ... });
+```
+
+```ts
+// convex/cascade.ts
+const rules = defineCascade(components.cascade, schema, { /* ... */ });
+
+const stepInternalMutation = customMutation(
+  rawInternalMutation,
+  customCtx((ctx) => triggers.wrapDB(rules.wrapDB(ctx))),
+);
+
+export const step = rules.step(stepInternalMutation);
+export const cascade = rules.client(internal.cascade.step);
+```
+
+```ts
+// convex/functions.ts
+export const mutation = customMutation(
+  rawMutation,
+  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
+);
+export const internalMutation = customMutation(
+  rawInternalMutation,
+  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
+);
+```
+
+- Direct `ctx.db.delete(...)` (both 1-arg and 2-arg) on any protected parent table throws `DirectDeleteError` pointing to `cascade.delete(...)`.
+- Leaf tables and `"noAction"` targets continue allowing normal `ctx.db.delete(...)`.
+- `cascade.step` authorizes each of its own deletes with a single-use per-transaction token consumed *before* triggers drain, so triggers fire on every cascade delete while remaining guarded against bypassing cascade themselves.
+
+> **Trigger safety note:** Because the root document is deleted in the first transaction before its direct children are cleaned up in later steps, delete triggers on child tables must null-check parent lookups (`const ws = await ctx.db.get("workspaces", id); if (ws) ...`) instead of asserting non-null.
+
+## 2. ESLint rule (`@convex-dev/cascade/eslint`)
+
+Catch raw deletes before runtime in `eslint.config.js`:
+
+```js
+import cascadePlugin from "@convex-dev/cascade/eslint";
+
+export default [
+  // ...your existing configs
+  ...cascadePlugin.configs.recommended,
+];
+```
+
+`recommended` auto-discovers protected parent tables from `convex/schema.ts` and `convex/cascade.ts` and flags both 2-arg `ctx.db.delete("workspaces", id)` and typed 1-arg `ctx.db.delete(id)`.

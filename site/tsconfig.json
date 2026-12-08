@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "lib": ["DOM", "DOM.Iterable", "ESNext"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "allowSyntheticDefaultImports": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["vite/client"],
+    "paths": {
+      "@example/*": ["../example/src/*"],
+      "@convex-dev/cascade": ["../dist/client/index.d.ts"],
+      "@convex-dev/cascade/react": ["../dist/react/index.d.ts"]
+    }
+  },
+  "include": ["src", "vite.config.ts"]
+}

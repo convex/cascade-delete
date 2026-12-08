@@ -159,6 +159,19 @@ export const seedTree = mutation({
   returns: v.id("fsFolders"),
   handler: async (ctx, { name, parentId, count, withDeepLock }) => {
     const total = Math.min(Math.max(0, Math.floor(count)), 20_000);
+    // Keep public playground bounded so visitors can't exhaust demo storage.
+    if (process.env.DEMO_RESET === "1") {
+      const fileCountRow = await ctx.db
+        .query("rowCounts")
+        .withIndex("by_table", (q) => q.eq("table", "fsFiles"))
+        .unique();
+      const currentFiles = Math.max(0, fileCountRow?.count ?? 0);
+      if (currentFiles + total > 25_000) {
+        throw new ConvexError(
+          "Public playground cap (25,000 files) reached — delete a folder first.",
+        );
+      }
+    }
     let targetFolderId = parentId;
     if (targetFolderId) {
       if (!(await isFolderLive(ctx, targetFolderId))) {
