@@ -1,9 +1,8 @@
 import { StrictMode, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { DocsLayout } from "./DocsLayout";
-import { guideByPath, guidePages } from "./guide/pages";
+import { docByPath, docPages, resolveLegacyPath } from "./pages";
 import { Playground } from "./Playground";
-import { referencePages } from "./reference";
 import { Link, usePath } from "./router";
 import "./site.css";
 
@@ -37,8 +36,7 @@ function ConvexMark() {
 }
 
 function Header({ path }: { path: string }) {
-  const isGuide = path === "/" || path in guideByPath;
-  const isRef = path in referencePages;
+  const isPlayground = path === "/playground";
   return (
     <header className="site-head">
       <Link href="/" className="site-name">
@@ -46,25 +44,22 @@ function Header({ path }: { path: string }) {
         <span>Cascade</span>
       </Link>
       <nav aria-label="Primary">
-        <Link href="/" className={isGuide ? "here" : undefined}>
-          Guide
+        <Link href="/" className={!isPlayground ? "here" : undefined}>
+          Docs
         </Link>
-        <Link href="/playground" className={path === "/playground" ? "here" : undefined}>
+        <Link href="/playground" className={isPlayground ? "here" : undefined}>
           Playground
-        </Link>
-        <Link href="/llms" className={isRef ? "here" : undefined}>
-          Reference
         </Link>
       </nav>
     </header>
   );
 }
 
-function GuideView({ path }: { path: string }) {
-  const page = guideByPath[path] ?? guidePages[0];
-  const idx = guidePages.findIndex((p) => p.path === page.path);
-  const prev = idx > 0 ? guidePages[idx - 1] : null;
-  const next = idx < guidePages.length - 1 ? guidePages[idx + 1] : null;
+function DocsView({ path }: { path: string }) {
+  const page = docByPath[path] ?? docPages[0];
+  const idx = docPages.findIndex((p) => p.path === page.path);
+  const prev = idx > 0 ? docPages[idx - 1] : null;
+  const next = idx < docPages.length - 1 ? docPages[idx + 1] : null;
   const Page = page.Page;
 
   const pager = (
@@ -72,22 +67,18 @@ function GuideView({ path }: { path: string }) {
       {prev && (
         <Link href={prev.path}>
           <span className="dir">Previous</span>
-          <span>
-            {prev.number}. {prev.label}
-          </span>
+          <span>{prev.label}</span>
         </Link>
       )}
       {next ? (
         <Link href={next.path} className="next">
           <span className="dir">Next</span>
-          <span>
-            {next.number}. {next.label}
-          </span>
+          <span>{next.label}</span>
         </Link>
       ) : (
         <Link href="/playground" className="next">
           <span className="dir">Try it live</span>
-          <span>Open full Playground →</span>
+          <span>Playground →</span>
         </Link>
       )}
     </div>
@@ -101,35 +92,32 @@ function GuideView({ path }: { path: string }) {
 }
 
 function App() {
-  const path = usePath();
+  const rawPath = usePath();
+  const redirect = resolveLegacyPath(rawPath);
+  const path = redirect ?? rawPath;
+
+  useEffect(() => {
+    if (redirect) {
+      history.replaceState(null, "", redirect);
+    }
+  }, [redirect]);
 
   useEffect(() => {
     if (path === "/playground") {
-      document.title = "Playground · @convex-dev/cascade";
-    } else if (path in referencePages) {
-      document.title = `${referencePages[path].title} · @convex-dev/cascade`;
+      document.title = "Playground · Cascade for Convex";
     } else {
-      const page = guideByPath[path];
+      const page = docByPath[path];
       document.title =
-        page && page.number > 1
-          ? `${page.number}. ${page.title} · @convex-dev/cascade`
+        page && page.path !== "/"
+          ? `${page.title} · Cascade for Convex`
           : "Cascade for Convex";
     }
   }, [path]);
 
-  const refEntry = referencePages[path];
   return (
     <>
       <Header path={path} />
-      {path === "/playground" ? (
-        <Playground />
-      ) : refEntry ? (
-        <DocsLayout path={path}>
-          <refEntry.Page />
-        </DocsLayout>
-      ) : (
-        <GuideView path={path} />
-      )}
+      {path === "/playground" ? <Playground /> : <DocsView path={path} />}
     </>
   );
 }

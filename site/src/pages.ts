@@ -1,0 +1,41 @@
+import type { MDXContent } from "mdx/types";
+import OverviewPage from "./guide/01-why.mdx";
+import RulesPage from "./guide/02-rules.mdx";
+import GuardsPage from "./guide/03-guards.mdx";
+import CallingPage from "./guide/04-calling.mdx";
+import ApiPage from "./reference/api.mdx";
+import LlmsPage from "./reference/llms.mdx";
+import DesignPage from "./reference/design.mdx";
+
+export type DocPage = {
+  path: string;
+  label: string;
+  title: string;
+  Page: MDXContent;
+};
+
+export const docPages: DocPage[] = [
+  { path: "/", label: "Overview", title: "Overview", Page: OverviewPage },
+  { path: "/rules", label: "Rules", title: "Declare rules", Page: RulesPage },
+  { path: "/guards", label: "Guards, Triggers & ESLint", title: "Guards, Triggers & ESLint", Page: GuardsPage },
+  { path: "/calling", label: "Calling, React & TTL", title: "Calling, React & TTL", Page: CallingPage },
+  { path: "/api", label: "API Reference", title: "API Reference", Page: ApiPage },
+  { path: "/llms", label: "Agent (llms.txt)", title: "Agent instructions (llms.txt)", Page: LlmsPage },
+  { path: "/design", label: "Architecture & Scale", title: "Architecture & Design", Page: DesignPage },
+];
+
+export const docByPath: Record<string, DocPage> = Object.fromEntries(
+  docPages.map((p) => [p.path, p]),
+);
+
+const LEGACY_REDIRECTS: Record<string, string> = {
+  "/guide/rules": "/rules",
+  "/guide/guards": "/guards",
+  "/guide/calling": "/calling",
+  "/guide/playground": "/playground",
+  "/eslint": "/guards",
+};
+
+export function resolveLegacyPath(path: string): string | null {
+  return LEGACY_REDIRECTS[path] ?? null;
+}

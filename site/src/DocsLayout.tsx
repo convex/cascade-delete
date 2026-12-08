@@ -1,56 +1,25 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import { guideByPath, guidePages } from "./guide/pages";
-import { referencePages } from "./reference";
+import { docByPath, docPages } from "./pages";
 import { Link } from "./router";
 
 function SidebarNav({ path, onPick }: { path: string; onPick?: () => void }) {
-  const currentGuide = guideByPath[path];
   return (
     <nav className="docs-nav" aria-label="Documentation">
-      <div className="docs-nav-group">
-        <div className="docs-nav-heading">
-          Guide <span className="side-who">(for humans)</span>
-        </div>
-        <ol className="docs-steps">
-          {guidePages.map((page) => {
-            const current = page.path === path;
-            const done = currentGuide ? page.number < currentGuide.number : false;
-            return (
-              <li
-                key={page.path}
-                className={current ? "now" : done ? "done" : undefined}
-              >
-                <Link
-                  href={page.path}
-                  aria-current={current ? "page" : undefined}
-                  onClick={onPick}
-                >
-                  <span className="nav-n">{page.number}</span>
-                  <span>{page.label}</span>
-                </Link>
-              </li>
-            );
-          })}
-        </ol>
-      </div>
-
-      <div className="docs-nav-group">
-        <div className="docs-nav-heading">
-          Reference <span className="side-who">(for agents)</span>
-        </div>
-        <div className="ref-nav">
-          {Object.entries(referencePages).map(([href, { title }]) => (
+      <div className="ref-nav">
+        {docPages.map((page) => {
+          const current = page.path === path;
+          return (
             <Link
-              key={href}
-              href={href}
-              className={path === href ? "here" : undefined}
-              aria-current={path === href ? "page" : undefined}
+              key={page.path}
+              href={page.path}
+              className={current ? "here" : undefined}
+              aria-current={current ? "page" : undefined}
               onClick={onPick}
             >
-              {title}
+              {page.label}
             </Link>
-          ))}
-        </div>
+          );
+        })}
       </div>
     </nav>
   );
@@ -66,13 +35,8 @@ export function DocsLayout({
   pager?: ReactNode;
 }) {
   const detailsRef = useRef<HTMLDetailsElement>(null);
-  const currentGuide = guideByPath[path];
-  const currentRef = referencePages[path];
-  const mobileLabel = currentGuide
-    ? `${currentGuide.number}. ${currentGuide.label}`
-    : currentRef
-      ? currentRef.title
-      : "Guide";
+  const current = docByPath[path];
+  const mobileLabel = current ? current.label : "Docs";
 
   useEffect(() => {
     if (detailsRef.current) detailsRef.current.open = false;

@@ -1,13 +1,8 @@
-# <span className="step-n">1</span> Why `@convex-dev/cascade`
+# `@convex-dev/cascade`
 
-`ON DELETE` rules for Convex (`cascade`, `setNull`, `restrict`, `noAction`) that work on parents of any size.
+`ON DELETE` rules for Convex (`cascade`, `setNull`, `restrict`, `noAction`) that work on parents of any size. You declare once what happens to every `v.id` field when the document it points at is deleted. Missing a field is a TypeScript error and a startup error, so adding a new child table later can't silently leave orphans behind.
 
-When agents port SQL apps to Convex, cascading deletes are one of the highest-friction gaps. Left to hand-roll them, agents either:
-
-- write unbounded `.collect()` loops that blow past Convex's per-transaction limits once a parent grows, or
-- write 150-250 lines of bespoke `ctx.scheduler.runAfter` chains with no Workpool recovery (so a single limit error silently leaves a delete half-finished forever) and forget to update them when a new child table is added later.
-
-With `@convex-dev/cascade`, you declare every `v.id(...)` delete rule once. Missing a field is a **TypeScript error and a startup error**. Small trees finish atomically in your mutation; large trees delete the root immediately and clean up descendants bottom-up in background Workpool batches.
+Small trees (≤ 128 writes) finish atomically in your mutation just like Postgres. Big trees delete the root immediately so it vanishes from your UI right away, then clean up descendants bottom-up in background Workpool batches that shrink automatically if a step hits limits or heavy triggers.
 
 <div className="stat-grid">
   <div className="stat-card">
@@ -15,16 +10,12 @@ With `@convex-dev/cascade`, you declare every `v.id(...)` delete rule once. Miss
     <span>Voluntary agent adoption (Round 8 SQL-port eval)</span>
   </div>
   <div className="stat-card">
-    <b>-25–32%</b>
+    <b>-25-32%</b>
     <span>Less Convex backend code on delete tasks</span>
   </div>
   <div className="stat-card">
-    <b>-14–21%</b>
-    <span>Lower agent run cost vs hand-rolled loops</span>
-  </div>
-  <div className="stat-card">
-    <b>2 / 2 vs 0 / 4</b>
-    <span>Survived tight 900-write transaction limit via batch shrinking</span>
+    <b>100,051 docs</b>
+    <span>Deleted on Convex cloud with Triggers in 392 steps</span>
   </div>
 </div>
 
@@ -34,9 +25,8 @@ With `@convex-dev/cascade`, you declare every `v.id(...)` delete rule once. Miss
 npm install @convex-dev/cascade
 ```
 
-Register the component in `convex/convex.config.ts`:
-
 ```ts
+// convex/convex.config.ts
 import { defineApp } from "convex/server";
 import cascade from "@convex-dev/cascade/convex.config.js";
 

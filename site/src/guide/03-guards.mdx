@@ -1,10 +1,10 @@
-# <span className="step-n">3</span> Guards & Triggers
+# Guards, Triggers & ESLint
 
-Convex itself doesn't know about `@convex-dev/cascade`. Without a guard, a developer (or coding agent) can accidentally call `ctx.db.delete("workspaces", id)` directly and silently orphan every child document.
+Convex itself doesn't know about `@convex-dev/cascade`. Without a guard, app code (or a coding agent) can accidentally call `ctx.db.delete("workspaces", id)` directly and silently orphan every child document.
 
-`@convex-dev/cascade` prevents bypasses at **two layers**: a runtime guard (`cascade.wrapDB`) and an ESLint rule (`@convex-dev/cascade/eslint`).
+`@convex-dev/cascade` prevents bypasses at two layers: a runtime guard (`cascade.wrapDB`) and an ESLint plugin (`@convex-dev/cascade/eslint`).
 
-## 1. Runtime guard (`cascade.wrapDB`) + `convex-helpers` `Triggers`
+## Runtime guard (`cascade.wrapDB`) + `convex-helpers` `Triggers`
 
 Keep `triggers` in `convex/triggers.ts` so `cascade.ts` and `functions.ts` don't form an import cycle. Wrap `triggers.wrapDB` **outside** `cascade.wrapDB` (`triggers.wrapDB(cascade.wrapDB(ctx))`) so deletes executed inside trigger handlers are guarded too:
 
@@ -48,11 +48,12 @@ export const internalMutation = customMutation(
 
 > **Trigger safety note:** Because the root document is deleted in the first transaction before its direct children are cleaned up in later steps, delete triggers on child tables must null-check parent lookups (`const ws = await ctx.db.get("workspaces", id); if (ws) ...`) instead of asserting non-null.
 
-## 2. ESLint rule (`@convex-dev/cascade/eslint`)
+## ESLint plugin (`@convex-dev/cascade/eslint`)
 
-Catch raw deletes before runtime in `eslint.config.js`:
+Zero-dependency ESLint flat-config plugin that flags accidental `ctx.db.delete(...)` calls on protected tables before runtime:
 
 ```js
+// eslint.config.js
 import cascadePlugin from "@convex-dev/cascade/eslint";
 
 export default [
@@ -61,4 +62,12 @@ export default [
 ];
 ```
 
-`recommended` auto-discovers protected parent tables from `convex/schema.ts` and `convex/cascade.ts` and flags both 2-arg `ctx.db.delete("workspaces", id)` and typed 1-arg `ctx.db.delete(id)`.
+`recommended` auto-discovers protected parent tables from `convex/schema.ts` and `convex/cascade.ts` (including local table/rules variables, shorthand `defineSchema({ channels })`, and `as` / `satisfies` assertions), catches both 2-arg and typed 1-arg `ctx.db.delete(...)` calls, and reports `discovery-incomplete` instead of failing silently if an external import or spread can't be resolved.
+
+To pass tables explicitly:
+
+```js
+...cascadePlugin.recommended({
+  tables: ["workspaces", "users", "channels", "messages", "folders"],
+})
+```
