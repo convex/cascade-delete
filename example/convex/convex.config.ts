@@ -1,7 +1,6 @@
 import { defineApp } from "convex/server";
-import cascade from "@convex-dev/cascade/convex.config.js";
+import cascadeDelete from "@convex-dev/cascade-delete/convex.config.js";
 
 const app = defineApp();
-app.use(cascade);
-
+app.use(cascadeDelete);
 export default app;

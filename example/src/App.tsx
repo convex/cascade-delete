@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { useMutation, usePaginatedQuery, useQuery } from "convex/react";
-import { isRestrictedError, type Status } from "@convex-dev/cascade";
+import { isRestrictedError, type Status } from "@convex-dev/cascade-delete";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 

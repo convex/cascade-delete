@@ -1,4 +1,4 @@
-# @convex-dev/cascade: design (draft v0.1)
+# @convex-dev/cascade-delete: design (draft v0.1)
 
 The name is a working one. This component gives Convex apps `ON DELETE` for
 `v.id` references (`cascade`, `setNull`, `restrict`), and it works on parents of
@@ -33,7 +33,7 @@ the reason are noted. Root order was settled with Mike (see below).
 
 ```ts
 // convex/cascade.ts
-import { defineCascade } from "@convex-dev/cascade";
+import { defineCascade } from "@convex-dev/cascade-delete";
 import schema from "./schema";
 import { components, internal } from "./_generated/api";
 import { internalMutation } from "./functions"; // the app's trigger-wrapped builder
@@ -47,7 +47,7 @@ const rules = defineCascade(schema, {
 });
 
 export const step = rules.step(internalMutation);
-export const cascade = rules.client(components.cascade, internal.cascade.step);
+export const cascade = rules.client(components.cascadeDelete, internal.cascade.step);
 ```
 
 - **Every `v.id` field needs a rule** (Fable). The keys are typed from the data
@@ -283,13 +283,13 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   per-context single-use authorization token (consumed before triggers drain),
   so triggers still run and remain guarded even during a cascade step.
   `example/convex/` now uses real `convex-helpers` `Triggers` (`triggers.ts` →
-  `cascade.ts` → `functions.ts`, acyclic). `@convex-dev/cascade/eslint` ships a
+  `cascade.ts` → `functions.ts`, acyclic). `@convex-dev/cascade-delete/eslint` ships a
   `no-direct-delete` rule that auto-discovers protected tables from `schema.ts`
   and `defineCascade(...)` (and errors loudly instead of silently disabling
   itself if discovery is incomplete), and `llms.txt` ships copy-paste agent
   instructions in the npm package.
 
-- **React hooks (`@convex-dev/cascade/react`):** `useCascadeProgress`,
+- **React hooks (`@convex-dev/cascade-delete/react`):** `useCascadeProgress`,
   `useCascadeDelete`, and `useCascadeJobs` wrap Convex's `useQuery` /
   `useMutation` with `"use client"`, unifying inline small deletes (`done` /
   `restricted`) with live background job tracking, `retry`, and `cancel`.
@@ -308,7 +308,7 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   `{ folders: 0, files: 0, locks: 0 }`.
 - **Docs site (`site/`):** Dark-mode Vite + MDX + Shiki docs site
   (`Guide` 1–5, live embedded `Playground`, `Reference` including copyable
-  `llms.txt`), deployed to Cloudflare Workers (`convex-cascade-docs`).
+  `llms.txt`), deployed to Cloudflare Workers (`convex-cascade-delete-docs`).
 
 Not done yet:
 

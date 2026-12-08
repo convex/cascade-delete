@@ -42,7 +42,7 @@ function Header({ path }: { path: string }) {
     <header className="site-head">
       <Link href="/" className="site-name">
         <ConvexMark />
-        <span>Cascade</span>
+        <span>Cascade Delete</span>
       </Link>
       <nav aria-label="Primary">
         <Link href="/" className={!isPlayground ? "here" : undefined}>
@@ -107,13 +107,13 @@ function App() {
 
   useEffect(() => {
     if (path === "/playground") {
-      document.title = "Playground · Cascade for Convex";
+      document.title = "Playground · Cascade Delete for Convex";
     } else {
       const page = docByPath[path];
       document.title =
         page && page.path !== "/"
-          ? `${page.title} · Cascade for Convex`
-          : "Cascade for Convex";
+          ? `${page.title} · Cascade Delete for Convex`
+          : "Cascade Delete for Convex";
     }
   }, [path]);
 

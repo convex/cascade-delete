@@ -1,4 +1,4 @@
-# @convex-dev/cascade
+# @convex-dev/cascade-delete
 
 When porting applications to Convex, agents often get confused around the correct way to implement cascading deletes on Convex. This component aims to help with that.
 
@@ -9,15 +9,15 @@ It's designed in such a way to be efficient at small numbers of documents (&lt;1
 ## Install
 
 ```bash
-npm install @convex-dev/cascade
+npm install @convex-dev/cascade-delete
 ```
 
 ```ts
 // convex/convex.config.ts
 import { defineApp } from "convex/server";
-import cascade from "@convex-dev/cascade/convex.config.js";
+import cascadeDelete from "@convex-dev/cascade-delete/convex.config.js";
 
 const app = defineApp();
-app.use(cascade);
+app.use(cascadeDelete);
 export default app;
 ```

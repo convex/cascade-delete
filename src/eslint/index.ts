@@ -109,20 +109,20 @@ function extractStaticString(node: any): string | null {
 
 /**
  * ESLint rule that flags direct `ctx.db.delete(...)` calls on tables with
- * active `@convex-dev/cascade` ON DELETE rules.
+ * active `@convex-dev/cascade-delete` ON DELETE rules.
  */
 export const noDirectDelete = {
   meta: {
     type: "problem" as const,
     docs: {
       description:
-        "Disallow direct ctx.db.delete() on tables that have @convex-dev/cascade ON DELETE rules.",
+        "Disallow direct ctx.db.delete() on tables that have @convex-dev/cascade-delete ON DELETE rules.",
     },
     messages: {
       "no-direct-delete":
-        'Direct ctx.db.delete() on "{{table}}" bypasses @convex-dev/cascade ON DELETE rules. Use cascade.delete(ctx, "{{table}}", id) instead.',
+        'Direct ctx.db.delete() on "{{table}}" bypasses @convex-dev/cascade-delete ON DELETE rules. Use cascade.delete(ctx, "{{table}}", id) instead.',
       "discovery-incomplete":
-        'Could not auto-discover all protected tables ({{reason}}). Pass explicit { tables: [...] } to "@convex-dev/cascade/no-direct-delete" so direct deletes cannot go unchecked.',
+        'Could not auto-discover all protected tables ({{reason}}). Pass explicit { tables: [...] } to "@convex-dev/cascade-delete/no-direct-delete" so direct deletes cannot go unchecked.',
     },
     schema: [
       {
@@ -259,10 +259,10 @@ function createRecommendedConfig(options?: NoDirectDeleteOptions) {
       files: ["**/convex/**/*.ts"],
       ignores: ["**/_generated/**", "**/*.test.ts"],
       plugins: {
-        "@convex-dev/cascade": plugin,
+        "@convex-dev/cascade-delete": plugin,
       },
       rules: {
-        "@convex-dev/cascade/no-direct-delete": options ? (["error", options] as const) : "error",
+        "@convex-dev/cascade-delete/no-direct-delete": options ? (["error", options] as const) : "error",
       },
     },
   ];
@@ -270,7 +270,7 @@ function createRecommendedConfig(options?: NoDirectDeleteOptions) {
 
 const plugin = {
   meta: {
-    name: "@convex-dev/cascade/eslint",
+    name: "@convex-dev/cascade-delete/eslint",
     version: "0.0.1",
   },
   rules: {

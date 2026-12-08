@@ -14,7 +14,7 @@ export function LlmsViewer() {
     <div>
       <div className="copy-bar">
         <span>
-          <code>node_modules/@convex-dev/cascade/llms.txt</code>
+          <code>node_modules/@convex-dev/cascade-delete/llms.txt</code>
         </span>
         <button type="button" onClick={() => void copy()}>
           {copied ? "Copied" : "Copy for agent"}

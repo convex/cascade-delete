@@ -2,7 +2,7 @@
 import { test } from "vitest";
 import { convexTest } from "convex-test";
 import schema from "./schema.js";
-import component from "@convex-dev/cascade/test";
+import component from "@convex-dev/cascade-delete/test";
 
 const modules = import.meta.glob("./**/*.*s");
 

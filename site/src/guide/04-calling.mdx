@@ -3,7 +3,7 @@
 Call `cascade.delete(...)` from any mutation:
 
 ```ts
-import { isRestrictedError } from "@convex-dev/cascade";
+import { isRestrictedError } from "@convex-dev/cascade-delete";
 
 export const removeWorkspace = mutation({
   args: { id: v.id("workspaces") },
@@ -24,14 +24,14 @@ export const removeWorkspace = mutation({
 2. **Big trees (> 128 writes):** Direct `restrict` rules on the root are checked first. The **root document itself** is deleted immediately in step 1 so it disappears from your UI right away, and descendants are deleted bottom-up (post-order) in background Workpool batches.
 3. **Background `restrict`:** If a nested `restrict` is hit later in the background, the job transitions to `state: "blocked"` naming `blockedBy` (`{ table, id, field, parentTable, parentId }`). Clear the blocker and call `cascade.retry(ctx, jobId)`.
 
-## React hooks (`@convex-dev/cascade/react`)
+## React hooks (`@convex-dev/cascade-delete/react`)
 
 ```tsx
 import {
   useCascadeDelete,
   useCascadeProgress,
   useCascadeJobs,
-} from "@convex-dev/cascade/react";
+} from "@convex-dev/cascade-delete/react";
 
 // Unified delete trigger + inline/background progress + restrict handling:
 const del = useCascadeDelete({

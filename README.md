@@ -1,4 +1,4 @@
-# Convex Cascade
+# Convex Cascade Delete
 
 `ON DELETE` for Convex. You declare once what happens to each `v.id` reference
 when the document it points at is deleted (`cascade`, `setNull`, `restrict` or
@@ -10,17 +10,17 @@ for TTL clean-up from a cron.
 
 Working name and a prototype: not published. See [DESIGN.md](DESIGN.md).
 
-> **Using an AI coding agent?** Point it at [`node_modules/@convex-dev/cascade/llms.txt`](./llms.txt) for copy-paste setup, wrapper order with `Triggers`, and gotchas.
+> **Using an AI coding agent?** Point it at [`node_modules/@convex-dev/cascade-delete/llms.txt`](./llms.txt) for copy-paste setup, wrapper order with `Triggers`, and gotchas.
 
 ## Install
 
 ```ts
 // convex/convex.config.ts
 import { defineApp } from "convex/server";
-import cascade from "@convex-dev/cascade/convex.config.js";
+import cascadeDelete from "@convex-dev/cascade-delete/convex.config.js";
 
 const app = defineApp();
-app.use(cascade);
+app.use(cascadeDelete);
 export default app;
 ```
 
@@ -28,12 +28,12 @@ export default app;
 
 ```ts
 // convex/cascade.ts
-import { defineCascade } from "@convex-dev/cascade";
+import { defineCascade } from "@convex-dev/cascade-delete";
 import { components, internal } from "./_generated/api";
 import { internalMutation } from "./_generated/server"; // or your trigger-wrapped one
 import schema from "./schema";
 
-const rules = defineCascade(components.cascade, schema, {
+const rules = defineCascade(components.cascadeDelete, schema, {
   users: { workspaceId: "cascade" },
   channels: { workspaceId: "cascade" },
   messages: { channelId: "cascade", authorId: "setNull" },
@@ -88,14 +88,14 @@ export const deleteStatus = query({
 //     deleted, nulled, byTable, blockedBy?, error? }
 ```
 
-## React hooks (`@convex-dev/cascade/react`)
+## React hooks (`@convex-dev/cascade-delete/react`)
 
 Subscribe to live progress or drive a delete button (handling inline small
 deletes, background jobs, inline `restrict` errors, and `retry` / `cancel` in
 one hook):
 
 ```tsx
-import { useCascadeDelete, useCascadeProgress, useCascadeJobs } from "@convex-dev/cascade/react";
+import { useCascadeDelete, useCascadeProgress, useCascadeJobs } from "@convex-dev/cascade-delete/react";
 
 const del = useCascadeDelete({
   delete: api.workspaces.remove,
@@ -150,11 +150,11 @@ When using `convex-helpers` `Triggers`, keep `triggers` in its own
 `convex/triggers.ts` file so `cascade.ts` and `functions.ts` don't form an
 import cycle (see `example/convex/`).
 
-### ESLint rule (`@convex-dev/cascade/eslint`)
+### ESLint rule (`@convex-dev/cascade-delete/eslint`)
 
 ```js
 // eslint.config.js
-import cascadePlugin from "@convex-dev/cascade/eslint";
+import cascadePlugin from "@convex-dev/cascade-delete/eslint";
 
 export default [
   // ...your existing configs

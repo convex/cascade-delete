@@ -19,8 +19,8 @@ export default defineConfig({
   resolve: {
     alias: {
       "@example": fileURLToPath(new URL("../example/src", import.meta.url)),
-      "@convex-dev/cascade/react": fileURLToPath(new URL("../dist/react/index.js", import.meta.url)),
-      "@convex-dev/cascade": fileURLToPath(new URL("../dist/client/index.js", import.meta.url)),
+      "@convex-dev/cascade-delete/react": fileURLToPath(new URL("../dist/react/index.js", import.meta.url)),
+      "@convex-dev/cascade-delete": fileURLToPath(new URL("../dist/client/index.js", import.meta.url)),
     },
     dedupe: ["react", "react-dom", "convex"],
   },

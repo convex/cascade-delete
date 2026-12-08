@@ -35,7 +35,7 @@ async function bumpRowCount(ctx: MutationCtx, table: string, by: number) {
 
 /**
  * Real convex-helpers Triggers: keeps `rowCounts` accurate across every
- * insert and delete, including deletes executed by `@convex-dev/cascade`.
+ * insert and delete, including deletes executed by `@convex-dev/cascade-delete`.
  *
  * Kept in its own file so both `cascade.ts` (for `rules.step`) and
  * `functions.ts` (for app mutations) can import it without an import cycle.
@@ -61,7 +61,7 @@ for (const table of TRACKED_TABLES) {
       if (table === "users") {
         const userDoc = change.oldDoc as { name?: string; workspaceId: Id<"workspaces"> };
         if (userDoc.name === "rogue-trigger") {
-          // eslint-disable-next-line @convex-dev/cascade/no-direct-delete -- intentionally testing runtime guard inside triggers
+          // eslint-disable-next-line @convex-dev/cascade-delete/no-direct-delete -- intentionally testing runtime guard inside triggers
           await ctx.db.delete("workspaces", userDoc.workspaceId);
         }
       }
@@ -70,7 +70,7 @@ for (const table of TRACKED_TABLES) {
       if (table === "reactions") {
         const reactionDoc = change.oldDoc as { emoji?: string; messageId: Id<"messages"> };
         if (reactionDoc.emoji === "rogue") {
-          // eslint-disable-next-line @convex-dev/cascade/no-direct-delete -- intentionally testing runtime guard inside triggers
+          // eslint-disable-next-line @convex-dev/cascade-delete/no-direct-delete -- intentionally testing runtime guard inside triggers
           await ctx.db.delete("messages", reactionDoc.messageId);
         }
       }

@@ -1,8 +1,8 @@
 # Guards, Triggers & ESLint
 
-Convex itself doesn't know about `@convex-dev/cascade`. Without a guard, app code (or a coding agent) can accidentally call `ctx.db.delete("workspaces", id)` directly and silently orphan every child document.
+Convex itself doesn't know about `@convex-dev/cascade-delete`. Without a guard, app code (or a coding agent) can accidentally call `ctx.db.delete("workspaces", id)` directly and silently orphan every child document.
 
-`@convex-dev/cascade` prevents bypasses at two layers: a runtime guard (`cascade.wrapDB`) and an ESLint plugin (`@convex-dev/cascade/eslint`).
+`@convex-dev/cascade-delete` prevents bypasses at two layers: a runtime guard (`cascade.wrapDB`) and an ESLint plugin (`@convex-dev/cascade-delete/eslint`).
 
 ## Runtime guard (`cascade.wrapDB`) + `convex-helpers` `Triggers`
 
@@ -19,7 +19,7 @@ export const triggers = new Triggers<DataModel>();
 
 ```ts
 // convex/cascade.ts
-const rules = defineCascade(components.cascade, schema, { /* ... */ });
+const rules = defineCascade(components.cascadeDelete, schema, { /* ... */ });
 
 const stepInternalMutation = customMutation(
   rawInternalMutation,
@@ -48,13 +48,13 @@ export const internalMutation = customMutation(
 
 > **Trigger safety note:** Because the root document is deleted in the first transaction before its direct children are cleaned up in later steps, delete triggers on child tables must null-check parent lookups (`const ws = await ctx.db.get("workspaces", id); if (ws) ...`) instead of asserting non-null.
 
-## ESLint plugin (`@convex-dev/cascade/eslint`)
+## ESLint plugin (`@convex-dev/cascade-delete/eslint`)
 
 Zero-dependency ESLint flat-config plugin that flags accidental `ctx.db.delete(...)` calls on protected tables before runtime:
 
 ```js
 // eslint.config.js
-import cascadePlugin from "@convex-dev/cascade/eslint";
+import cascadePlugin from "@convex-dev/cascade-delete/eslint";
 
 export default [
   // ...your existing configs

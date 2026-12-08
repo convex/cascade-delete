@@ -1,11 +1,11 @@
-import { defineCascade } from "@convex-dev/cascade";
+import { defineCascade } from "@convex-dev/cascade-delete";
 import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
 import { components, internal } from "./_generated/api";
 import { internalMutation as rawInternalMutation } from "./_generated/server";
 import schema from "./schema";
 import { triggers } from "./triggers";
 
-export const rules = defineCascade(components.cascade, schema, {
+export const rules = defineCascade(components.cascadeDelete, schema, {
   users: { workspaceId: "cascade" },
   channels: { workspaceId: "cascade" },
   messages: { channelId: "cascade", authorId: "setNull" },

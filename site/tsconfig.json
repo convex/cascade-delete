@@ -14,8 +14,8 @@
     "types": ["vite/client"],
     "paths": {
       "@example/*": ["../example/src/*"],
-      "@convex-dev/cascade": ["../dist/client/index.d.ts"],
-      "@convex-dev/cascade/react": ["../dist/react/index.d.ts"]
+      "@convex-dev/cascade-delete": ["../dist/client/index.d.ts"],
+      "@convex-dev/cascade-delete/react": ["../dist/react/index.d.ts"]
     }
   },
   "include": ["src", "vite.config.ts"]

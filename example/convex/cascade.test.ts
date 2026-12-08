@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { isRestrictedError } from "@convex-dev/cascade";
+import { isRestrictedError } from "@convex-dev/cascade-delete";
 import { api, components, internal } from "./_generated/api";
 import { initConvexTest } from "./setup.test";
 
@@ -388,7 +388,7 @@ describe("cycles & no-progress guard", () => {
   test("fails cleanly after 3 consecutive steps with no progress", async () => {
     const t = initConvexTest();
     const jobId = await t.run(async (ctx) => {
-      return await ctx.runMutation(components.cascade.jobs.start, {
+      return await ctx.runMutation(components.cascadeDelete.jobs.start, {
         target: { kind: "row", table: "workspaces", id: "fake-ws" },
         dedupKey: "row:fake-ws",
         stepHandle: "function://noop",
@@ -401,7 +401,7 @@ describe("cycles & no-progress guard", () => {
     // Pushing a fresh frame (deep descent) counts as progress and does not fail.
     for (let i = 0; i < 4; i++) {
       const state = await t.run((ctx) =>
-        ctx.runMutation(components.cascade.jobs.commit, {
+        ctx.runMutation(components.cascadeDelete.jobs.commit, {
           jobId,
           gen: 0,
           popped: [],
@@ -414,7 +414,7 @@ describe("cycles & no-progress guard", () => {
 
     // Re-pushing a frame already on the stack or doing nothing 3 times fails.
     const s1 = await t.run((ctx) =>
-      ctx.runMutation(components.cascade.jobs.commit, {
+      ctx.runMutation(components.cascadeDelete.jobs.commit, {
         jobId,
         gen: 0,
         popped: [],
@@ -425,7 +425,7 @@ describe("cycles & no-progress guard", () => {
     expect(s1).toBe("running");
 
     const s2 = await t.run((ctx) =>
-      ctx.runMutation(components.cascade.jobs.commit, {
+      ctx.runMutation(components.cascadeDelete.jobs.commit, {
         jobId,
         gen: 0,
         popped: [],
@@ -436,7 +436,7 @@ describe("cycles & no-progress guard", () => {
     expect(s2).toBe("running");
 
     const s3 = await t.run((ctx) =>
-      ctx.runMutation(components.cascade.jobs.commit, {
+      ctx.runMutation(components.cascadeDelete.jobs.commit, {
         jobId,
         gen: 0,
         popped: [],
@@ -447,7 +447,7 @@ describe("cycles & no-progress guard", () => {
     expect(s3).toBe("failed");
 
     const status = await t.run((ctx) =>
-      ctx.runQuery(components.cascade.jobs.status, { jobId }),
+      ctx.runQuery(components.cascadeDelete.jobs.status, { jobId }),
     );
     expect(status?.state).toBe("failed");
     expect(status?.error).toContain("no progress");
@@ -527,26 +527,26 @@ describe("cleanup", () => {
 
     expect(
       await t.run((ctx) =>
-        ctx.runQuery(components.cascade.jobs.status, { jobId: oldDone.jobId! }),
+        ctx.runQuery(components.cascadeDelete.jobs.status, { jobId: oldDone.jobId! }),
       ),
     ).toBeNull();
     expect(
       await t.run((ctx) =>
-        ctx.runQuery(components.cascade.jobs.status, { jobId: oldCanceled.jobId! }),
+        ctx.runQuery(components.cascadeDelete.jobs.status, { jobId: oldCanceled.jobId! }),
       ),
     ).toBeNull();
     // Blocked and recent jobs are preserved.
     expect(
       (
         await t.run((ctx) =>
-          ctx.runQuery(components.cascade.jobs.status, { jobId: oldBlocked.jobId! }),
+          ctx.runQuery(components.cascadeDelete.jobs.status, { jobId: oldBlocked.jobId! }),
         )
       )?.state,
     ).toBe("blocked");
     expect(
       (
         await t.run((ctx) =>
-          ctx.runQuery(components.cascade.jobs.status, { jobId: recentDone.jobId! }),
+          ctx.runQuery(components.cascadeDelete.jobs.status, { jobId: recentDone.jobId! }),
         )
       )?.state,
     ).toBe("done");
@@ -929,7 +929,7 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
 
     // #17: Table-only component list orders strictly by creation time (newest `done` before older `blocked`).
     const tableOnlyTop1 = await t.run((ctx) =>
-      ctx.runQuery(components.cascade.jobs.list, { table: "fsFolders", limit: 1 }),
+      ctx.runQuery(components.cascadeDelete.jobs.list, { table: "fsFolders", limit: 1 }),
     );
     expect(tableOnlyTop1).toHaveLength(1);
     expect(tableOnlyTop1[0].jobId).toBe(doneIds[1]);
@@ -937,12 +937,12 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
 
     // #19: Empty string table filter returns [] (not jobs from every table).
     expect(
-      await t.run((ctx) => ctx.runQuery(components.cascade.jobs.list, { table: "", limit: 10 })),
+      await t.run((ctx) => ctx.runQuery(components.cascadeDelete.jobs.list, { table: "", limit: 10 })),
     ).toEqual([]);
     expect(
       (
         await t.run((ctx) =>
-          ctx.runQuery(components.cascade.jobs.listPage, {
+          ctx.runQuery(components.cascadeDelete.jobs.listPage, {
             table: "",
             numItems: 10,
             cursor: null,
@@ -953,7 +953,7 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
 
     // #20: limit: 0 returns [].
     expect(
-      await t.run((ctx) => ctx.runQuery(components.cascade.jobs.list, { limit: 0 })),
+      await t.run((ctx) => ctx.runQuery(components.cascadeDelete.jobs.list, { limit: 0 })),
     ).toEqual([]);
 
     // retryJob rejects unrelated workspace jobs.

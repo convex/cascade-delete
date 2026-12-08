@@ -8,7 +8,7 @@ import { triggers } from "./triggers";
 
 /**
  * App mutation builders with both real convex-helpers Triggers and the
- * `@convex-dev/cascade` direct-delete guard.
+ * `@convex-dev/cascade-delete` direct-delete guard.
  *
  * Wrapping `triggers.wrapDB` outside `cascade.wrapDB` ensures:
  * - Direct `ctx.db.delete(...)` on a protected parent table throws

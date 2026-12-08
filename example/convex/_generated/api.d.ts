@@ -67,5 +67,5 @@ export declare const internal: FilterApi<
 >;
 
 export declare const components: {
-  cascade: import("@convex-dev/cascade/_generated/component.js").ComponentApi<"cascade">;
+  cascadeDelete: import("@convex-dev/cascade-delete/_generated/component.js").ComponentApi<"cascadeDelete">;
 };

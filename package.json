@@ -1,5 +1,5 @@
 {
-  "name": "@convex-dev/cascade",
+  "name": "@convex-dev/cascade-delete",
   "description": "ON DELETE for Convex: cascade, setNull and restrict on v.id references, for parents of any size, plus batched delete-by-index-range for TTL clean-up.",
   "version": "0.0.1",
   "license": "Apache-2.0",

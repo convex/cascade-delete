@@ -1,6 +1,6 @@
 import { paginationOptsValidator } from "convex/server";
 import { ConvexError, v } from "convex/values";
-import type { Status } from "@convex-dev/cascade";
+import type { Status } from "@convex-dev/cascade-delete";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { query, type MutationCtx } from "./_generated/server";
@@ -256,7 +256,7 @@ export const setLock = mutation({
   },
 });
 
-/** Deletes a folder and everything nested underneath via `@convex-dev/cascade`. */
+/** Deletes a folder and everything nested underneath via `@convex-dev/cascade-delete`. */
 export const deleteFolder = mutation({
   args: { id: v.id("fsFolders") },
   handler: async (ctx, { id }) => {
@@ -267,7 +267,7 @@ export const deleteFolder = mutation({
   },
 });
 
-/** Deletes a single file via `@convex-dev/cascade` (enforces `fsLocks` restrict). */
+/** Deletes a single file via `@convex-dev/cascade-delete` (enforces `fsLocks` restrict). */
 export const deleteFile = mutation({
   args: { id: v.id("fsFiles") },
   handler: async (ctx, { id }) => {

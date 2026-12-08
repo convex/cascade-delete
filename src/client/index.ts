@@ -110,7 +110,7 @@ type RunQueryCtx = Pick<GenericQueryCtx<GenericDataModel>, "runQuery">;
  *
  * ```ts
  * // convex/cascade.ts
- * const rules = defineCascade(components.cascade, schema, {
+ * const rules = defineCascade(components.cascadeDelete, schema, {
  *   channels: { workspaceId: "cascade" },
  *   messages: { channelId: "cascade", authorId: "setNull" },
  *   invoices: { workspaceId: "restrict" },

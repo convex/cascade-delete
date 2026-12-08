@@ -120,16 +120,16 @@ describe("discoverProtectedTables", () => {
   });
 });
 
-describe("@convex-dev/cascade/eslint no-direct-delete", () => {
+describe("@convex-dev/cascade-delete/eslint no-direct-delete", () => {
   test("flags 2-arg ctx.db.delete on protected tables and allows leaf/non-db deletes (untyped)", () => {
     const linter = new Linter({ configType: "flat" });
     const config = [
       {
         files: ["**/*.ts"],
         languageOptions: { parser: tseslint.parser },
-        plugins: { "@convex-dev/cascade": cascadePlugin as any },
+        plugins: { "@convex-dev/cascade-delete": cascadePlugin as any },
         rules: {
-          "@convex-dev/cascade/no-direct-delete": [
+          "@convex-dev/cascade-delete/no-direct-delete": [
             "error",
             { tables: ["workspaces", "users"] },
           ],
@@ -261,7 +261,7 @@ describe("@convex-dev/cascade/eslint no-direct-delete", () => {
     );
 
     expect(messages).toHaveLength(3);
-    expect(messages.every((m) => m.ruleId === "@convex-dev/cascade/no-direct-delete")).toBe(true);
+    expect(messages.every((m) => m.ruleId === "@convex-dev/cascade-delete/no-direct-delete")).toBe(true);
     expect(messages.every((m) => m.message.includes('"workspaces"'))).toBe(true);
   });
 });

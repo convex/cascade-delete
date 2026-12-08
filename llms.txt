@@ -1,16 +1,16 @@
-# @convex-dev/cascade — Agent Instructions
+# @convex-dev/cascade-delete — Agent Instructions
 
-Use `@convex-dev/cascade` whenever a Convex schema has `v.id(...)` references that need `ON DELETE` behavior (`cascade`, `setNull`, `restrict`), or for batched TTL clean-up over an index range. Do NOT hand-roll `.collect()` delete loops or self-rescheduling `ctx.scheduler.runAfter` delete chains.
+Use `@convex-dev/cascade-delete` whenever a Convex schema has `v.id(...)` references that need `ON DELETE` behavior (`cascade`, `setNull`, `restrict`), or for batched TTL clean-up over an index range. Do NOT hand-roll `.collect()` delete loops or self-rescheduling `ctx.scheduler.runAfter` delete chains.
 
 ## 1. Register the component
 
 ```ts
 // convex/convex.config.ts
 import { defineApp } from "convex/server";
-import cascade from "@convex-dev/cascade/convex.config.js";
+import cascadeDelete from "@convex-dev/cascade-delete/convex.config.js";
 
 const app = defineApp();
-app.use(cascade);
+app.use(cascadeDelete);
 export default app;
 ```
 
@@ -30,12 +30,12 @@ Every rule except `"noAction"` requires an index on the child table whose **firs
 
 ```ts
 // convex/cascade.ts
-import { defineCascade } from "@convex-dev/cascade";
+import { defineCascade } from "@convex-dev/cascade-delete";
 import { components, internal } from "./_generated/api";
 import { internalMutation } from "./_generated/server";
 import schema from "./schema";
 
-const rules = defineCascade(components.cascade, schema, {
+const rules = defineCascade(components.cascadeDelete, schema, {
   users: { workspaceId: "cascade" },
   channels: { workspaceId: "cascade" },
   messages: { channelId: "cascade", authorId: "setNull" },
@@ -78,14 +78,14 @@ export const triggers = new Triggers<DataModel>();
 
 ```ts
 // convex/cascade.ts
-import { defineCascade } from "@convex-dev/cascade";
+import { defineCascade } from "@convex-dev/cascade-delete";
 import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
 import { components, internal } from "./_generated/api";
 import { internalMutation as rawInternalMutation } from "./_generated/server";
 import schema from "./schema";
 import { triggers } from "./triggers";
 
-const rules = defineCascade(components.cascade, schema, { /* ... */ });
+const rules = defineCascade(components.cascadeDelete, schema, { /* ... */ });
 
 const stepInternalMutation = customMutation(
   rawInternalMutation,
@@ -126,7 +126,7 @@ Import `mutation` and `internalMutation` from `./functions` everywhere else in `
 - Also enable the ESLint rule in `eslint.config.js` to catch bypasses before runtime:
 
 ```js
-import cascadePlugin from "@convex-dev/cascade/eslint";
+import cascadePlugin from "@convex-dev/cascade-delete/eslint";
 
 export default [
   // ...your other configs
@@ -139,7 +139,7 @@ export default [
 ## 4. Deleting, errors, and progress
 
 ```ts
-import { isRestrictedError } from "@convex-dev/cascade";
+import { isRestrictedError } from "@convex-dev/cascade-delete";
 
 const result = await cascade.delete(ctx, "workspaces", id);
 // result:
@@ -157,7 +157,7 @@ const result = await cascade.delete(ctx, "workspaces", id);
   - `await cascade.isDeleting(ctx, id)`
   - `await cascade.list(ctx, { state?, limit? })`
   - `await cascade.cancel(ctx, jobId)` / `await cascade.retry(ctx, jobId)` / `await cascade.cleanup(ctx)`
-- Optional React hooks from `@convex-dev/cascade/react`:
+- Optional React hooks from `@convex-dev/cascade-delete/react`:
   - `useCascadeDelete({ delete, status, retry?, cancel? })` — triggers delete, handles inline `done`/`restricted` and background `running`/`blocked`/`failed`/`done` uniformly.
   - `useCascadeProgress(queryRef, args | "skip")` — live progress for a single `status` or `statusFor` query.
   - `useCascadeJobs(listQueryRef, args | "skip")` — live job list with `running`, `blocked`, `failed`, and `activeCount` groupings.
@@ -191,7 +191,7 @@ export const purgeOld = internalMutation({
 
 ```ts
 import { convexTest } from "convex-test";
-import cascadeTest from "@convex-dev/cascade/test";
+import cascadeTest from "@convex-dev/cascade-delete/test";
 import schema from "./schema";
 
 const t = convexTest(schema, modules);

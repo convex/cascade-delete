@@ -13,7 +13,7 @@ const modules = import.meta.glob("./component/**/*.ts");
  */
 export function register<Schema extends SchemaDefinition<GenericSchema, boolean>>(
   t: TestConvex<Schema>,
-  name: string = "cascade",
+  name: string = "cascadeDelete",
 ) {
   workpool.register(t, `${name}/workpool`);
   return t.registerComponent(name, schema, modules) as unknown as ComponentApi;

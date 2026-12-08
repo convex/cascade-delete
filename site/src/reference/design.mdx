@@ -1,6 +1,6 @@
 # Architecture & Design
 
-Key engineering choices behind `@convex-dev/cascade`:
+Key engineering choices behind `@convex-dev/cascade-delete`:
 
 ## Root-first, descendants post-order
 
@@ -21,7 +21,7 @@ Non-leaf children are pushed 16 at a time as individual rows in the component's 
 
 ## Adaptive batch shrinking via Workpool `onComplete`
 
-A scheduled mutation that dies on a Convex transaction limit is not retried and its `try/catch` never runs. `@convex-dev/cascade` runs steps through a nested `@convex-dev/workpool` whose `onComplete` fires even on limit failures:
+A scheduled mutation that dies on a Convex transaction limit is not retried and its `try/catch` never runs. `@convex-dev/cascade-delete` runs steps through a nested `@convex-dev/workpool` whose `onComplete` fires even on limit failures:
 
 - Failure quarters `batchSize` (`256 → 64 → 16 → 4 → 1`) with backoff up to 16 s; 5 consecutive failures mark the job `failed` (never giving up before trying batch size `1`).
 - Success grows `batchSize` back by `1.5×` up to `256`.

@@ -9,7 +9,7 @@ import { triggers } from "./triggers";
 export const rawDeleteWorkspaceTwoArg = mutation({
   args: { id: v.id("workspaces") },
   handler: async (ctx, { id }) => {
-    // eslint-disable-next-line @convex-dev/cascade/no-direct-delete -- intentionally testing runtime guard
+    // eslint-disable-next-line @convex-dev/cascade-delete/no-direct-delete -- intentionally testing runtime guard
     await ctx.db.delete("workspaces", id);
   },
 });
@@ -17,7 +17,7 @@ export const rawDeleteWorkspaceTwoArg = mutation({
 export const rawDeleteWorkspaceOneArg = mutation({
   args: { id: v.id("workspaces") },
   handler: async (ctx, { id }) => {
-    // eslint-disable-next-line @convex-dev/explicit-table-ids, @convex-dev/cascade/no-direct-delete -- intentionally testing 1-arg runtime guard
+    // eslint-disable-next-line @convex-dev/explicit-table-ids, @convex-dev/cascade-delete/no-direct-delete -- intentionally testing 1-arg runtime guard
     await ctx.db.delete(id);
   },
 });
