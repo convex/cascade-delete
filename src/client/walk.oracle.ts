@@ -42,15 +42,16 @@
  * document deleted along the way, no surviving document still points at it via a
  * `cascade`, `setNull`, or `restrict` relation at the moment of deletion unless
  * both lie on a cycle (DESIGN.md:194, 199-201; README.md:74). For every `restrict`
- * blocker, a root blocker prevents all writes; a nested blocker pauses cleanly and
- * completes after the blocker is removed; and a non-leaf `deleteRange` does not
- * leave an earlier matched root's children orphaned when a later matched root
- * blocks (Decision by Mike Cann, GitHub mikecann, 2026-12-08: process one non-leaf
+ * blocker, a root blocker prevents all writes; when `walk` pauses on a nested
+ * blocker, removing that blocker and resuming the saved stack finishes the delete
+ * (inline step-1 rollback vs background job creation is owned by `runStep` in
+ * `src/client/index.ts`); and a non-leaf `deleteRange` does not leave an earlier
+ * matched root's children orphaned when a later matched root blocks
+ * (Decision by Mike Cann, GitHub mikecann, 2026-12-08: process one non-leaf
  * root at a time in `deleteRange`). For every step with write budget `W >= 1`
  * and range budget `R >= 1 + directRestrictRelations` (matching `budgetFor`),
  * `walk` performs at most `W` writes, pushes at most `min(16, W)` frames, and
- * stops before starting another relation once `ranges` reaches `R`
- * (DESIGN.md:128-141, 253-261).
+ * stays within `R` range queries across every step (DESIGN.md:128-141, 253-261).
  *
  * The model computes reachability and cycle membership directly on the input graph
  * without importing production code. Histories generate multi-table graphs with
@@ -213,7 +214,7 @@ const walkHistoryArb: fc.Arbitrary<WalkHistory> = fc.record({
   rangeBound: fc.integer({ min: 0, max: 6 }),
   budgetWrites: fc.integer({ min: 1, max: 32 }),
   budgetReads: fc.integer({ min: 2, max: 512 }),
-  budgetRanges: fc.integer({ min: 6, max: 64 }),
+  budgetRanges: fc.integer({ min: 4, max: 64 }),
   dropMidWalk: fc.constant(false),
 });
 
@@ -233,7 +234,7 @@ const cleanHistoryArb: fc.Arbitrary<WalkHistory> = fc.record({
   rangeBound: fc.integer({ min: 0, max: 6 }),
   budgetWrites: fc.integer({ min: 1, max: 32 }),
   budgetReads: fc.integer({ min: 2, max: 512 }),
-  budgetRanges: fc.integer({ min: 6, max: 64 }),
+  budgetRanges: fc.integer({ min: 4, max: 64 }),
   dropMidWalk: fc.boolean(),
 });
 
@@ -1416,10 +1417,11 @@ oracleProperty({
   owns: ["src/client/walk.ts"],
   law: {
     statement:
-      "For every graph with a restrict blocker, a root blocker changes nothing, a nested blocker pauses cleanly and finishes once cleared, and a non-leaf deleteRange never leaves an earlier matched root's children orphaned when a later matched root blocks.",
+      "For every graph with a restrict blocker, a root blocker changes nothing, pausing walk on a nested blocker and resuming the saved stack after clearing that blocker finishes the delete, and a non-leaf deleteRange never leaves an earlier matched root's children orphaned when a later matched root blocks.",
     authority:
       "README.md:73-77; DESIGN.md:158-163; Decision by Mike Cann (GitHub mikecann), 2026-12-08: process one non-leaf root at a time in deleteRange",
-    limits: "Direct children of a single deleted root may point at that root while its own job runs.",
+    limits:
+      "Direct children of a single deleted root may point at that root while its own job runs. Whether step 1 rolls back inline vs persists a background job is owned by `runStep` in `src/client/index.ts` and tested in `example/convex/cascade.test.ts`.",
   },
   histories: {
     arbitrary: walkHistoryArb,
@@ -1512,6 +1514,8 @@ oracleProperty({
   },
   driver: async (plan, observe) => {
     try {
+      // Run once to pause on the first blocker, then actually resume from that
+      // exact blocked DB state and saved stack (clearing each blocker as hit).
       const first = await executeCascade(plan, plan.budget, { clearLocksAndRetry: false });
       if (first.state === "restricted-root") observe("reach", "root-restrict");
       if (first.state === "blocked" && plan.mode === "deleteRangeFolders") {
@@ -1520,8 +1524,6 @@ oracleProperty({
       let afterRetry: RunSummary | null = null;
       if (first.state === "blocked") {
         afterRetry = await executeCascade(plan, plan.budget, { clearLocksAndRetry: true });
-        // Only count as a multi-step background retry when blocking happened on step >= 2
-        // (after at least one committed step, matching production's job boundary).
         if (plan.mode !== "deleteRangeFolders" && first.steps >= 2) {
           observe("reach", "nested-restrict-retry");
         }
@@ -1784,6 +1786,27 @@ oracleProperty({
           dropMidWalk: false,
         }),
       },
+      {
+        name: "non-leaf-range-respects-range-budget-across-step-2",
+        enters: ["range-budget-cutoff"],
+        build: (): WalkHistory => ({
+          folders: [
+            { ws: 1, parentIdx: -1, tag: 1 },
+            { ws: 1, parentIdx: -1, tag: 2 },
+          ],
+          members: [],
+          notes: [],
+          locks: [],
+          mode: "deleteRangeFolders",
+          targetIdx: 0,
+          rangeOp: "lt",
+          rangeBound: 5,
+          budgetWrites: 1,
+          budgetReads: 128,
+          budgetRanges: 4,
+          dropMidWalk: false,
+        }),
+      },
     ],
   },
   resolve: resolveHistory,
@@ -1857,7 +1880,10 @@ oracleProperty({
     ) {
       observe("reach", "leaf-range-single-batch");
     }
-    if (plan.mode === "deleteWorkspace" && tightRangeStep.maxRangesInStep === 2) {
+    if (
+      (plan.mode === "deleteWorkspace" && tightRangeStep.maxRangesInStep === 2) ||
+      (plan.mode === "deleteRangeFolders" && res.maxRangesInStep === plan.budget.ranges)
+    ) {
       observe("reach", "range-budget-cutoff");
     }
 
