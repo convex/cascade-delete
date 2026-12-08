@@ -1,23 +1,10 @@
-# `@convex-dev/cascade`
+# @convex-dev/cascade
 
-`ON DELETE` rules for Convex (`cascade`, `setNull`, `restrict`, `noAction`) that work on parents of any size. You declare once what happens to every `v.id` field when the document it points at is deleted. Missing a field is a TypeScript error and a startup error, so adding a new child table later can't silently leave orphans behind.
+When porting applications to Convex, agents often get confused around the correct way to implement cascading deletes on Convex. This component aims to help with that.
 
-Small trees (≤ 128 writes) finish atomically in your mutation just like Postgres. Big trees delete the root immediately so it vanishes from your UI right away, then clean up descendants bottom-up in background Workpool batches that shrink automatically if a step hits limits or heavy triggers.
+It offers a simple way to register what happens when one document is deleted such that one delete can cascade the deletion down to child documents.
 
-<div className="stat-grid">
-  <div className="stat-card">
-    <b>4 / 4</b>
-    <span>Voluntary agent adoption (Round 8 SQL-port eval)</span>
-  </div>
-  <div className="stat-card">
-    <b>-25-32%</b>
-    <span>Less Convex backend code on delete tasks</span>
-  </div>
-  <div className="stat-card">
-    <b>100,051 docs</b>
-    <span>Deleted on Convex cloud with Triggers in 392 steps</span>
-  </div>
-</div>
+It's designed in such a way to be efficient at small numbers of documents (&lt;100) up to very large numbers of documents (async deletion).
 
 ## Install
 

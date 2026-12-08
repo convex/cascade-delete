@@ -351,36 +351,6 @@ body {
   margin-bottom: 0;
 }
 
-/* Eval metric strip */
-.stat-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
-  gap: 10px;
-  margin: 18px 0 22px;
-}
-
-.stat-card {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 12px 14px;
-}
-
-.stat-card b {
-  display: block;
-  font-size: 20px;
-  line-height: 1.2;
-  color: var(--green);
-  font-variant-numeric: tabular-nums;
-}
-
-.stat-card span {
-  display: block;
-  margin-top: 3px;
-  font-size: 12px;
-  color: var(--muted);
-}
-
 /* Copy bar for llms.txt */
 .copy-bar {
   display: flex;
