@@ -8,6 +8,7 @@ function SidebarNav({ path, onPick }: { path: string; onPick?: () => void }) {
       <div className="ref-nav">
         {docPages.map((page) => {
           const current = page.path === path;
+          const Icon = page.Icon;
           return (
             <Link
               key={page.path}
@@ -16,7 +17,8 @@ function SidebarNav({ path, onPick }: { path: string; onPick?: () => void }) {
               aria-current={current ? "page" : undefined}
               onClick={onPick}
             >
-              {page.label}
+              <Icon />
+              <span>{page.label}</span>
             </Link>
           );
         })}

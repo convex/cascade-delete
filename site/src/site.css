@@ -67,12 +67,26 @@ body {
 }
 
 .site-head nav a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   color: var(--muted);
   text-decoration: none;
   font-size: 13.5px;
   font-weight: 500;
   padding: 6px 11px;
   border-radius: 6px;
+}
+
+.nav-ico {
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.site-head nav a.here .nav-ico,
+.ref-nav a.here .nav-ico {
+  opacity: 1;
+  color: var(--blue);
 }
 
 .site-head nav a:hover {

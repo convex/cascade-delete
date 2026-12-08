@@ -1,6 +1,7 @@
 import { StrictMode, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { DocsLayout } from "./DocsLayout";
+import { BookIcon, PlayIcon } from "./Icons";
 import { docByPath, docPages, resolveLegacyPath } from "./pages";
 import { Playground } from "./Playground";
 import { Link, usePath } from "./router";
@@ -45,10 +46,12 @@ function Header({ path }: { path: string }) {
       </Link>
       <nav aria-label="Primary">
         <Link href="/" className={!isPlayground ? "here" : undefined}>
-          Docs
+          <BookIcon />
+          <span>Docs</span>
         </Link>
         <Link href="/playground" className={isPlayground ? "here" : undefined}>
-          Playground
+          <PlayIcon />
+          <span>Playground</span>
         </Link>
       </nav>
     </header>
