@@ -266,55 +266,93 @@ export const deleteFile = mutation({
 });
 
 /**
- * Clears ONLY the specific `fsLocks` document blocking `jobId` and resumes it.
- * Reads `blockedBy` from the job itself so a caller cannot clear an unrelated lock.
+ * Clears ONLY the specific `fsLocks` document the user saw blocking `jobId`
+ * and resumes it. If the job has already moved on to a different blocker
+ * (e.g. a stale second-tab click), this is a safe no-op.
  */
 export const unlockAndRetry = mutation({
-  args: { jobId: v.string() },
+  args: {
+    jobId: v.string(),
+    expectedLockId: v.id("fsLocks"),
+  },
   returns: v.null(),
-  handler: async (ctx, { jobId }) => {
+  handler: async (ctx, { jobId, expectedLockId }) => {
     const job = await cascade.status(ctx, jobId);
     if (!isFsJob(job)) {
       throw new ConvexError("File-system cascade job not found");
     }
-    if (job.state !== "blocked" || job.blockedBy?.table !== "fsLocks") {
-      throw new ConvexError("Job is not blocked on a file lock");
+    if (
+      job.state !== "blocked" ||
+      job.blockedBy?.table !== "fsLocks" ||
+      job.blockedBy.id !== expectedLockId
+    ) {
+      return null;
     }
-    const lockId = ctx.db.normalizeId("fsLocks", job.blockedBy.id);
-    if (lockId) {
-      const lock = await ctx.db.get("fsLocks", lockId);
-      if (lock) await ctx.db.delete("fsLocks", lockId);
-    }
+    const lock = await ctx.db.get("fsLocks", expectedLockId);
+    if (lock) await ctx.db.delete("fsLocks", expectedLockId);
     await cascade.retry(ctx, jobId);
     return null;
   },
 });
 
 /**
- * File-system cascade jobs only: fetches active (`running`, `blocked`, `failed`)
- * jobs separately so unresolved jobs are never pushed out by newer finished jobs.
+ * File-system cascade jobs only, queried by `target.table` at the index level
+ * so unrelated tables (e.g. `workspaces`) never consume slots. Active jobs
+ * (`running`, `blocked`, `failed`) are paginated up to `activeLimit` with an
+ * accurate `hasMoreActive` indicator so unresolved jobs are never silently lost.
  */
 export const listJobs = query({
-  args: { limit: v.optional(v.number()) },
-  handler: async (ctx, { limit }) => {
-    const finishedCap = Math.min(Math.max(1, limit ?? 30), 100);
-    const [running, blocked, failed, recent] = await Promise.all([
-      cascade.list(ctx, { state: "running", limit: 50 }),
-      cascade.list(ctx, { state: "blocked", limit: 50 }),
-      cascade.list(ctx, { state: "failed", limit: 50 }),
-      cascade.list(ctx, { limit: finishedCap }),
-    ]);
+  args: {
+    limit: v.optional(v.number()),
+    activeLimit: v.optional(v.number()),
+  },
+  handler: async (ctx, { limit, activeLimit }) => {
+    const finishedCap = Math.min(Math.max(1, limit ?? 30), 200);
+    const activeCap = Math.min(Math.max(1, Math.floor(activeLimit ?? 100)), 999);
+    const tables = ["fsFolders", "fsFiles"] as const;
+    const activeStates = ["running", "blocked", "failed"] as const;
+
+    const activeBuckets = await Promise.all(
+      tables.flatMap((table) =>
+        activeStates.map((state) =>
+          cascade.list(ctx, { table, state, limit: activeCap + 1 }),
+        ),
+      ),
+    );
+
+    const activeMerged: Status[] = [];
+    let hasMoreActive = false;
+    for (const bucket of activeBuckets) {
+      if (bucket.length > activeCap) hasMoreActive = true;
+      activeMerged.push(...bucket);
+    }
+    activeMerged.sort((a, b) => b.startedAt - a.startedAt);
+    if (activeMerged.length > activeCap) {
+      hasMoreActive = true;
+    }
+    const activeSlice = activeMerged.slice(0, activeCap);
+
+    const recentBuckets = await Promise.all(
+      tables.map((table) => cascade.list(ctx, { table, limit: finishedCap })),
+    );
+    const recentMerged = recentBuckets
+      .flat()
+      .sort((a, b) => (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt))
+      .slice(0, finishedCap);
 
     const seen = new Set<string>();
-    const merged: Status[] = [];
-    for (const bucket of [running, blocked, failed, recent]) {
-      for (const job of bucket) {
-        if (!isFsJob(job) || seen.has(job.jobId)) continue;
-        seen.add(job.jobId);
-        merged.push(job);
-      }
+    const jobs: Status[] = [];
+    for (const job of [...activeSlice, ...recentMerged]) {
+      if (seen.has(job.jobId)) continue;
+      seen.add(job.jobId);
+      jobs.push(job);
     }
-    return merged;
+
+    return {
+      jobs,
+      activeCount: activeSlice.length,
+      hasMoreActive,
+    };
   },
 });
 

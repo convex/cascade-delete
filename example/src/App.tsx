@@ -1,7 +1,6 @@
 import { Fragment, useMemo, useState } from "react";
 import { useMutation, usePaginatedQuery, useQuery } from "convex/react";
 import { isRestrictedError, type Status } from "@convex-dev/cascade";
-import { useCascadeJobs } from "@convex-dev/cascade/react";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 
@@ -187,9 +186,13 @@ function jobLabel(job: Status) {
 }
 
 export default function App() {
+  const [activeLimit, setActiveLimit] = useState(100);
   const summary = useQuery(api.fs.summary);
   const roots = usePaginatedQuery(api.fs.listRoots, {}, { initialNumItems: 25 });
-  const { jobs, activeCount } = useCascadeJobs(api.fs.listJobs, { limit: 30 });
+  const queueData = useQuery(api.fs.listJobs, { limit: 30, activeLimit });
+  const jobs = queueData?.jobs;
+  const activeCount = queueData?.activeCount ?? 0;
+  const hasMoreActive = queueData?.hasMoreActive ?? false;
 
   const seedTree = useMutation(api.fs.seedTree);
   const deleteFolder = useMutation(api.fs.deleteFolder);
@@ -202,9 +205,9 @@ export default function App() {
   const [pendingLocks, setPendingLocks] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<string | null>(null);
   const [inlineDone, setInlineDone] = useState<InlineRecord[]>([]);
-  // Local cutoff for "Clear done" so clearing this view hides all finished jobs
-  // immediately without pruning unrelated jobs in the shared cascade component.
-  const [clearedBefore, setClearedBefore] = useState<number>(0);
+  // Exact finished job IDs dismissed via "Clear done" — immune to browser clock skew
+  // so future completions are never hidden.
+  const [dismissedIds, setDismissedIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const visibleJobs = useMemo(() => {
     if (!jobs) return undefined;
@@ -212,9 +215,9 @@ export default function App() {
       if (job.state === "running" || job.state === "blocked" || job.state === "failed") {
         return true;
       }
-      return (job.finishedAt ?? job.startedAt) > clearedBefore;
+      return !dismissedIds.has(job.jobId);
     });
-  }, [jobs, clearedBefore]);
+  }, [jobs, dismissedIds]);
 
   const handleSeedRoot = async (prefix: string, count: number, withDeepLock = false) => {
     setToast(null);
@@ -424,7 +427,10 @@ export default function App() {
         <div className="bar">
           <div className="bar-title">
             <span>Deletion Queue</span>
-            <span className="count-pill">{activeCount} active</span>
+            <span className="count-pill">
+              {activeCount}
+              {hasMoreActive ? "+" : ""} active
+            </span>
           </div>
           <div className="actions">
             <button
@@ -432,11 +438,13 @@ export default function App() {
               className="mini"
               onClick={() => {
                 setInlineDone([]);
-                const maxServerTs = (jobs ?? []).reduce(
-                  (m, j) => Math.max(m, j.finishedAt ?? j.startedAt),
-                  0,
-                );
-                setClearedBefore(Math.max(Date.now(), maxServerTs));
+                setDismissedIds((prev) => {
+                  const next = new Set(prev);
+                  for (const j of jobs ?? []) {
+                    if (j.state === "done" || j.state === "canceled") next.add(j.jobId);
+                  }
+                  return next;
+                });
               }}
             >
               Clear done
@@ -484,7 +492,12 @@ export default function App() {
                     {job.blockedBy.table === "fsLocks" ? (
                       <button
                         type="button"
-                        onClick={() => void unlockAndRetry({ jobId: job.jobId })}
+                        onClick={() =>
+                          void unlockAndRetry({
+                            jobId: job.jobId,
+                            expectedLockId: job.blockedBy!.id as Id<"fsLocks">,
+                          })
+                        }
                       >
                         Unlock &amp; Retry
                       </button>
@@ -507,6 +520,18 @@ export default function App() {
               </div>
             );
           })}
+
+          {hasMoreActive && (
+            <div className="empty-cell" style={{ padding: 12 }}>
+              <button
+                type="button"
+                className="mini"
+                onClick={() => setActiveLimit((n) => n + 100)}
+              >
+                Show more active jobs
+              </button>
+            </div>
+          )}
 
           {inlineDone.map((item) => (
             <div className="job" key={item.id}>

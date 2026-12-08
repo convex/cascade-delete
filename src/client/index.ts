@@ -346,8 +346,24 @@ export class Cascade<DM extends GenericDataModel> {
   }
 
   /** Recent jobs, newest first, for an admin page. */
-  async list(ctx: RunQueryCtx, opts?: { state?: Status["state"]; limit?: number }) {
+  async list(
+    ctx: RunQueryCtx,
+    opts?: { state?: Status["state"]; table?: string; limit?: number },
+  ) {
     return await ctx.runQuery(this.component.jobs.list, opts ?? {});
+  }
+
+  /** Cursor-paginated jobs, newest first, optionally filtered by target table and/or state. */
+  async listPage(
+    ctx: RunQueryCtx,
+    opts: {
+      table?: string;
+      state?: Status["state"];
+      numItems: number;
+      cursor: string | null;
+    },
+  ) {
+    return await ctx.runQuery(this.component.jobs.listPage, opts);
   }
 
   /** Stops a job. What's deleted stays deleted. */

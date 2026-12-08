@@ -87,6 +87,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           limit?: number;
           state?: "running" | "blocked" | "failed" | "canceled" | "done";
+          table?: string;
         },
         Array<{
           blockedBy?: {
@@ -119,6 +120,52 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 table: string;
               };
         }>,
+        Name
+      >;
+      listPage: FunctionReference<
+        "query",
+        "internal",
+        {
+          cursor: string | null;
+          numItems: number;
+          state?: "running" | "blocked" | "failed" | "canceled" | "done";
+          table?: string;
+        },
+        {
+          continueCursor: string;
+          isDone: boolean;
+          page: Array<{
+            blockedBy?: {
+              field: string;
+              id: string;
+              parentId: string;
+              parentTable: string;
+              table: string;
+            };
+            byTable: Record<string, number>;
+            deleted: number;
+            error?: string;
+            finishedAt?: number;
+            jobId: string;
+            metadata?: any;
+            nulled: number;
+            startedAt: number;
+            state: "running" | "blocked" | "failed" | "canceled" | "done";
+            steps: number;
+            target:
+              | { id: string; kind: "row"; table: string }
+              | {
+                  index: string;
+                  kind: "range";
+                  ops: Array<{
+                    field: string;
+                    op: "eq" | "gt" | "gte" | "lt" | "lte";
+                    value: any;
+                  }>;
+                  table: string;
+                };
+          }>;
+        },
         Name
       >;
       load: FunctionReference<

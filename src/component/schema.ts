@@ -23,7 +23,8 @@ export default defineSchema({
     finishedAt: v.optional(v.number()),
   })
     .index("by_dedupKey", ["dedupKey"])
-    .index("by_state_finishedAt", ["state", "finishedAt"]),
+    .index("by_state_finishedAt", ["state", "finishedAt"])
+    .index("by_table_state", ["target.table", "state"]),
 
   /** The job's stack, one row per entry, top = highest seq. */
   frames: defineTable({

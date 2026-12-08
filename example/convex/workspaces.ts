@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { query } from "./_generated/server";
 import { cascade } from "./cascade";
 import { mutation } from "./functions";
@@ -50,11 +50,15 @@ export const listJobs = query({
   handler: async (ctx, args) => await cascade.list(ctx, args),
 });
 
-/** Carries on a delete that stopped on a restrict rule, once it's cleared. */
+/** Carries on a workspace delete that stopped on a restrict rule, once it's cleared. */
 export const retryDelete = mutation({
   args: { jobId: v.string() },
   returns: v.null(),
   handler: async (ctx, { jobId }) => {
+    const job = await cascade.status(ctx, jobId);
+    if (!job || job.target.table !== "workspaces") {
+      throw new ConvexError("Workspace cascade job not found");
+    }
     await cascade.retry(ctx, jobId);
     return null;
   },
@@ -65,6 +69,10 @@ export const cancelDelete = mutation({
   args: { jobId: v.string() },
   returns: v.null(),
   handler: async (ctx, { jobId }) => {
+    const job = await cascade.status(ctx, jobId);
+    if (!job || job.target.table !== "workspaces") {
+      throw new ConvexError("Workspace cascade job not found");
+    }
     await cascade.cancel(ctx, jobId);
     return null;
   },

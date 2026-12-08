@@ -346,20 +346,70 @@ export const statusFor = query({
   },
 });
 
-/** Recent jobs, newest first, optionally only those in one state. */
+/** Recent jobs, newest first, optionally filtered by state and/or target table. */
 export const list = query({
-  args: { state: v.optional(vStatus.fields.state), limit: v.optional(v.number()) },
+  args: {
+    state: v.optional(vStatus.fields.state),
+    table: v.optional(v.string()),
+    limit: v.optional(v.number()),
+  },
   returns: v.array(vStatus),
-  handler: async (ctx, { state, limit }) => {
-    const n = Math.min(limit ?? 50, 200);
-    const jobs = state
+  handler: async (ctx, { state, table, limit }) => {
+    const n = Math.min(Math.max(1, Math.floor(limit ?? 50)), 1000);
+    const jobs = table
       ? await ctx.db
           .query("jobs")
-          .withIndex("by_state_finishedAt", (q) => q.eq("state", state))
+          .withIndex("by_table_state", (q) =>
+            state ? q.eq("target.table", table).eq("state", state) : q.eq("target.table", table),
+          )
           .order("desc")
           .take(n)
-      : await ctx.db.query("jobs").order("desc").take(n);
+      : state
+        ? await ctx.db
+            .query("jobs")
+            .withIndex("by_state_finishedAt", (q) => q.eq("state", state))
+            .order("desc")
+            .take(n)
+        : await ctx.db.query("jobs").order("desc").take(n);
     return await Promise.all(jobs.map((j) => statusOf(ctx, j)));
+  },
+});
+
+/** Cursor-paginated job listing, optionally filtered by target table and/or state. */
+export const listPage = query({
+  args: {
+    table: v.optional(v.string()),
+    state: v.optional(vStatus.fields.state),
+    numItems: v.number(),
+    cursor: v.union(v.string(), v.null()),
+  },
+  returns: v.object({
+    page: v.array(vStatus),
+    isDone: v.boolean(),
+    continueCursor: v.string(),
+  }),
+  handler: async (ctx, { table, state, numItems, cursor }) => {
+    const clamped = Math.min(Math.max(1, Math.floor(numItems)), 200);
+    const res = table
+      ? await ctx.db
+          .query("jobs")
+          .withIndex("by_table_state", (q) =>
+            state ? q.eq("target.table", table).eq("state", state) : q.eq("target.table", table),
+          )
+          .order("desc")
+          .paginate({ numItems: clamped, cursor })
+      : state
+        ? await ctx.db
+            .query("jobs")
+            .withIndex("by_state_finishedAt", (q) => q.eq("state", state))
+            .order("desc")
+            .paginate({ numItems: clamped, cursor })
+        : await ctx.db.query("jobs").order("desc").paginate({ numItems: clamped, cursor });
+    return {
+      page: await Promise.all(res.page.map((j) => statusOf(ctx, j))),
+      isDone: res.isDone,
+      continueCursor: res.continueCursor,
+    };
   },
 });
 
