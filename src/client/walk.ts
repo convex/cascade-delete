@@ -87,9 +87,11 @@ export async function walk(
     db.query(table).withIndex(index, (q: any) => q.eq(field, id));
   const done = (blockedBy?: BlockedBy): WalkResult => ({ stack, popped, counts, blockedBy });
 
+  const restrictRels = (table: string) =>
+    (plan.into.get(table) ?? []).filter((r) => r.action === "restrict");
+
   const restricted = async (table: string, id: string) => {
-    for (const rel of plan.into.get(table) ?? []) {
-      if (rel.action !== "restrict") continue;
+    for (const rel of restrictRels(table)) {
       ranges++;
       const hit = await children(rel.child, rel.index, rel.field, id).first();
       if (hit) {
@@ -119,7 +121,12 @@ export async function walk(
         continue;
       }
       for (const doc of docs) {
-        if ((writes > 0 || popped.length > 0) && spent()) break;
+        if (
+          (writes > 0 || popped.length > 0) &&
+          (spent() || ranges + restrictRels(f.table).length > budget.ranges)
+        ) {
+          break;
+        }
         // Each row a range matches is a root: check, delete, then clear below.
         const blockedBy = await restricted(f.table, doc._id);
         if (blockedBy) return done(blockedBy);

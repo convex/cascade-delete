@@ -110,9 +110,11 @@ const oracleSchema = defineSchema({
   locks: defineTable({
     workspaceId: v.optional(v.id("workspaces")),
     folderId: v.optional(v.id("folders")),
+    backupFolderId: v.optional(v.id("folders")),
   })
     .index("by_workspaceId", ["workspaceId"])
-    .index("by_folderId", ["folderId"]),
+    .index("by_folderId", ["folderId"])
+    .index("by_backupFolderId", ["backupFolderId"]),
 });
 
 const oraclePlan: Plan = resolvePlan(oracleSchema, {
@@ -127,6 +129,7 @@ const oraclePlan: Plan = resolvePlan(oracleSchema, {
   locks: {
     workspaceId: "restrict",
     folderId: { action: "restrict", allowPartialBlock: true },
+    backupFolderId: { action: "restrict", allowPartialBlock: true },
   },
 });
 
@@ -214,7 +217,7 @@ const walkHistoryArb: fc.Arbitrary<WalkHistory> = fc.record({
   rangeBound: fc.integer({ min: 0, max: 6 }),
   budgetWrites: fc.integer({ min: 1, max: 32 }),
   budgetReads: fc.integer({ min: 2, max: 512 }),
-  budgetRanges: fc.integer({ min: 4, max: 64 }),
+  budgetRanges: fc.integer({ min: 5, max: 64 }),
   dropMidWalk: fc.constant(false),
 });
 
@@ -234,7 +237,7 @@ const cleanHistoryArb: fc.Arbitrary<WalkHistory> = fc.record({
   rangeBound: fc.integer({ min: 0, max: 6 }),
   budgetWrites: fc.integer({ min: 1, max: 32 }),
   budgetReads: fc.integer({ min: 2, max: 512 }),
-  budgetRanges: fc.integer({ min: 4, max: 64 }),
+  budgetRanges: fc.integer({ min: 5, max: 64 }),
   dropMidWalk: fc.boolean(),
 });
 
@@ -948,11 +951,22 @@ async function executeCascade(
   }
 
   function buildResult(state: RunSummary["state"]): RunSummary {
+    const matchedRangeFolderIds =
+      plan.mode === "deleteRangeFolders"
+        ? new Set(
+            plan.initial.folders
+              .filter((f) => matchesRange(f.tag, plan.rangeOp, plan.rangeBound))
+              .map((f) => f._id),
+          )
+        : null;
     const postOrderViolations: RunSummary["postOrderViolations"] = [];
     for (const ev of db.deleteEvents as DeleteEvent[]) {
       if (ev.isRoot) continue;
-      // Range-deleted rows are roots of their own subtrees in `deleteRange`.
-      if (plan.mode === "deleteRangeFolders" && ev.table === "folders") continue;
+      // Only skip actual range-matched roots; non-root descendant folders
+      // outside the range must still obey strict post-order before their children.
+      if (matchedRangeFolderIds && ev.table === "folders" && matchedRangeFolderIds.has(ev.id)) {
+        continue;
+      }
       if (plan.mode === "deleteRangeNotes" && ev.table === "notes") continue;
       for (const d of ev.danglingChildren) {
         if (!d.cyclic) {
@@ -1315,7 +1329,7 @@ oracleProperty({
   },
   histories: {
     arbitrary: walkHistoryArb,
-    states: ["sibling-parent-after-child"],
+    states: ["sibling-parent-after-child", "range-non-root-child-folder"],
     runs: 60,
     fixedSeeds: [303],
     constructed: [
@@ -1332,6 +1346,27 @@ oracleProperty({
           notes: [],
           locks: [{ kind: "folder", targetIdx: 0 }],
           mode: "deleteWorkspace",
+          targetIdx: 0,
+          rangeOp: "lt",
+          rangeBound: 3,
+          budgetWrites: 8,
+          budgetReads: 128,
+          budgetRanges: 16,
+          dropMidWalk: false,
+        }),
+      },
+      {
+        name: "range-delete-checks-post-order-on-out-of-range-child-folder",
+        enters: ["range-non-root-child-folder"],
+        build: (): WalkHistory => ({
+          folders: [
+            { ws: 1, parentIdx: -1, tag: 1 }, // matched by tag < 3
+            { ws: 1, parentIdx: 0, tag: 5 }, // outside range, non-root descendant!
+          ],
+          members: [],
+          notes: [{ folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 5 }],
+          locks: [],
+          mode: "deleteRangeFolders",
           targetIdx: 0,
           rangeOp: "lt",
           rangeBound: 3,
@@ -1360,6 +1395,17 @@ oracleProperty({
     });
     if (hasSiblingEdge && plan.mode === "deleteWorkspace") {
       observe("reach", "sibling-parent-after-child");
+    }
+    if (plan.mode === "deleteRangeFolders") {
+      const matchedIds = new Set(
+        plan.initial.folders
+          .filter((f) => matchesRange(f.tag, plan.rangeOp, plan.rangeBound))
+          .map((f) => f._id),
+      );
+      const hasOutOfRangeChild = plan.initial.folders.some(
+        (f) => !matchedIds.has(f._id) && f.parentId !== null && matchedIds.has(f.parentId),
+      );
+      if (hasOutOfRangeChild) observe("reach", "range-non-root-child-folder");
     }
     observe("postOrder", {
       state: res.state,
@@ -1803,7 +1849,52 @@ oracleProperty({
           rangeBound: 5,
           budgetWrites: 1,
           budgetReads: 128,
-          budgetRanges: 4,
+          budgetRanges: 5,
+          dropMidWalk: false,
+        }),
+      },
+      {
+        name: "non-leaf-range-with-two-restrict-relations-stays-within-budget",
+        enters: ["range-budget-cutoff"],
+        build: (): WalkHistory => ({
+          folders: [
+            { ws: 1, parentIdx: -1, tag: 1 },
+            { ws: 1, parentIdx: -1, tag: 2 },
+            { ws: 1, parentIdx: -1, tag: 3 },
+            { ws: 1, parentIdx: -1, tag: 4 },
+            { ws: 1, parentIdx: -1, tag: 5 },
+          ],
+          members: [],
+          notes: [],
+          locks: [],
+          mode: "deleteRangeFolders",
+          targetIdx: 0,
+          rangeOp: "lt",
+          rangeBound: 6,
+          budgetWrites: 11,
+          budgetReads: 128,
+          budgetRanges: 23,
+          dropMidWalk: false,
+        }),
+      },
+      {
+        name: "non-leaf-range-uses-exact-range-budget-for-second-folder",
+        enters: ["range-budget-cutoff"],
+        build: (): WalkHistory => ({
+          folders: [
+            { ws: 1, parentIdx: -1, tag: 1 },
+            { ws: 1, parentIdx: -1, tag: 2 },
+          ],
+          members: [],
+          notes: [],
+          locks: [],
+          mode: "deleteRangeFolders",
+          targetIdx: 0,
+          rangeOp: "lt",
+          rangeBound: 5,
+          budgetWrites: 2,
+          budgetReads: 128,
+          budgetRanges: 10,
           dropMidWalk: false,
         }),
       },
@@ -1831,22 +1922,37 @@ oracleProperty({
       !plan.initial.locks.some((l) => l.workspaceId === plan.targetId) &&
       !plan.initial.members.some((m) => m.workspaceId === plan.targetId) &&
       plan.initial.folders.filter((f) => f.workspaceId === plan.targetId).length >= 2;
+    const matchedFolders =
+      plan.mode === "deleteRangeFolders"
+        ? plan.initial.folders.filter((f) => matchesRange(f.tag, plan.rangeOp, plan.rangeBound))
+        : [];
+    const expectExactTwoFolderRangeFit =
+      plan.mode === "deleteRangeFolders" &&
+      matchedFolders.length === 2 &&
+      plan.initial.notes.length === 0 &&
+      plan.initial.locks.length === 0 &&
+      plan.initial.folders.every((f) => f.parentId === null) &&
+      plan.budget.writes >= 2 &&
+      plan.budget.reads >= 20 &&
+      plan.budget.ranges === 10;
     return {
       maxAllowedWrites: plan.budget.writes,
       maxAllowedPushed: plan.mode === "deleteRangeNotes" ? 0 : Math.min(16, plan.budget.writes),
       expectReadCutoff,
       expectSingleBatchLeaf,
+      expectExactTwoFolderRangeFit,
       matchedLeafNotes,
-      tightRangeCap: 2,
+      tightRangeCap: plan.mode === "deleteRangeFolders" ? 3 : 2,
       expectMinimalNonLeafRead: wsHasNoMembersOrLocks,
     };
   },
   driver: async (plan, observe) => {
     const res = await executeCascade(plan, plan.budget);
-    // Also run a single step with tight range budget = 2 to verify `ranges >= budget.ranges` cutoff.
+    // Also run a single step with tight range budget = 1 + directRestrictRelations.
+    const tightCap = plan.mode === "deleteRangeFolders" ? 3 : 2;
     const tightRangeStep = await executeCascade(
       plan,
-      { writes: plan.budget.writes, reads: 256, ranges: 2 },
+      { writes: plan.budget.writes, reads: 256, ranges: tightCap },
       { maxSteps: 1 },
     );
     // Single step with reads = 1 on workspace->folders verifies `skip` counts only same-table frames.
@@ -1882,7 +1988,7 @@ oracleProperty({
     }
     if (
       (plan.mode === "deleteWorkspace" && tightRangeStep.maxRangesInStep === 2) ||
-      (plan.mode === "deleteRangeFolders" && res.maxRangesInStep === plan.budget.ranges)
+      (plan.mode === "deleteRangeFolders" && res.maxRangesInStep <= plan.budget.ranges && res.steps >= 2)
     ) {
       observe("reach", "range-budget-cutoff");
     }
@@ -1962,6 +2068,14 @@ oracleProperty({
         `leaf range with ample budget should delete all ${expected.matchedLeafNotes} docs in step 1, deleted ${out.firstStepWrites}`,
         "L5-step-bounds",
         { actual: out.firstStepWrites, expected: expected.matchedLeafNotes },
+      );
+    }
+    if (expected.expectExactTwoFolderRangeFit && out.firstStepWrites !== 2) {
+      return violation(
+        "bounds",
+        `2 empty folders fitting exact range budget (10) should delete both in step 1, deleted ${out.firstStepWrites}`,
+        "L5-step-bounds",
+        { actual: out.firstStepWrites, expected: 2 },
       );
     }
     return pass;
