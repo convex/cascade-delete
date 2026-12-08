@@ -2,14 +2,14 @@ import type { GenericDataModel, GenericDatabaseWriter } from "convex/server";
 import type { Plan, Relation } from "./rules.js";
 
 /** Non-enumerable symbol holding the underlying db when `cascade.wrapDB` is the outer wrapper. */
-export const CASCADE_BYPASS_DB = Symbol.for("@convex-dev/cascade-delete/bypassDb");
+const CASCADE_BYPASS_DB = Symbol.for("@convex-dev/cascade-delete/bypassDb");
 /**
  * Enumerable symbol attached to `ctx` by `cascade.wrapDB`. Object spread
  * (`{ ...ctx }` in `triggers.wrapDB` and `customCtx`) preserves it so
  * `cascade.step` can authorize one exact `(table, id)` delete at a time even
  * when `triggers.wrapDB` wraps outside `cascade.wrapDB`.
  */
-export const CASCADE_AUTHORIZE = Symbol.for("@convex-dev/cascade-delete/authorizeDelete");
+const CASCADE_AUTHORIZE = Symbol.for("@convex-dev/cascade-delete/authorizeDelete");
 const DIRECT_DELETE_ERROR = Symbol.for("@convex-dev/cascade-delete/directDeleteError");
 
 type AuthorizeDelete = (

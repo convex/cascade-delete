@@ -14,7 +14,7 @@ export type DiscoveryResult = {
 };
 
 /** Strips JS/TS line and block comments while preserving string literals. */
-export function stripComments(source: string): string {
+function stripComments(source: string): string {
   let out = "";
   let i = 0;
   const len = source.length;
@@ -386,7 +386,7 @@ function parseObjectEntries(body: string): ObjectEntry[] {
  * Resolves local variables, shorthand properties, and `as` / `satisfies`
  * wrappers, and records any constructs that couldn't be statically parsed.
  */
-export function extractSchemaIdTargets(
+function extractSchemaIdTargets(
   schemaSource: string,
   reasons: string[] = [],
 ): Map<string, string> {
@@ -492,7 +492,7 @@ export function extractSchemaIdTargets(
  * Extracts `{ table, field }` pairs with active rules (anything other than
  * `"noAction"`) from a file containing `defineCascade(...)`.
  */
-export function extractActiveCascadeFields(
+function extractActiveCascadeFields(
   cascadeSource: string,
   reasons: string[] = [],
 ): Array<{ table: string; field: string }> {

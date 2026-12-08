@@ -18,7 +18,7 @@ export type WalkResult = {
 /** How many non-leaf children to push at once. */
 const FANOUT = 16;
 
-export function applyOps(q: any, ops: RangeOp[]) {
+function applyOps(q: any, ops: RangeOp[]) {
   let r = q;
   for (const o of ops) r = r[o.op](o.field, o.value);
   return r;

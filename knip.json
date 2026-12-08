@@ -1,0 +1,19 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "src/component/schema.ts",
+    "src/component/jobs.ts",
+    "src/component/crons.ts",
+    "src/**/*.test.ts",
+    "src/**/*.oracle.ts",
+    "vitest.oracle.config.ts",
+    "example/src/main.tsx",
+    "example/vite.config.ts"
+  ],
+  "project": [
+    "src/**/*.ts",
+    "example/src/**/*.{ts,tsx}",
+    "example/convex/**/*.ts"
+  ],
+  "ignoreBinaries": ["tsc"]
+}

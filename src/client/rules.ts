@@ -94,7 +94,16 @@ export type Plan = {
 type FieldInfo =
   | { kind: "id"; table: string; clear: "null" | "unset" | null }
   | { kind: "unsupported"; why: string }
-  | { kind: "none" };
+  | null;
+
+function flattenUnion(members: any[]): any[] {
+  const out: any[] = [];
+  for (const m of members) {
+    if (m.kind === "union") out.push(...flattenUnion(m.members));
+    else out.push(m);
+  }
+  return out;
+}
 
 function fieldInfo(validator: any): FieldInfo {
   const optional = validator.isOptional === "optional";
@@ -102,9 +111,9 @@ function fieldInfo(validator: any): FieldInfo {
     return { kind: "id", table: validator.tableName, clear: optional ? "unset" : null };
   }
   if (validator.kind === "union") {
-    const members: any[] = validator.members;
+    const members = flattenUnion(validator.members);
     const ids = members.filter((m) => m.kind === "id");
-    if (ids.length === 0) return { kind: "none" };
+    if (ids.length === 0) return null;
     const tables = new Set(ids.map((m) => m.tableName));
     const others = members.filter((m) => m.kind !== "id");
     if (tables.size > 1 || others.some((m) => m.kind !== "null")) {
@@ -117,13 +126,13 @@ function fieldInfo(validator: any): FieldInfo {
       clear: hasNull ? "null" : optional ? "unset" : null,
     };
   }
-  if (validator.kind === "array" && validator.element?.kind === "id") {
+  if (validator.kind === "array" && validator.element.kind === "id") {
     return {
       kind: "unsupported",
       why: "it's an array of ids, and Convex can't index arrays. Use a join table with one v.id field per side instead",
     };
   }
-  return { kind: "none" };
+  return null;
 }
 
 const ORDER = { restrict: 0, setNull: 1, cascade: 2 } as const;
@@ -142,21 +151,27 @@ export function resolvePlan(
 
   for (const [table, def] of Object.entries(schema.tables) as [string, any][]) {
     const fields: Record<string, any> =
-      def.validator?.kind === "object" ? def.validator.fields : {};
-    const tableRules = rules[table] ?? {};
+      def.validator.kind === "object" ? def.validator.fields : {};
+    const tableRules = (Object.hasOwn(rules, table) ? rules[table] : undefined) ?? {};
     for (const [field, validator] of Object.entries(fields)) {
       const info = fieldInfo(validator);
-      const spec = tableRules[field];
+      const spec = Object.hasOwn(tableRules, field) ? tableRules[field] : undefined;
+      if (info === null || (info.kind === "id" && info.table.startsWith("_"))) {
+        if (spec !== undefined) {
+          problems.push(`${table}.${field} isn't a v.id field of an app table, so remove its rule.`);
+        }
+        continue;
+      }
       if (info.kind === "unsupported") {
         if (spec !== undefined) {
           problems.push(`${table}.${field} can't have an ON DELETE rule: ${info.why}.`);
         }
         continue;
       }
-      if (info.kind === "none" || info.table.startsWith("_")) {
-        if (spec !== undefined) {
-          problems.push(`${table}.${field} isn't a v.id field of an app table, so remove its rule.`);
-        }
+      if (!Object.hasOwn(schema.tables, info.table)) {
+        problems.push(
+          `${table}.${field} references v.id("${info.table}"), but "${info.table}" isn't a table in the schema.`,
+        );
         continue;
       }
       if (spec === undefined) {
@@ -165,9 +180,21 @@ export function resolvePlan(
         );
         continue;
       }
-      const s = typeof spec === "string" ? { action: spec } : spec;
+      const s: { action: unknown; index?: string; allowPartialBlock?: unknown } =
+        typeof spec === "string"
+          ? { action: spec }
+          : spec && typeof spec === "object"
+            ? spec
+            : { action: spec };
       if (s.action === "noAction") continue;
-      if (s.action === "setNull" && info.clear === null) {
+      if (typeof s.action !== "string" || !Object.hasOwn(ORDER, s.action)) {
+        problems.push(
+          `${table}.${field} has unknown ON DELETE action "${String(s.action)}". Use "cascade", "setNull", "restrict", or "noAction".`,
+        );
+        continue;
+      }
+      const action = s.action as Exclude<OnDelete, "noAction">;
+      if (action === "setNull" && info.clear === null) {
         problems.push(
           `${table}.${field} uses setNull, but the field can't be null or missing. Make it v.optional(v.id("${info.table}")) or v.union(v.id("${info.table}"), v.null()), or pick another action.`,
         );
@@ -200,20 +227,22 @@ export function resolvePlan(
         child: table,
         field,
         parent: info.table,
-        action: s.action,
+        action,
         index,
         clear: info.clear,
-        allowPartialBlock: !!s.allowPartialBlock,
+        allowPartialBlock: s.allowPartialBlock === true,
       });
     }
     for (const field of Object.keys(tableRules)) {
-      if (!(field in fields)) {
+      if (!Object.hasOwn(fields, field)) {
         problems.push(`${table}.${field} has a rule but isn't a field of ${table}.`);
       }
     }
   }
   for (const table of Object.keys(rules)) {
-    if (!(table in schema.tables)) problems.push(`"${table}" has rules but isn't a table in the schema.`);
+    if (!Object.hasOwn(schema.tables, table)) {
+      problems.push(`"${table}" has rules but isn't a table in the schema.`);
+    }
   }
 
   // A restrict on a table that a cascade can reach means a big delete could
@@ -241,7 +270,7 @@ export function resolvePlan(
   let maxRelations = 0;
   for (const list of into.values()) {
     list.sort((a, b) => ORDER[a.action] - ORDER[b.action]);
-    if (list.length > maxRelations) maxRelations = list.length;
+    maxRelations = Math.max(maxRelations, list.length);
   }
   return { into, maxRelations };
 }
