@@ -447,8 +447,14 @@ body {
   padding: 16px 20px 24px;
 }
 
+.playground-hint {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+
 .playground-page .shell {
-  height: calc(100vh - 96px);
+  height: calc(100vh - 128px);
   max-width: 100%;
 }
 

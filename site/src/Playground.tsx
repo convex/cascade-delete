@@ -13,6 +13,12 @@ export function Playground({ inline = false }: { inline?: boolean }) {
   }
   return (
     <div className={inline ? "inline-playground" : "playground-page"}>
+      {!inline && (
+        <p className="playground-hint">
+          Try adding some files to the file system, then try deleting a folder. Notice how its
+          children are deleted in a cascading manner.
+        </p>
+      )}
       <ConvexProvider client={playgroundClient}>
         <FileSystemApp />
       </ConvexProvider>
