@@ -24,6 +24,8 @@ export default defineSchema({
   })
     .index("by_dedupKey", ["dedupKey"])
     .index("by_state_finishedAt", ["state", "finishedAt"])
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes -- by_table sorts by _creationTime; by_table_state sorts by state
+    .index("by_table", ["target.table"])
     .index("by_table_state", ["target.table", "state"]),
 
   /** The job's stack, one row per entry, top = highest seq. */

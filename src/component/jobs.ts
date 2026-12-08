@@ -355,22 +355,30 @@ export const list = query({
   },
   returns: v.array(vStatus),
   handler: async (ctx, { state, table, limit }) => {
-    const n = Math.min(Math.max(1, Math.floor(limit ?? 50)), 1000);
-    const jobs = table
-      ? await ctx.db
-          .query("jobs")
-          .withIndex("by_table_state", (q) =>
-            state ? q.eq("target.table", table).eq("state", state) : q.eq("target.table", table),
-          )
-          .order("desc")
-          .take(n)
-      : state
+    const n = Math.min(Math.max(0, Math.floor(limit ?? 50)), 200);
+    if (n === 0) return [];
+    const jobs =
+      table !== undefined && state !== undefined
         ? await ctx.db
             .query("jobs")
-            .withIndex("by_state_finishedAt", (q) => q.eq("state", state))
+            .withIndex("by_table_state", (q) =>
+              q.eq("target.table", table).eq("state", state),
+            )
             .order("desc")
             .take(n)
-        : await ctx.db.query("jobs").order("desc").take(n);
+        : table !== undefined
+          ? await ctx.db
+              .query("jobs")
+              .withIndex("by_table", (q) => q.eq("target.table", table))
+              .order("desc")
+              .take(n)
+          : state !== undefined
+            ? await ctx.db
+                .query("jobs")
+                .withIndex("by_state_finishedAt", (q) => q.eq("state", state))
+                .order("desc")
+                .take(n)
+            : await ctx.db.query("jobs").order("desc").take(n);
     return await Promise.all(jobs.map((j) => statusOf(ctx, j)));
   },
 });
@@ -390,21 +398,28 @@ export const listPage = query({
   }),
   handler: async (ctx, { table, state, numItems, cursor }) => {
     const clamped = Math.min(Math.max(1, Math.floor(numItems)), 200);
-    const res = table
-      ? await ctx.db
-          .query("jobs")
-          .withIndex("by_table_state", (q) =>
-            state ? q.eq("target.table", table).eq("state", state) : q.eq("target.table", table),
-          )
-          .order("desc")
-          .paginate({ numItems: clamped, cursor })
-      : state
+    const res =
+      table !== undefined && state !== undefined
         ? await ctx.db
             .query("jobs")
-            .withIndex("by_state_finishedAt", (q) => q.eq("state", state))
+            .withIndex("by_table_state", (q) =>
+              q.eq("target.table", table).eq("state", state),
+            )
             .order("desc")
             .paginate({ numItems: clamped, cursor })
-        : await ctx.db.query("jobs").order("desc").paginate({ numItems: clamped, cursor });
+        : table !== undefined
+          ? await ctx.db
+              .query("jobs")
+              .withIndex("by_table", (q) => q.eq("target.table", table))
+              .order("desc")
+              .paginate({ numItems: clamped, cursor })
+          : state !== undefined
+            ? await ctx.db
+                .query("jobs")
+                .withIndex("by_state_finishedAt", (q) => q.eq("state", state))
+                .order("desc")
+                .paginate({ numItems: clamped, cursor })
+            : await ctx.db.query("jobs").order("desc").paginate({ numItems: clamped, cursor });
     return {
       page: await Promise.all(res.page.map((j) => statusOf(ctx, j))),
       isDone: res.isDone,

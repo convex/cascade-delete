@@ -724,8 +724,11 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
 
     await settle(t);
 
-    const { jobs } = await t.query(api.fs.listJobs, { limit: 5 });
-    const job = jobs.find((j) => j.jobId === r.jobId);
+    const blockedPage = await t.query(api.fs.listJobsByState, {
+      state: "blocked",
+      paginationOpts: { numItems: 10, cursor: null },
+    });
+    const job = blockedPage.page.find((j) => j.jobId === r.jobId);
     expect(job?.state).toBe("blocked");
     expect(job?.blockedBy?.table).toBe("fsLocks");
     expect((job?.metadata as { name?: string })?.name).toBe("legal-hold-test");
@@ -743,8 +746,8 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
 
     const after = await t.query(api.fs.summary, {});
     expect(after).toEqual({ folders: 0, files: 0, locks: 0 });
-    const finalRes = await t.query(api.fs.listJobs, { limit: 5 });
-    expect(finalRes.jobs.find((j) => j.jobId === r.jobId)?.state).toBe("done");
+    const finished = await t.query(api.fs.listFinishedJobs, { limit: 5 });
+    expect(finished.find((j) => j.jobId === r.jobId)?.state).toBe("done");
   });
 
   test("stale unlockAndRetry click cannot clear a second legal hold on the same job", async () => {
@@ -772,9 +775,12 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
     const del = await t.mutation(api.fs.deleteFolder, { id: rootId });
     await settle(t);
 
-    const firstBlock = (await t.query(api.fs.listJobs, { limit: 5 })).jobs.find(
-      (j) => j.jobId === del.jobId,
-    );
+    const firstBlock = (
+      await t.query(api.fs.listJobsByState, {
+        state: "blocked",
+        paginationOpts: { numItems: 5, cursor: null },
+      })
+    ).page.find((j) => j.jobId === del.jobId);
     expect(firstBlock?.state).toBe("blocked");
     const lockA = firstBlock!.blockedBy!.id as any;
 
@@ -782,9 +788,12 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
     await t.mutation(api.fs.unlockAndRetry, { jobId: del.jobId!, expectedLockId: lockA });
     await settle(t);
 
-    const secondBlock = (await t.query(api.fs.listJobs, { limit: 5 })).jobs.find(
-      (j) => j.jobId === del.jobId,
-    );
+    const secondBlock = (
+      await t.query(api.fs.listJobsByState, {
+        state: "blocked",
+        paginationOpts: { numItems: 5, cursor: null },
+      })
+    ).page.find((j) => j.jobId === del.jobId);
     expect(secondBlock?.state).toBe("blocked");
     const lockB = secondBlock!.blockedBy!.id as any;
     expect(lockB).not.toBe(lockA);
@@ -794,9 +803,12 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
     await settle(t);
 
     expect((await t.query(api.fs.summary, {})).locks).toBe(1);
-    const stillBlocked = (await t.query(api.fs.listJobs, { limit: 5 })).jobs.find(
-      (j) => j.jobId === del.jobId,
-    );
+    const stillBlocked = (
+      await t.query(api.fs.listJobsByState, {
+        state: "blocked",
+        paginationOpts: { numItems: 5, cursor: null },
+      })
+    ).page.find((j) => j.jobId === del.jobId);
     expect(stillBlocked?.state).toBe("blocked");
     expect(stillBlocked?.blockedBy?.id).toBe(lockB);
 
@@ -840,10 +852,10 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
     expect(await t.query(api.fs.summary, {})).toEqual({ folders: 0, files: 0, locks: 0 });
   });
 
-  test("listJobs isolates file-system jobs by table index and paginates active jobs accurately", async () => {
+  test("paginates active FS jobs without caps, orders table-only list by creation time, and handles empty table / limit 0", async () => {
     const t = initConvexTest();
 
-    // Create 2 blocked FS jobs.
+    // Create 2 older blocked FS jobs (plus 1 older running FS job left unsettled until later).
     const blockedIds: string[] = [];
     for (let i = 0; i < 2; i++) {
       const root = await t.mutation(api.fs.seedTree, {
@@ -857,16 +869,17 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
       blockedIds.push(res.jobId!);
     }
 
-    // Finish 3 newer FS background jobs.
-    for (let i = 0; i < 3; i++) {
+    // Finish 2 newer FS background jobs.
+    const doneIds: string[] = [];
+    for (let i = 0; i < 2; i++) {
       const id = await t.mutation(api.fs.seedTree, { name: `done-${i}`, count: 250 });
       await settle(t);
-      await t.mutation(api.fs.deleteFolder, { id });
+      const res = await t.mutation(api.fs.deleteFolder, { id });
       await settle(t);
+      doneIds.push(res.jobId!);
     }
 
-    // Create BOTH a blocked workspace job AND a newest running workspace job right inside
-    // the recent window so the underlying unscoped cascade.list definitely returns them.
+    // Create BOTH a blocked workspace job AND a newest running workspace job.
     const blockedWs = await t.mutation(internal.seed.workspace, {
       name: "blocked-ws",
       users: 2,
@@ -889,29 +902,59 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
     const freshWsJob = await t.mutation(api.workspaces.remove, { id: freshWs.workspaceId });
     expect(freshWsJob.status).toBe("running");
 
-    // Verify the unscoped component query really contains both workspace jobs.
+    // Verify unscoped component queries contain both workspace jobs.
     const rawRecent = await t.query(api.workspaces.listJobs, { limit: 2 });
     expect(rawRecent.some((j) => j.jobId === freshWsJob.jobId)).toBe(true);
     const rawBlocked = await t.query(api.workspaces.listJobs, { state: "blocked", limit: 5 });
     expect(rawBlocked.some((j) => j.jobId === blockedWsJob.jobId)).toBe(true);
 
-    // FS listJobs with activeLimit: 1 reports hasMoreActive: true and excludes workspace jobs.
-    const capped = await t.query(api.fs.listJobs, { limit: 2, activeLimit: 1 });
-    expect(capped.hasMoreActive).toBe(true);
-    expect(capped.activeCount).toBe(1);
-    expect(capped.jobs.some((j) => j.jobId === freshWsJob.jobId)).toBe(false);
-    expect(capped.jobs.some((j) => j.jobId === blockedWsJob.jobId)).toBe(false);
+    // #16: Cursor pagination across blocked FS jobs returns every page with no workspace leakage.
+    const p1 = await t.query(api.fs.listJobsByState, {
+      state: "blocked",
+      paginationOpts: { numItems: 1, cursor: null },
+    });
+    expect(p1.page).toHaveLength(1);
+    expect(p1.isDone).toBe(false);
+    const p2 = await t.query(api.fs.listJobsByState, {
+      state: "blocked",
+      paginationOpts: { numItems: 1, cursor: p1.continueCursor },
+    });
+    expect(p2.page).toHaveLength(1);
+    expect([...p1.page, ...p2.page].map((j) => j.jobId).sort()).toEqual([...blockedIds].sort());
 
-    // Raising activeLimit returns BOTH blocked FS jobs even though 3 newer FS jobs finished
-    // and 2 workspace jobs are active/newest.
-    const full = await t.query(api.fs.listJobs, { limit: 2, activeLimit: 10 });
-    expect(full.hasMoreActive).toBe(false);
-    expect(full.activeCount).toBe(2);
-    for (const id of blockedIds) {
-      expect(full.jobs.some((j) => j.jobId === id && j.state === "blocked")).toBe(true);
-    }
-    expect(full.jobs.some((j) => j.jobId === freshWsJob.jobId)).toBe(false);
-    expect(full.jobs.some((j) => j.jobId === blockedWsJob.jobId)).toBe(false);
+    // #17 & #18: Finished FS jobs only (no active leakage, no workspace leakage, newest done survives).
+    const finished = await t.query(api.fs.listFinishedJobs, { limit: 2 });
+    expect(finished.every((j) => j.state === "done" || j.state === "canceled")).toBe(true);
+    expect(finished.map((j) => j.jobId).sort()).toEqual([...doneIds].sort());
+
+    // #17: Table-only component list orders strictly by creation time (newest `done` before older `blocked`).
+    const tableOnlyTop1 = await t.run((ctx) =>
+      ctx.runQuery(components.cascade.jobs.list, { table: "fsFolders", limit: 1 }),
+    );
+    expect(tableOnlyTop1).toHaveLength(1);
+    expect(tableOnlyTop1[0].jobId).toBe(doneIds[1]);
+    expect(tableOnlyTop1[0].state).toBe("done");
+
+    // #19: Empty string table filter returns [] (not jobs from every table).
+    expect(
+      await t.run((ctx) => ctx.runQuery(components.cascade.jobs.list, { table: "", limit: 10 })),
+    ).toEqual([]);
+    expect(
+      (
+        await t.run((ctx) =>
+          ctx.runQuery(components.cascade.jobs.listPage, {
+            table: "",
+            numItems: 10,
+            cursor: null,
+          }),
+        )
+      ).page,
+    ).toEqual([]);
+
+    // #20: limit: 0 returns [].
+    expect(
+      await t.run((ctx) => ctx.runQuery(components.cascade.jobs.list, { limit: 0 })),
+    ).toEqual([]);
 
     // retryJob rejects unrelated workspace jobs.
     await expect(t.mutation(api.fs.retryJob, { jobId: blockedWsJob.jobId! })).rejects.toThrow(

@@ -186,13 +186,24 @@ function jobLabel(job: Status) {
 }
 
 export default function App() {
-  const [activeLimit, setActiveLimit] = useState(100);
   const summary = useQuery(api.fs.summary);
   const roots = usePaginatedQuery(api.fs.listRoots, {}, { initialNumItems: 25 });
-  const queueData = useQuery(api.fs.listJobs, { limit: 30, activeLimit });
-  const jobs = queueData?.jobs;
-  const activeCount = queueData?.activeCount ?? 0;
-  const hasMoreActive = queueData?.hasMoreActive ?? false;
+  const runningJobs = usePaginatedQuery(
+    api.fs.listJobsByState,
+    { state: "running" },
+    { initialNumItems: 50 },
+  );
+  const blockedJobs = usePaginatedQuery(
+    api.fs.listJobsByState,
+    { state: "blocked" },
+    { initialNumItems: 50 },
+  );
+  const failedJobs = usePaginatedQuery(
+    api.fs.listJobsByState,
+    { state: "failed" },
+    { initialNumItems: 50 },
+  );
+  const finishedJobs = useQuery(api.fs.listFinishedJobs, { limit: 30 });
 
   const seedTree = useMutation(api.fs.seedTree);
   const deleteFolder = useMutation(api.fs.deleteFolder);
@@ -209,15 +220,24 @@ export default function App() {
   // so future completions are never hidden.
   const [dismissedIds, setDismissedIds] = useState<ReadonlySet<string>>(() => new Set());
 
-  const visibleJobs = useMemo(() => {
-    if (!jobs) return undefined;
-    return jobs.filter((job) => {
-      if (job.state === "running" || job.state === "blocked" || job.state === "failed") {
-        return true;
-      }
-      return !dismissedIds.has(job.jobId);
-    });
-  }, [jobs, dismissedIds]);
+  const activeJobs = useMemo(
+    () => [...runningJobs.results, ...blockedJobs.results, ...failedJobs.results],
+    [runningJobs.results, blockedJobs.results, failedJobs.results],
+  );
+  const activeCount = activeJobs.length;
+  const hasMoreActive =
+    runningJobs.status === "CanLoadMore" ||
+    blockedJobs.status === "CanLoadMore" ||
+    failedJobs.status === "CanLoadMore";
+
+  const visibleFinished = useMemo(
+    () => (finishedJobs ?? []).filter((job) => !dismissedIds.has(job.jobId)),
+    [finishedJobs, dismissedIds],
+  );
+  const visibleJobs = useMemo(
+    () => [...activeJobs, ...visibleFinished],
+    [activeJobs, visibleFinished],
+  );
 
   const handleSeedRoot = async (prefix: string, count: number, withDeepLock = false) => {
     setToast(null);
@@ -440,8 +460,8 @@ export default function App() {
                 setInlineDone([]);
                 setDismissedIds((prev) => {
                   const next = new Set(prev);
-                  for (const j of jobs ?? []) {
-                    if (j.state === "done" || j.state === "canceled") next.add(j.jobId);
+                  for (const j of finishedJobs ?? []) {
+                    next.add(j.jobId);
                   }
                   return next;
                 });
@@ -526,7 +546,11 @@ export default function App() {
               <button
                 type="button"
                 className="mini"
-                onClick={() => setActiveLimit((n) => n + 100)}
+                onClick={() => {
+                  if (runningJobs.status === "CanLoadMore") runningJobs.loadMore(50);
+                  if (blockedJobs.status === "CanLoadMore") blockedJobs.loadMore(50);
+                  if (failedJobs.status === "CanLoadMore") failedJobs.loadMore(50);
+                }}
               >
                 Show more active jobs
               </button>

@@ -296,63 +296,51 @@ export const unlockAndRetry = mutation({
 });
 
 /**
- * File-system cascade jobs only, queried by `target.table` at the index level
- * so unrelated tables (e.g. `workspaces`) never consume slots. Active jobs
- * (`running`, `blocked`, `failed`) are paginated up to `activeLimit` with an
- * accurate `hasMoreActive` indicator so unresolved jobs are never silently lost.
+ * Cursor-paginated file-system cascade jobs for one state (`running`, `blocked`,
+ * `failed`, `done`, or `canceled`). Uses `by_table_state` at the index level so
+ * unrelated tables never consume slots and there is no hard row ceiling.
  */
-export const listJobs = query({
+export const listJobsByState = query({
   args: {
-    limit: v.optional(v.number()),
-    activeLimit: v.optional(v.number()),
+    state: v.union(
+      v.literal("running"),
+      v.literal("blocked"),
+      v.literal("failed"),
+      v.literal("canceled"),
+      v.literal("done"),
+    ),
+    paginationOpts: paginationOptsValidator,
   },
-  handler: async (ctx, { limit, activeLimit }) => {
-    const finishedCap = Math.min(Math.max(1, limit ?? 30), 200);
-    const activeCap = Math.min(Math.max(1, Math.floor(activeLimit ?? 100)), 999);
-    const tables = ["fsFolders", "fsFiles"] as const;
-    const activeStates = ["running", "blocked", "failed"] as const;
+  handler: async (ctx, { state, paginationOpts }) => {
+    return await cascade.listPage(ctx, {
+      table: "fsFolders",
+      state,
+      numItems: paginationOpts.numItems,
+      cursor: paginationOpts.cursor,
+    });
+  },
+});
 
-    const activeBuckets = await Promise.all(
+/**
+ * Recent finished (`done` / `canceled`) file-system cascade jobs only.
+ * Never returns active jobs, and cannot be crowded out by older running jobs.
+ */
+export const listFinishedJobs = query({
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, { limit }) => {
+    const cap = Math.min(Math.max(0, Math.floor(limit ?? 30)), 200);
+    if (cap === 0) return [];
+    const tables = ["fsFolders", "fsFiles"] as const;
+    const states = ["done", "canceled"] as const;
+    const buckets = await Promise.all(
       tables.flatMap((table) =>
-        activeStates.map((state) =>
-          cascade.list(ctx, { table, state, limit: activeCap + 1 }),
-        ),
+        states.map((state) => cascade.list(ctx, { table, state, limit: cap })),
       ),
     );
-
-    const activeMerged: Status[] = [];
-    let hasMoreActive = false;
-    for (const bucket of activeBuckets) {
-      if (bucket.length > activeCap) hasMoreActive = true;
-      activeMerged.push(...bucket);
-    }
-    activeMerged.sort((a, b) => b.startedAt - a.startedAt);
-    if (activeMerged.length > activeCap) {
-      hasMoreActive = true;
-    }
-    const activeSlice = activeMerged.slice(0, activeCap);
-
-    const recentBuckets = await Promise.all(
-      tables.map((table) => cascade.list(ctx, { table, limit: finishedCap })),
-    );
-    const recentMerged = recentBuckets
+    return buckets
       .flat()
       .sort((a, b) => (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt))
-      .slice(0, finishedCap);
-
-    const seen = new Set<string>();
-    const jobs: Status[] = [];
-    for (const job of [...activeSlice, ...recentMerged]) {
-      if (seen.has(job.jobId)) continue;
-      seen.add(job.jobId);
-      jobs.push(job);
-    }
-
-    return {
-      jobs,
-      activeCount: activeSlice.length,
-      hasMoreActive,
-    };
+      .slice(0, cap);
   },
 });
 
