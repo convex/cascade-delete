@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { useMutation, usePaginatedQuery, useQuery } from "convex/react";
 import { isRestrictedError, type Status } from "@convex-dev/cascade";
 import { api } from "../convex/_generated/api";
@@ -12,9 +12,17 @@ type InlineRecord = {
   durationMs: number;
 };
 
+type OptimisticJob = {
+  tempId: string;
+  name: string;
+  jobId?: string;
+  deleted: number;
+};
+
 type TreeActions = {
   expanded: Record<string, boolean>;
   pendingLocks: Record<string, boolean>;
+  deletingIds: ReadonlySet<string>;
   toggleExpand: (id: Id<"fsFolders">) => void;
   onAddItems: (folderId: Id<"fsFolders">, count: number) => void;
   onDeleteFolder: (folder: Doc<"fsFolders">) => void;
@@ -105,9 +113,11 @@ function FolderSubtree({
         )}
 
       {isOpen &&
-        subfolders.results.map((sub) => (
-          <FolderSubtree key={sub._id} folder={sub} depth={depth + 1} actions={actions} />
-        ))}
+        subfolders.results
+          .filter((sub) => !actions.deletingIds.has(sub._id))
+          .map((sub) => (
+            <FolderSubtree key={sub._id} folder={sub} depth={depth + 1} actions={actions} />
+          ))}
 
       {isOpen && subfolders.status === "CanLoadMore" && (
         <tr className="more-row">
@@ -120,7 +130,9 @@ function FolderSubtree({
       )}
 
       {isOpen &&
-        files.results.map((file) => {
+        files.results
+          .filter((file) => !actions.deletingIds.has(file._id))
+          .map((file) => {
           const locked = Boolean(file.lockId);
           const busy = Boolean(actions.pendingLocks[file._id]);
           return (
@@ -214,6 +226,8 @@ export default function App() {
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [pendingLocks, setPendingLocks] = useState<Record<string, boolean>>({});
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [optimisticJobs, setOptimisticJobs] = useState<OptimisticJob[]>([]);
   const [toast, setToast] = useState<string | null>(null);
   const [inlineDone, setInlineDone] = useState<InlineRecord[]>([]);
   // Exact finished job IDs dismissed via "Clear done" — immune to browser clock skew
@@ -224,7 +238,28 @@ export default function App() {
     () => [...runningJobs.results, ...blockedJobs.results, ...failedJobs.results],
     [runningJobs.results, blockedJobs.results, failedJobs.results],
   );
-  const activeCount = activeJobs.length;
+
+  // Drop any optimistic placeholder once the real server job has arrived in any queue bucket.
+  const serverJobIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const j of activeJobs) ids.add(j.jobId);
+    for (const j of finishedJobs ?? []) ids.add(j.jobId);
+    return ids;
+  }, [activeJobs, finishedJobs]);
+
+  const pendingOptimisticJobs = useMemo(
+    () => optimisticJobs.filter((o) => !o.jobId || !serverJobIds.has(o.jobId)),
+    [optimisticJobs, serverJobIds],
+  );
+
+  useEffect(() => {
+    setOptimisticJobs((prev) => {
+      const next = prev.filter((o) => !o.jobId || !serverJobIds.has(o.jobId));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [serverJobIds]);
+
+  const activeCount = activeJobs.length + pendingOptimisticJobs.length;
   const hasMoreActive =
     runningJobs.status === "CanLoadMore" ||
     blockedJobs.status === "CanLoadMore" ||
@@ -237,6 +272,10 @@ export default function App() {
   const visibleJobs = useMemo(
     () => [...activeJobs, ...visibleFinished],
     [activeJobs, visibleFinished],
+  );
+  const visibleRoots = useMemo(
+    () => roots.results.filter((folder) => !deletingIds.has(folder._id)),
+    [roots.results, deletingIds],
   );
 
   const handleSeedRoot = async (prefix: string, count: number, withDeepLock = false) => {
@@ -277,21 +316,43 @@ export default function App() {
   const handleDeleteFolder = async (folder: Doc<"fsFolders">) => {
     setToast(null);
     const t0 = Date.now();
+    const tempId = `opt-${Date.now()}-${Math.random()}`;
+    // Optimistically remove from the tree and show in the queue immediately (0ms).
+    setDeletingIds((prev) => new Set(prev).add(folder._id));
+    setOptimisticJobs((prev) => [{ tempId, name: folder.name, deleted: 0 }, ...prev]);
+
     try {
       const res = await deleteFolder({ id: folder._id });
-      if (res.status === "done") {
-        setInlineDone((prev) => [
-          {
-            id: `inline-${Date.now()}-${Math.random()}`,
-            name: `${folder.name} (inline)`,
-            deleted: res.deleted,
-            nulled: res.nulled,
-            durationMs: Math.max(1, Date.now() - t0),
-          },
-          ...prev.slice(0, 14),
-        ]);
+      if (res.status === "running" && res.jobId) {
+        // Keep the optimistic card pinned with its real jobId until the live query catches up.
+        setOptimisticJobs((prev) =>
+          prev.map((o) =>
+            o.tempId === tempId ? { ...o, jobId: res.jobId, deleted: res.deleted } : o,
+          ),
+        );
+      } else {
+        setOptimisticJobs((prev) => prev.filter((o) => o.tempId !== tempId));
+        if (res.status === "done") {
+          setInlineDone((prev) => [
+            {
+              id: `inline-${Date.now()}-${Math.random()}`,
+              name: `${folder.name} (inline)`,
+              deleted: res.deleted,
+              nulled: res.nulled,
+              durationMs: Math.max(1, Date.now() - t0),
+            },
+            ...prev.slice(0, 14),
+          ]);
+        }
       }
     } catch (err) {
+      // Roll back optimistic removal & queue card on restrict or failure.
+      setOptimisticJobs((prev) => prev.filter((o) => o.tempId !== tempId));
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(folder._id);
+        return next;
+      });
       if (isRestrictedError(err)) {
         setToast(
           `Restricted: "${folder.name}" blocked by ${err.data.table}.${err.data.field} (rolled back)`,
@@ -299,14 +360,26 @@ export default function App() {
       } else {
         setToast(err instanceof Error ? err.message : String(err));
       }
+      return;
     }
+
+    setDeletingIds((prev) => {
+      const next = new Set(prev);
+      next.delete(folder._id);
+      return next;
+    });
   };
 
   const handleDeleteFile = async (file: Doc<"fsFiles">) => {
     setToast(null);
     const t0 = Date.now();
+    const tempId = `opt-${Date.now()}-${Math.random()}`;
+    setDeletingIds((prev) => new Set(prev).add(file._id));
+    setOptimisticJobs((prev) => [{ tempId, name: file.name, deleted: 0 }, ...prev]);
+
     try {
       const res = await deleteFile({ id: file._id });
+      setOptimisticJobs((prev) => prev.filter((o) => o.tempId !== tempId));
       if (res.status === "done") {
         setInlineDone((prev) => [
           {
@@ -320,17 +393,25 @@ export default function App() {
         ]);
       }
     } catch (err) {
+      setOptimisticJobs((prev) => prev.filter((o) => o.tempId !== tempId));
       if (isRestrictedError(err)) {
         setToast(`Restricted: "${file.name}" has an active lock (unlock it first)`);
       } else {
         setToast(err instanceof Error ? err.message : String(err));
       }
+    } finally {
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(file._id);
+        return next;
+      });
     }
   };
 
   const treeActions: TreeActions = {
     expanded,
     pendingLocks,
+    deletingIds,
     toggleExpand: (id) => setExpanded((prev) => ({ ...prev, [id]: !prev[id] })),
     onAddItems: (folderId, count) => {
       void handleAddItems(folderId, count);
@@ -396,7 +477,7 @@ export default function App() {
                     Loading…
                   </td>
                 </tr>
-              ) : roots.results.length === 0 ? (
+              ) : visibleRoots.length === 0 ? (
                 <tr>
                   <td colSpan={2} className="empty-cell">
                     Empty — add a folder above
@@ -404,7 +485,7 @@ export default function App() {
                 </tr>
               ) : (
                 <>
-                  {roots.results.map((folder) => (
+                  {visibleRoots.map((folder) => (
                     <FolderSubtree
                       key={folder._id}
                       folder={folder}
@@ -473,6 +554,26 @@ export default function App() {
         </div>
 
         <div className="queue">
+          {pendingOptimisticJobs.map((item) => (
+            <div className="job" key={item.tempId}>
+              <div className="job-top">
+                <div className="job-name">
+                  <span className="pill running">
+                    <span className="pulse" />
+                    running
+                  </span>
+                  <span className="job-title">{item.name}</span>
+                </div>
+                <span className="num">
+                  {item.deleted > 0 ? `${item.deleted.toLocaleString()} deleted` : "starting…"}
+                </span>
+              </div>
+              <div className="bar-track">
+                <div className="bar-fill running" />
+              </div>
+            </div>
+          ))}
+
           {visibleJobs?.map((job) => {
             const dur = formatDuration(job.startedAt, job.finishedAt);
             return (
@@ -575,9 +676,11 @@ export default function App() {
             </div>
           ))}
 
-          {(!visibleJobs || visibleJobs.length === 0) && inlineDone.length === 0 && (
-            <div className="empty-cell">Delete a folder to watch the queue</div>
-          )}
+          {pendingOptimisticJobs.length === 0 &&
+            visibleJobs.length === 0 &&
+            inlineDone.length === 0 && (
+              <div className="empty-cell">Delete a folder to watch the queue</div>
+            )}
         </div>
       </div>
     </div>
