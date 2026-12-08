@@ -12,6 +12,9 @@ const TRACKED_TABLES: ReadonlyArray<Exclude<TableNames, "rowCounts">> = [
   "invoices",
   "payouts",
   "events",
+  "fsFolders",
+  "fsFiles",
+  "fsLocks",
 ];
 
 // Tracks "heavy" message deletes per mutation transaction for the adaptive

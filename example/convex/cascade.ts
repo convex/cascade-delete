@@ -14,6 +14,9 @@ export const rules = defineCascade(components.cascade, schema, {
   invoices: { workspaceId: "restrict" },
   payouts: { userId: { action: "restrict", allowPartialBlock: true } },
   events: { userId: "cascade" },
+  fsFolders: { parentId: "cascade" },
+  fsFiles: { folderId: "cascade" },
+  fsLocks: { fileId: { action: "restrict", allowPartialBlock: true } },
 });
 
 const stepInternalMutation = customMutation(

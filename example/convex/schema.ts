@@ -47,6 +47,19 @@ export default defineSchema({
   })
     .index("by_at", ["at"])
     .index("by_userId", ["userId"]),
+  // File system demo tables (nested folders -> files -> restrict locks)
+  fsFolders: defineTable({
+    name: v.string(),
+    parentId: v.union(v.id("fsFolders"), v.null()),
+  }).index("by_parentId", ["parentId"]),
+  fsFiles: defineTable({
+    name: v.string(),
+    folderId: v.id("fsFolders"),
+  }).index("by_folderId", ["folderId"]),
+  fsLocks: defineTable({
+    fileId: v.id("fsFiles"),
+    reason: v.string(),
+  }).index("by_fileId", ["fileId"]),
   // What the example's "trigger" keeps up to date: one row per table.
   rowCounts: defineTable({ table: v.string(), count: v.number() }).index(
     "by_table",

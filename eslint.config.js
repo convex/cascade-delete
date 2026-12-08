@@ -6,10 +6,10 @@ import cascadePlugin from "./dist/eslint/index.js";
 
 export default [
   {
-    ignores: ["dist/**", "*.config.{js,mjs,cjs,ts}", "**/_generated/"],
+    ignores: ["dist/**", "example/dist/**", "*.config.{js,mjs,cjs,ts}", "example/*.config.{js,mjs,cjs,ts}", "**/_generated/"],
   },
   {
-    files: ["src/**/*.ts", "example/**/*.ts"],
+    files: ["src/**/*.ts", "example/convex/**/*.ts"],
     languageOptions: {
       parser: tseslint.parser,
       parserOptions: {
@@ -17,6 +17,17 @@ export default [
         tsconfigRootDir: import.meta.dirname,
       },
       globals: globals.worker,
+    },
+  },
+  {
+    files: ["example/src/**/*.{ts,tsx}"],
+    languageOptions: {
+      parser: tseslint.parser,
+      parserOptions: {
+        project: ["./example/tsconfig.json"],
+        tsconfigRootDir: import.meta.dirname,
+      },
+      globals: globals.browser,
     },
   },
   {

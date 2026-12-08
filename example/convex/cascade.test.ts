@@ -699,3 +699,43 @@ describe("direct-delete guard (cascade.wrapDB)", () => {
     expect(await counts(t)).toEqual(before);
   });
 });
+
+describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
+  test("seeds a nested locked tree, deletes root immediately, blocks on deep lock, and finishes after unlockAndRetry", async () => {
+    const t = initConvexTest();
+    const rootId = await t.mutation(api.fs.seedTree, {
+      name: "legal-hold-test",
+      count: 350,
+      withDeepLock: true,
+    });
+    await settle(t);
+
+    const before = await t.query(api.fs.summary, {});
+    expect(before).toEqual({ folders: 4, files: 350, locks: 1 });
+
+    const r = await t.mutation(api.fs.deleteFolder, { id: rootId });
+    expect(r.status).toBe("running");
+    expect(r.jobId).toBeDefined();
+    // Root disappears immediately from the file system list.
+    expect(await t.query(api.fs.listRoots, {})).toHaveLength(0);
+
+    await settle(t);
+
+    const jobs = await t.query(api.fs.listJobs, { limit: 5 });
+    const job = jobs.find((j) => j.jobId === r.jobId);
+    expect(job?.state).toBe("blocked");
+    expect(job?.blockedBy?.table).toBe("fsLocks");
+    expect((job?.metadata as { name?: string })?.name).toBe("legal-hold-test");
+
+    await t.mutation(api.fs.unlockAndRetry, {
+      jobId: job!.jobId,
+      lockId: job!.blockedBy!.id as any,
+    });
+    await settle(t);
+
+    const after = await t.query(api.fs.summary, {});
+    expect(after).toEqual({ folders: 0, files: 0, locks: 0 });
+    const finalJobs = await t.query(api.fs.listJobs, { limit: 5 });
+    expect(finalJobs.find((j) => j.jobId === r.jobId)?.state).toBe("done");
+  });
+});

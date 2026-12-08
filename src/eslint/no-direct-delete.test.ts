@@ -111,6 +111,8 @@ describe("discoverProtectedTables", () => {
     expect([...tables].sort()).toEqual([
       "channels",
       "folders",
+      "fsFiles",
+      "fsFolders",
       "messages",
       "users",
       "workspaces",

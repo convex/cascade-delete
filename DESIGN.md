@@ -294,9 +294,15 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   `useMutation` with `"use client"`, unifying inline small deletes (`done` /
   `restricted`) with live background job tracking, `retry`, and `cancel`.
 
+- **File-system demo app (`example/`):** Dark-mode Vite + React playground
+  (`example/src/App.tsx`, `example/convex/fs.ts`) with expandable nested
+  `fsFolders → fsFiles → fsLocks` tables, `+100` / `+1,000` / `+5,000` /
+  `+Locked Tree` seeding, instant root-first deletion, live right-hand Deletion
+  Queue (`useCascadeJobs`) with `Unlock & Retry` / `Cancel`, and live
+  `Triggers` `rowCounts`.
+
 Not done yet:
 
-- an admin/progress demo UI in `example/`;
 - testing against the hosted cloud with a bigger tree (100k+ rows);
 - before publishing: drop `"private": true` and the "not published" line in the
   README, and maybe run a held-out eval (new table names, self-referencing ids,
