@@ -46,9 +46,11 @@
  * completes after the blocker is removed; and a non-leaf `deleteRange` does not
  * leave an earlier matched root's children orphaned when a later matched root
  * blocks (Decision by Mike Cann, GitHub mikecann, 2026-12-08: process one non-leaf
- * root at a time in `deleteRange`). For every step with write budget `W >= 1`,
- * `walk` performs at most `W` writes and pushes at most `min(16, W)` frames
- * (DESIGN.md:253-261).
+ * root at a time in `deleteRange`). For every step with write budget `W >= 1`
+ * and range budget `R >= 1 + directRestrictRelations` (matching `budgetFor`),
+ * `walk` performs at most `W` writes, pushes at most `min(16, W)` frames, and
+ * stops before starting another relation once `ranges` reaches `R`
+ * (DESIGN.md:128-141, 253-261).
  *
  * The model computes reachability and cycle membership directly on the input graph
  * without importing production code. Histories generate multi-table graphs with
@@ -1451,14 +1453,20 @@ oracleProperty({
             { ws: 0, parentIdx: -1, tag: 1 },
             { ws: 0, parentIdx: 0, tag: 2 },
           ],
-          members: [],
+          // 3 members under ws:0 (visited before folders) with budgetWrites: 2
+          // forces step 1 to commit a partial job before step 2 reaches locked dir:1.
+          members: [
+            { ws: 0, managerIdx: -1 },
+            { ws: 0, managerIdx: -1 },
+            { ws: 0, managerIdx: -1 },
+          ],
           notes: [{ folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 1 }],
           locks: [{ kind: "folder", targetIdx: 1 }],
           mode: "deleteWorkspace",
           targetIdx: 0,
           rangeOp: "lt",
           rangeBound: 3,
-          budgetWrites: 8,
+          budgetWrites: 2,
           budgetReads: 128,
           budgetRanges: 16,
           dropMidWalk: false,
@@ -1512,7 +1520,11 @@ oracleProperty({
       let afterRetry: RunSummary | null = null;
       if (first.state === "blocked") {
         afterRetry = await executeCascade(plan, plan.budget, { clearLocksAndRetry: true });
-        if (plan.mode !== "deleteRangeFolders") observe("reach", "nested-restrict-retry");
+        // Only count as a multi-step background retry when blocking happened on step >= 2
+        // (after at least one committed step, matching production's job boundary).
+        if (plan.mode !== "deleteRangeFolders" && first.steps >= 2) {
+          observe("reach", "nested-restrict-retry");
+        }
       }
       observe("restrict", {
         threw: null,
@@ -1661,9 +1673,10 @@ oracleProperty({
   owns: ["src/client/walk.ts"],
   law: {
     statement:
-      "For every step with positive write, read, and range budgets, walk performs at most budget.writes writes, pushes at most min(16, budget.writes) new frames (0 for leaf range deletes), stops before starting another relation once ranges reach budget.ranges, stops mid-range-loop once reads reach budget.reads after at least one write, and emits only valid string popped IDs and boolean frame.root flags.",
-    authority: "DESIGN.md:128-141, 253-261",
-    limits: "Job-level error clearing on done is verified alongside component tests in example/convex/cascade.test.ts.",
+      "For every step with write budget W >= 1, read budget >= 2, and range budget R >= 1 + directRestrictRelations (at least 2 on this schema), walk performs at most W writes, pushes at most min(16, W) new frames (0 for leaf range deletes), stops before starting another relation once ranges reach R, stops mid-range-loop once reads reach budget.reads after at least one write, and emits only valid string popped IDs and boolean frame.root flags.",
+    authority: "DESIGN.md:128-141, 253-261; src/client/index.ts:budgetFor",
+    limits:
+      "Assumes budget.ranges >= 1 + directRestrictRelations (a non-leaf range root always checks its restrict relations before deleting). Job-level error clearing on done is verified in example/convex/cascade.test.ts.",
   },
   histories: {
     arbitrary: walkHistoryArb,

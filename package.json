@@ -34,7 +34,7 @@
     "typecheck": "tsc --noEmit && tsc -p example && tsc -p example/convex",
     "lint": "eslint .",
     "test": "vitest run --typecheck",
-    "test:oracles": "vitest run --config vitest.oracle.config.ts",
+    "test:oracles": "oracle-gaps --package . --config vitest.oracle.config.ts --source src/client/walk.ts --seed 1",
     "test:watch": "vitest --typecheck --clearScreen false",
     "prepare": "npm run build"
   },

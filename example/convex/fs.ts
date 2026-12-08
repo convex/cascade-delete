@@ -198,25 +198,31 @@ export const seedTree = mutation({
         parentId: targetFolderId,
       });
       // Place a deep lock in the last shard so big deletes hand off to the
-      // background before hitting the blocker.
+      // background before hitting the blocker. Insert the locked file and its
+      // lock synchronously here so a delete immediately after `seedTree` can
+      // never race ahead of the requested legal hold.
       const lockLast = Boolean(withDeepLock && b === buckets - 1);
-      const inlineCount = b === 0 ? Math.min(200, n) : 0;
-      for (let i = 0; i < inlineCount; i++) {
-        const isLocked = lockLast && inlineCount === n && i === inlineCount - 1;
-        const fileId = await ctx.db.insert("fsFiles", {
-          name: isLocked ? "legal-hold.pdf" : `asset-${i + 1}.parquet`,
+      if (lockLast) {
+        const lockedFileId = await ctx.db.insert("fsFiles", {
+          name: "legal-hold.pdf",
           folderId: subId,
         });
-        if (isLocked) {
-          await ctx.db.insert("fsLocks", { fileId, reason: "Legal hold" });
-        }
+        await ctx.db.insert("fsLocks", { fileId: lockedFileId, reason: "Legal hold" });
       }
-      if (n > inlineCount) {
+      const unlockedCount = lockLast ? n - 1 : n;
+      const inlineCount = b === 0 ? Math.min(200, unlockedCount) : 0;
+      for (let i = 0; i < inlineCount; i++) {
+        await ctx.db.insert("fsFiles", {
+          name: `asset-${i + 1}.parquet`,
+          folderId: subId,
+        });
+      }
+      if (unlockedCount > inlineCount) {
         await ctx.scheduler.runAfter(0, internal.fs.seedFilesBatch, {
           folderId: subId,
-          remaining: n - inlineCount,
+          remaining: unlockedCount - inlineCount,
           offset: inlineCount,
-          lockLast,
+          lockLast: false,
         });
       }
     }

@@ -709,6 +709,9 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
       count: 350,
       withDeepLock: true,
     });
+    // Legal hold is inserted synchronously inside seedTree so an immediate
+    // delete can never race ahead of the scheduled seeding batches.
+    expect((await t.query(api.fs.summary, {})).locks).toBe(1);
     await settle(t);
 
     const before = await t.query(api.fs.summary, {});
@@ -770,8 +773,8 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
       folderId: lastShard._id,
       paginationOpts: { numItems: 10, cursor: null },
     });
-    const firstFile = files.page[0];
-    await t.mutation(api.fs.setLock, { fileId: firstFile._id, locked: true });
+    const unlockedFile = files.page.find((f) => !f.lockId)!;
+    await t.mutation(api.fs.setLock, { fileId: unlockedFile._id, locked: true });
     expect((await t.query(api.fs.summary, {})).locks).toBe(2);
 
     const del = await t.mutation(api.fs.deleteFolder, { id: rootId });
