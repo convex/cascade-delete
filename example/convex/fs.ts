@@ -1,10 +1,36 @@
-import { v } from "convex/values";
+import { paginationOptsValidator } from "convex/server";
+import { ConvexError, v } from "convex/values";
+import type { Status } from "@convex-dev/cascade";
 import { internal } from "./_generated/api";
-import { query } from "./_generated/server";
+import type { Doc, Id } from "./_generated/dataModel";
+import { query, type MutationCtx } from "./_generated/server";
 import { cascade } from "./cascade";
 import { internalMutation, mutation } from "./functions";
 
 const SEED_CHUNK = 500;
+const FS_TABLES = new Set(["fsFolders", "fsFiles"]);
+
+function isFsJob(job: Status | null | undefined): job is Status {
+  return Boolean(job && FS_TABLES.has(job.target.table));
+}
+
+/**
+ * Verifies a folder and every ancestor up to root still exist and aren't
+ * currently being deleted by a background cascade job.
+ */
+async function isFolderLive(ctx: MutationCtx, folderId: Id<"fsFolders">): Promise<boolean> {
+  let current: Id<"fsFolders"> | null = folderId;
+  const seen = new Set<string>();
+  while (current !== null) {
+    if (seen.has(current)) return false;
+    seen.add(current);
+    const doc: Doc<"fsFolders"> | null = await ctx.db.get("fsFolders", current);
+    if (!doc) return false;
+    if (await cascade.isDeleting(ctx, current)) return false;
+    current = doc.parentId;
+  }
+  return true;
+}
 
 /** Live Triggers-maintained document counts for the file-system tables. */
 export const summary = query({
@@ -31,52 +57,53 @@ export const summary = query({
   },
 });
 
-/** Lists top-level folders (parentId === null). */
+/** Paginated top-level folders (parentId === null), newest first. */
 export const listRoots = query({
-  args: {},
-  handler: async (ctx) => {
+  args: { paginationOpts: paginationOptsValidator },
+  handler: async (ctx, { paginationOpts }) => {
     return await ctx.db
       .query("fsFolders")
       .withIndex("by_parentId", (q) => q.eq("parentId", null))
       .order("desc")
-      .take(100);
+      .paginate(paginationOpts);
   },
 });
 
-/** Lists bounded subfolders and files directly inside a folder. */
-export const listChildren = query({
+/** Paginated direct subfolders inside a folder. */
+export const listSubfolders = query({
   args: {
     folderId: v.id("fsFolders"),
-    fileLimit: v.optional(v.number()),
+    paginationOpts: paginationOptsValidator,
   },
-  handler: async (ctx, { folderId, fileLimit }) => {
-    const limit = Math.min(Math.max(1, fileLimit ?? 12), 200);
-    const subfolders = await ctx.db
+  handler: async (ctx, { folderId, paginationOpts }) => {
+    return await ctx.db
       .query("fsFolders")
       .withIndex("by_parentId", (q) => q.eq("parentId", folderId))
-      .take(51);
-    const rawFiles = await ctx.db
+      .paginate(paginationOpts);
+  },
+});
+
+/** Paginated files directly inside a folder, with lock status hydrated. */
+export const listFiles = query({
+  args: {
+    folderId: v.id("fsFolders"),
+    paginationOpts: paginationOptsValidator,
+  },
+  handler: async (ctx, { folderId, paginationOpts }) => {
+    const page = await ctx.db
       .query("fsFiles")
       .withIndex("by_folderId", (q) => q.eq("folderId", folderId))
-      .take(limit + 1);
-
-    const shownFiles = rawFiles.slice(0, limit);
-    const files = await Promise.all(
-      shownFiles.map(async (f) => {
+      .paginate(paginationOpts);
+    const enriched = await Promise.all(
+      page.page.map(async (file) => {
         const lock = await ctx.db
           .query("fsLocks")
-          .withIndex("by_fileId", (q) => q.eq("fileId", f._id))
+          .withIndex("by_fileId", (q) => q.eq("fileId", file._id))
           .first();
-        return { ...f, lockId: lock?._id ?? null };
+        return { ...file, lockId: lock?._id ?? null };
       }),
     );
-
-    return {
-      subfolders: subfolders.slice(0, 50),
-      hasMoreFolders: subfolders.length > 50,
-      files,
-      hasMoreFiles: rawFiles.length > limit,
-    };
+    return { ...page, page: enriched };
   },
 });
 
@@ -91,8 +118,7 @@ export const seedFilesBatch = internalMutation({
   returns: v.null(),
   handler: async (ctx, { folderId, remaining, offset, lockLast }) => {
     if (remaining <= 0) return null;
-    const folder = await ctx.db.get("fsFolders", folderId);
-    if (!folder) return null;
+    if (!(await isFolderLive(ctx, folderId))) return null;
 
     const take = Math.min(SEED_CHUNK, remaining);
     const isFinalChunk = remaining <= SEED_CHUNK;
@@ -120,7 +146,7 @@ export const seedFilesBatch = internalMutation({
 });
 
 /**
- * Creates a new root folder (or populates an existing folder) with nested
+ * Creates a new root folder (or populates an existing live folder) with nested
  * subfolders and `count` files (100, 1000, 5000, etc.).
  */
 export const seedTree = mutation({
@@ -134,7 +160,11 @@ export const seedTree = mutation({
   handler: async (ctx, { name, parentId, count, withDeepLock }) => {
     const total = Math.min(Math.max(0, Math.floor(count)), 20_000);
     let targetFolderId = parentId;
-    if (!targetFolderId) {
+    if (targetFolderId) {
+      if (!(await isFolderLive(ctx, targetFolderId))) {
+        throw new ConvexError("Folder no longer exists or is being deleted");
+      }
+    } else {
       targetFolderId = await ctx.db.insert("fsFolders", {
         name: name?.trim() || `folder-${Date.now().toString(36).slice(-4)}`,
         parentId: null,
@@ -157,8 +187,6 @@ export const seedTree = mutation({
       // Place a deep lock in the first shard (bottom of the LIFO cascade stack)
       // so big deletes hand off to the background before hitting the blocker.
       const lockLast = Boolean(withDeepLock && b === 0);
-      // Insert up to SEED_CHUNK inline for the first shard so expanding works right away;
-      // schedule larger shards to keep mutation time crisp.
       const inlineCount = b === 0 ? Math.min(200, n) : 0;
       for (let i = 0; i < inlineCount; i++) {
         const isLocked = lockLast && inlineCount === n && i === inlineCount - 1;
@@ -184,20 +212,33 @@ export const seedTree = mutation({
   },
 });
 
-/** Adds or removes a `restrict` lock on a file. */
-export const toggleLock = mutation({
-  args: { fileId: v.id("fsFiles") },
+/**
+ * Idempotently sets or clears a `restrict` lock on a live file.
+ * Safe against stale clicks on deleted files and rapid repeated clicks.
+ */
+export const setLock = mutation({
+  args: { fileId: v.id("fsFiles"), locked: v.boolean() },
   returns: v.boolean(),
-  handler: async (ctx, { fileId }) => {
+  handler: async (ctx, { fileId, locked }) => {
     const existing = await ctx.db
       .query("fsLocks")
       .withIndex("by_fileId", (q) => q.eq("fileId", fileId))
-      .first();
-    if (existing) {
-      await ctx.db.delete("fsLocks", existing._id);
+      .collect();
+
+    if (!locked) {
+      for (const lock of existing) {
+        await ctx.db.delete("fsLocks", lock._id);
+      }
       return false;
     }
-    await ctx.db.insert("fsLocks", { fileId, reason: "Legal hold" });
+
+    const file = await ctx.db.get("fsFiles", fileId);
+    if (!file || !(await isFolderLive(ctx, file.folderId))) {
+      return false;
+    }
+    if (existing.length === 0) {
+      await ctx.db.insert("fsLocks", { fileId, reason: "Legal hold" });
+    }
     return true;
   },
 });
@@ -224,46 +265,69 @@ export const deleteFile = mutation({
   },
 });
 
-/** Clears a blocking `fsLocks` document and resumes the paused cascade job. */
+/**
+ * Clears ONLY the specific `fsLocks` document blocking `jobId` and resumes it.
+ * Reads `blockedBy` from the job itself so a caller cannot clear an unrelated lock.
+ */
 export const unlockAndRetry = mutation({
-  args: {
-    jobId: v.string(),
-    lockId: v.id("fsLocks"),
-  },
+  args: { jobId: v.string() },
   returns: v.null(),
-  handler: async (ctx, { jobId, lockId }) => {
-    const lock = await ctx.db.get("fsLocks", lockId);
-    if (lock) await ctx.db.delete("fsLocks", lockId);
+  handler: async (ctx, { jobId }) => {
+    const job = await cascade.status(ctx, jobId);
+    if (!isFsJob(job)) {
+      throw new ConvexError("File-system cascade job not found");
+    }
+    if (job.state !== "blocked" || job.blockedBy?.table !== "fsLocks") {
+      throw new ConvexError("Job is not blocked on a file lock");
+    }
+    const lockId = ctx.db.normalizeId("fsLocks", job.blockedBy.id);
+    if (lockId) {
+      const lock = await ctx.db.get("fsLocks", lockId);
+      if (lock) await ctx.db.delete("fsLocks", lockId);
+    }
     await cascade.retry(ctx, jobId);
     return null;
   },
 });
 
-/** Recent cascade delete jobs for the right-hand Deletion Queue. */
+/**
+ * File-system cascade jobs only: fetches active (`running`, `blocked`, `failed`)
+ * jobs separately so unresolved jobs are never pushed out by newer finished jobs.
+ */
 export const listJobs = query({
   args: { limit: v.optional(v.number()) },
-  handler: async (ctx, { limit }) => await cascade.list(ctx, { limit: limit ?? 30 }),
-});
+  handler: async (ctx, { limit }) => {
+    const finishedCap = Math.min(Math.max(1, limit ?? 30), 100);
+    const [running, blocked, failed, recent] = await Promise.all([
+      cascade.list(ctx, { state: "running", limit: 50 }),
+      cascade.list(ctx, { state: "blocked", limit: 50 }),
+      cascade.list(ctx, { state: "failed", limit: 50 }),
+      cascade.list(ctx, { limit: finishedCap }),
+    ]);
 
-export const cancelJob = mutation({
-  args: { jobId: v.string() },
-  returns: v.null(),
-  handler: async (ctx, { jobId }) => {
-    await cascade.cancel(ctx, jobId);
-    return null;
+    const seen = new Set<string>();
+    const merged: Status[] = [];
+    for (const bucket of [running, blocked, failed, recent]) {
+      for (const job of bucket) {
+        if (!isFsJob(job) || seen.has(job.jobId)) continue;
+        seen.add(job.jobId);
+        merged.push(job);
+      }
+    }
+    return merged;
   },
 });
 
+/** Resumes a blocked or failed file-system cascade job. */
 export const retryJob = mutation({
   args: { jobId: v.string() },
   returns: v.null(),
   handler: async (ctx, { jobId }) => {
+    const job = await cascade.status(ctx, jobId);
+    if (!isFsJob(job)) {
+      throw new ConvexError("File-system cascade job not found");
+    }
     await cascade.retry(ctx, jobId);
     return null;
   },
-});
-
-export const cleanupJobs = mutation({
-  args: {},
-  handler: async (ctx) => await cascade.cleanup(ctx, { olderThanMs: 0 }),
 });

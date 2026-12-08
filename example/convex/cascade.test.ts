@@ -717,7 +717,10 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
     expect(r.status).toBe("running");
     expect(r.jobId).toBeDefined();
     // Root disappears immediately from the file system list.
-    expect(await t.query(api.fs.listRoots, {})).toHaveLength(0);
+    const rootsPage = await t.query(api.fs.listRoots, {
+      paginationOpts: { numItems: 25, cursor: null },
+    });
+    expect(rootsPage.page).toHaveLength(0);
 
     await settle(t);
 
@@ -727,15 +730,114 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
     expect(job?.blockedBy?.table).toBe("fsLocks");
     expect((job?.metadata as { name?: string })?.name).toBe("legal-hold-test");
 
-    await t.mutation(api.fs.unlockAndRetry, {
-      jobId: job!.jobId,
-      lockId: job!.blockedBy!.id as any,
-    });
+    await t.mutation(api.fs.unlockAndRetry, { jobId: job!.jobId });
     await settle(t);
 
     const after = await t.query(api.fs.summary, {});
     expect(after).toEqual({ folders: 0, files: 0, locks: 0 });
     const finalJobs = await t.query(api.fs.listJobs, { limit: 5 });
     expect(finalJobs.find((j) => j.jobId === r.jobId)?.state).toBe("done");
+  });
+
+  test("rejects seeding into a deleted folder and ignores setLock on a deleted file", async () => {
+    const t = initConvexTest();
+    const rootId = await t.mutation(api.fs.seedTree, { name: "ephemeral", count: 5 });
+    await settle(t);
+    const subPage = await t.query(api.fs.listSubfolders, {
+      folderId: rootId,
+      paginationOpts: { numItems: 10, cursor: null },
+    });
+    const filePage = await t.query(api.fs.listFiles, {
+      folderId: subPage.page[0]._id,
+      paginationOpts: { numItems: 10, cursor: null },
+    });
+    const fileId = filePage.page[0]._id;
+
+    // Idempotent setLock: calling locked: true twice creates only 1 lock.
+    expect(await t.mutation(api.fs.setLock, { fileId, locked: true })).toBe(true);
+    expect(await t.mutation(api.fs.setLock, { fileId, locked: true })).toBe(true);
+    expect((await t.query(api.fs.summary, {})).locks).toBe(1);
+    expect(await t.mutation(api.fs.setLock, { fileId, locked: false })).toBe(false);
+    expect((await t.query(api.fs.summary, {})).locks).toBe(0);
+
+    await t.mutation(api.fs.deleteFolder, { id: rootId });
+    await settle(t);
+
+    // Stale parentId rejected instead of creating unreachable shards.
+    await expect(
+      t.mutation(api.fs.seedTree, { parentId: rootId, count: 100 }),
+    ).rejects.toThrow(/Folder no longer exists/);
+
+    // Stale fileId does not insert a phantom lock.
+    expect(await t.mutation(api.fs.setLock, { fileId, locked: true })).toBe(false);
+    expect(await t.query(api.fs.summary, {})).toEqual({ folders: 0, files: 0, locks: 0 });
+  });
+
+  test("listJobs isolates file-system jobs and keeps older blocked jobs visible past limit", async () => {
+    const t = initConvexTest();
+    // Create an unrelated workspace background delete job.
+    const ws = await t.mutation(internal.seed.workspace, {
+      name: "other-ws",
+      users: 1,
+      channels: 1,
+      messagesPerChannel: 200,
+    });
+    const wsJob = await t.mutation(api.workspaces.remove, { id: ws.workspaceId });
+    expect(wsJob.status).toBe("running");
+
+    // Create a blocked FS job.
+    const blockedRoot = await t.mutation(api.fs.seedTree, {
+      name: "stay-blocked",
+      count: 350,
+      withDeepLock: true,
+    });
+    await settle(t);
+    const blockedRes = await t.mutation(api.fs.deleteFolder, { id: blockedRoot });
+    await settle(t);
+
+    // Finish 3 newer FS background jobs, then query with limit: 2.
+    for (let i = 0; i < 3; i++) {
+      const id = await t.mutation(api.fs.seedTree, { name: `done-${i}`, count: 250 });
+      await settle(t);
+      await t.mutation(api.fs.deleteFolder, { id });
+      await settle(t);
+    }
+
+    const fsJobs = await t.query(api.fs.listJobs, { limit: 2 });
+    // Workspace job is excluded.
+    expect(fsJobs.some((j) => j.jobId === wsJob.jobId)).toBe(false);
+    // Older blocked job is still returned even when limit is 2.
+    expect(fsJobs.some((j) => j.jobId === blockedRes.jobId && j.state === "blocked")).toBe(true);
+    // retryJob rejects unrelated workspace jobs.
+    await expect(t.mutation(api.fs.retryJob, { jobId: wsJob.jobId! })).rejects.toThrow(
+      /File-system cascade job not found/,
+    );
+  });
+
+  test("paginates more than 200 files inside a single shard", async () => {
+    const t = initConvexTest();
+    const rootId = await t.mutation(api.fs.seedTree, { name: "big-shard", count: 1000 });
+    await settle(t);
+    const subs = await t.query(api.fs.listSubfolders, {
+      folderId: rootId,
+      paginationOpts: { numItems: 10, cursor: null },
+    });
+    const shardId = subs.page[0]._id;
+    let cursor: string | null = null;
+    let total = 0;
+    let isDone = false;
+    while (!isDone) {
+      const page: { page: unknown[]; continueCursor: string; isDone: boolean } = await t.query(
+        api.fs.listFiles,
+        {
+          folderId: shardId,
+          paginationOpts: { numItems: 100, cursor },
+        },
+      );
+      total += page.page.length;
+      cursor = page.continueCursor;
+      isDone = page.isDone;
+    }
+    expect(total).toBe(250);
   });
 });

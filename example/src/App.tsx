@@ -1,5 +1,5 @@
-import { Fragment, useState } from "react";
-import { useMutation, useQuery } from "convex/react";
+import { Fragment, useMemo, useState } from "react";
+import { useMutation, usePaginatedQuery, useQuery } from "convex/react";
 import { isRestrictedError, type Status } from "@convex-dev/cascade";
 import { useCascadeJobs } from "@convex-dev/cascade/react";
 import { api } from "../convex/_generated/api";
@@ -15,13 +15,12 @@ type InlineRecord = {
 
 type TreeActions = {
   expanded: Record<string, boolean>;
-  fileLimits: Record<string, number>;
+  pendingLocks: Record<string, boolean>;
   toggleExpand: (id: Id<"fsFolders">) => void;
-  showMoreFiles: (id: Id<"fsFolders">) => void;
   onAddItems: (folderId: Id<"fsFolders">, count: number) => void;
   onDeleteFolder: (folder: Doc<"fsFolders">) => void;
   onDeleteFile: (file: Doc<"fsFiles">) => void;
-  onToggleLock: (fileId: Id<"fsFiles">) => void;
+  onSetLock: (fileId: Id<"fsFiles">, locked: boolean) => void;
 };
 
 function FolderSubtree({
@@ -34,10 +33,15 @@ function FolderSubtree({
   actions: TreeActions;
 }) {
   const isOpen = Boolean(actions.expanded[folder._id]);
-  const fileLimit = actions.fileLimits[folder._id] ?? 10;
-  const children = useQuery(
-    api.fs.listChildren,
-    isOpen ? { folderId: folder._id, fileLimit } : "skip",
+  const subfolders = usePaginatedQuery(
+    api.fs.listSubfolders,
+    isOpen ? { folderId: folder._id } : "skip",
+    { initialNumItems: 25 },
+  );
+  const files = usePaginatedQuery(
+    api.fs.listFiles,
+    isOpen ? { folderId: folder._id } : "skip",
+    { initialNumItems: 12 },
   );
 
   return (
@@ -91,63 +95,75 @@ function FolderSubtree({
         </td>
       </tr>
 
-      {isOpen && children === undefined && (
+      {isOpen &&
+        subfolders.status === "LoadingFirstPage" &&
+        files.status === "LoadingFirstPage" && (
+          <tr className="more-row">
+            <td colSpan={2} style={{ paddingLeft: (depth + 1) * 18 + 24 }}>
+              Loading…
+            </td>
+          </tr>
+        )}
+
+      {isOpen &&
+        subfolders.results.map((sub) => (
+          <FolderSubtree key={sub._id} folder={sub} depth={depth + 1} actions={actions} />
+        ))}
+
+      {isOpen && subfolders.status === "CanLoadMore" && (
         <tr className="more-row">
           <td colSpan={2} style={{ paddingLeft: (depth + 1) * 18 + 24 }}>
-            Loading…
+            <button type="button" className="mini" onClick={() => subfolders.loadMore(25)}>
+              Show more subfolders
+            </button>
           </td>
         </tr>
       )}
 
       {isOpen &&
-        children?.subfolders.map((sub) => (
-          <FolderSubtree key={sub._id} folder={sub} depth={depth + 1} actions={actions} />
-        ))}
+        files.results.map((file) => {
+          const locked = Boolean(file.lockId);
+          const busy = Boolean(actions.pendingLocks[file._id]);
+          return (
+            <tr key={file._id}>
+              <td>
+                <div className="name-cell" style={{ paddingLeft: (depth + 1) * 18 }}>
+                  <span className="chev empty">▸</span>
+                  <span>📄</span>
+                  <span className={`file-name${locked ? " locked" : ""}`}>{file.name}</span>
+                  {locked && <span className="pill lock">restrict</span>}
+                </div>
+              </td>
+              <td>
+                <div className="row-acts">
+                  <button
+                    type="button"
+                    className={`mini lock${locked ? " on" : ""}`}
+                    disabled={busy}
+                    title={locked ? "Remove restrict lock" : "Add restrict lock"}
+                    onClick={() => actions.onSetLock(file._id, !locked)}
+                  >
+                    🔒
+                  </button>
+                  <button
+                    type="button"
+                    className="mini del"
+                    title="cascade.delete"
+                    onClick={() => actions.onDeleteFile(file)}
+                  >
+                    🗑
+                  </button>
+                </div>
+              </td>
+            </tr>
+          );
+        })}
 
-      {isOpen &&
-        children?.files.map((file) => (
-          <tr key={file._id}>
-            <td>
-              <div className="name-cell" style={{ paddingLeft: (depth + 1) * 18 }}>
-                <span className="chev empty">▸</span>
-                <span>📄</span>
-                <span className={`file-name${file.lockId ? " locked" : ""}`}>{file.name}</span>
-                {file.lockId && <span className="pill lock">restrict</span>}
-              </div>
-            </td>
-            <td>
-              <div className="row-acts">
-                <button
-                  type="button"
-                  className={`mini lock${file.lockId ? " on" : ""}`}
-                  title={file.lockId ? "Remove restrict lock" : "Add restrict lock"}
-                  onClick={() => actions.onToggleLock(file._id)}
-                >
-                  🔒
-                </button>
-                <button
-                  type="button"
-                  className="mini del"
-                  title="cascade.delete"
-                  onClick={() => actions.onDeleteFile(file)}
-                >
-                  🗑
-                </button>
-              </div>
-            </td>
-          </tr>
-        ))}
-
-      {isOpen && children?.hasMoreFiles && (
+      {isOpen && files.status === "CanLoadMore" && (
         <tr className="more-row">
           <td colSpan={2} style={{ paddingLeft: (depth + 1) * 18 + 24 }}>
-            More files…{" "}
-            <button
-              type="button"
-              className="mini"
-              onClick={() => actions.showMoreFiles(folder._id)}
-            >
-              Show more
+            <button type="button" className="mini" onClick={() => files.loadMore(25)}>
+              Show more files
             </button>
           </td>
         </tr>
@@ -172,22 +188,33 @@ function jobLabel(job: Status) {
 
 export default function App() {
   const summary = useQuery(api.fs.summary);
-  const roots = useQuery(api.fs.listRoots);
+  const roots = usePaginatedQuery(api.fs.listRoots, {}, { initialNumItems: 25 });
   const { jobs, activeCount } = useCascadeJobs(api.fs.listJobs, { limit: 30 });
 
   const seedTree = useMutation(api.fs.seedTree);
   const deleteFolder = useMutation(api.fs.deleteFolder);
   const deleteFile = useMutation(api.fs.deleteFile);
-  const toggleLock = useMutation(api.fs.toggleLock);
+  const setLock = useMutation(api.fs.setLock);
   const unlockAndRetry = useMutation(api.fs.unlockAndRetry);
-  const cancelJob = useMutation(api.fs.cancelJob);
   const retryJob = useMutation(api.fs.retryJob);
-  const cleanupJobs = useMutation(api.fs.cleanupJobs);
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [fileLimits, setFileLimits] = useState<Record<string, number>>({});
+  const [pendingLocks, setPendingLocks] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<string | null>(null);
   const [inlineDone, setInlineDone] = useState<InlineRecord[]>([]);
+  // Local cutoff for "Clear done" so clearing this view hides all finished jobs
+  // immediately without pruning unrelated jobs in the shared cascade component.
+  const [clearedBefore, setClearedBefore] = useState<number>(0);
+
+  const visibleJobs = useMemo(() => {
+    if (!jobs) return undefined;
+    return jobs.filter((job) => {
+      if (job.state === "running" || job.state === "blocked" || job.state === "failed") {
+        return true;
+      }
+      return (job.finishedAt ?? job.startedAt) > clearedBefore;
+    });
+  }, [jobs, clearedBefore]);
 
   const handleSeedRoot = async (prefix: string, count: number, withDeepLock = false) => {
     setToast(null);
@@ -201,8 +228,27 @@ export default function App() {
 
   const handleAddItems = async (folderId: Id<"fsFolders">, count: number) => {
     setToast(null);
-    await seedTree({ parentId: folderId, count });
-    setExpanded((prev) => ({ ...prev, [folderId]: true }));
+    try {
+      await seedTree({ parentId: folderId, count });
+      setExpanded((prev) => ({ ...prev, [folderId]: true }));
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSetLock = async (fileId: Id<"fsFiles">, locked: boolean) => {
+    setPendingLocks((prev) => ({ ...prev, [fileId]: true }));
+    try {
+      await setLock({ fileId, locked });
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPendingLocks((prev) => {
+        const next = { ...prev };
+        delete next[fileId];
+        return next;
+      });
+    }
   };
 
   const handleDeleteFolder = async (folder: Doc<"fsFolders">) => {
@@ -261,10 +307,8 @@ export default function App() {
 
   const treeActions: TreeActions = {
     expanded,
-    fileLimits,
+    pendingLocks,
     toggleExpand: (id) => setExpanded((prev) => ({ ...prev, [id]: !prev[id] })),
-    showMoreFiles: (id) =>
-      setFileLimits((prev) => ({ ...prev, [id]: (prev[id] ?? 10) + 25 })),
     onAddItems: (folderId, count) => {
       void handleAddItems(folderId, count);
     },
@@ -274,8 +318,8 @@ export default function App() {
     onDeleteFile: (file) => {
       void handleDeleteFile(file);
     },
-    onToggleLock: (fileId) => {
-      void toggleLock({ fileId });
+    onSetLock: (fileId, locked) => {
+      void handleSetLock(fileId, locked);
     },
   };
 
@@ -323,22 +367,38 @@ export default function App() {
               </tr>
             </thead>
             <tbody>
-              {roots === undefined ? (
+              {roots.status === "LoadingFirstPage" ? (
                 <tr>
                   <td colSpan={2} className="empty-cell">
                     Loading…
                   </td>
                 </tr>
-              ) : roots.length === 0 ? (
+              ) : roots.results.length === 0 ? (
                 <tr>
                   <td colSpan={2} className="empty-cell">
                     Empty — add a folder above
                   </td>
                 </tr>
               ) : (
-                roots.map((folder) => (
-                  <FolderSubtree key={folder._id} folder={folder} depth={0} actions={treeActions} />
-                ))
+                <>
+                  {roots.results.map((folder) => (
+                    <FolderSubtree
+                      key={folder._id}
+                      folder={folder}
+                      depth={0}
+                      actions={treeActions}
+                    />
+                  ))}
+                  {roots.status === "CanLoadMore" && (
+                    <tr className="more-row">
+                      <td colSpan={2} style={{ textAlign: "center" }}>
+                        <button type="button" className="mini" onClick={() => roots.loadMore(25)}>
+                          Show more folders
+                        </button>
+                      </td>
+                    </tr>
+                  )}
+                </>
               )}
             </tbody>
           </table>
@@ -372,7 +432,11 @@ export default function App() {
               className="mini"
               onClick={() => {
                 setInlineDone([]);
-                void cleanupJobs({});
+                const maxServerTs = (jobs ?? []).reduce(
+                  (m, j) => Math.max(m, j.finishedAt ?? j.startedAt),
+                  0,
+                );
+                setClearedBefore(Math.max(Date.now(), maxServerTs));
               }}
             >
               Clear done
@@ -381,7 +445,7 @@ export default function App() {
         </div>
 
         <div className="queue">
-          {jobs?.map((job) => {
+          {visibleJobs?.map((job) => {
             const dur = formatDuration(job.startedAt, job.finishedAt);
             return (
               <div className="job" key={job.jobId}>
@@ -393,19 +457,7 @@ export default function App() {
                     </span>
                     <span className="job-title">{jobLabel(job)}</span>
                   </div>
-                  <div className="actions">
-                    <span className="num">{job.deleted.toLocaleString()} deleted</span>
-                    {job.state === "running" && (
-                      <button
-                        type="button"
-                        className="mini"
-                        title="Cancel"
-                        onClick={() => void cancelJob({ jobId: job.jobId })}
-                      >
-                        ■
-                      </button>
-                    )}
-                  </div>
+                  <span className="num">{job.deleted.toLocaleString()} deleted</span>
                 </div>
 
                 <div className="bar-track">
@@ -432,12 +484,7 @@ export default function App() {
                     {job.blockedBy.table === "fsLocks" ? (
                       <button
                         type="button"
-                        onClick={() =>
-                          void unlockAndRetry({
-                            jobId: job.jobId,
-                            lockId: job.blockedBy!.id as Id<"fsLocks">,
-                          })
-                        }
+                        onClick={() => void unlockAndRetry({ jobId: job.jobId })}
                       >
                         Unlock &amp; Retry
                       </button>
@@ -479,7 +526,7 @@ export default function App() {
             </div>
           ))}
 
-          {(!jobs || jobs.length === 0) && inlineDone.length === 0 && (
+          {(!visibleJobs || visibleJobs.length === 0) && inlineDone.length === 0 && (
             <div className="empty-cell">Delete a folder to watch the queue</div>
           )}
         </div>
