@@ -197,9 +197,9 @@ export const seedTree = mutation({
         name: `shard-${b + 1}-${Date.now().toString(36).slice(-3)}`,
         parentId: targetFolderId,
       });
-      // Place a deep lock in the first shard (bottom of the LIFO cascade stack)
-      // so big deletes hand off to the background before hitting the blocker.
-      const lockLast = Boolean(withDeepLock && b === 0);
+      // Place a deep lock in the last shard so big deletes hand off to the
+      // background before hitting the blocker.
+      const lockLast = Boolean(withDeepLock && b === buckets - 1);
       const inlineCount = b === 0 ? Math.min(200, n) : 0;
       for (let i = 0; i < inlineCount; i++) {
         const isLocked = lockLast && inlineCount === n && i === inlineCount - 1;

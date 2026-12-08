@@ -306,13 +306,18 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   (`mikec:cascade-playground`) in 392 steps (8m 24s, ~255 docs/step, zero
   failures) with `convex-helpers` `Triggers` `rowCounts` ending at
   `{ folders: 0, files: 0, locks: 0 }`.
-- **Docs site (`site/`):** Dark-mode Vite + MDX + Shiki docs site
-  (`Guide` 1–5, live embedded `Playground`, `Reference` including copyable
-  `llms.txt`), deployed to Cloudflare Workers (`convex-cascade-delete-docs`).
+- **Docs site (`site/`):** Dark-mode Vite + MDX + Shiki docs site, deployed to
+  Cloudflare Workers (`convex-cascade-delete-docs`).
+- **Cascade engine oracle (`src/client/walk.oracle.ts`):** 5-law `@tanstack/oracles`
+  suite with `@tanstack/eslint-plugin-oracles` wired into `eslint.config.js`
+  (69/69 tests, 170/170 mutants killed, 0 gaps). Proved and fixed 4 bugs
+  (sibling post-order orphaning, unbounded frame pushes, non-leaf `deleteRange`
+  mid-batch orphaning, and stale `error` on recovered `done` jobs) and removed
+  2 redundant/dead guards.
 
 Not done yet:
 
-- before publishing: drop `"private": true` and the "not published" line in the
-  README, push to GitHub, and maybe run a held-out eval (new table names,
-  self-referencing ids, nested `restrict`, a 30+ table schema, a trigger that
-  pushes a batch over the write limit).
+- before publishing to npm: drop `"private": true`, remove the "not published"
+  line in `README.md`, flip `convex/cascade-delete` public, and optionally run
+  a held-out eval (new table names, self-referencing ids, nested `restrict`, a
+  30+ table schema, a trigger that pushes a batch over the write limit).

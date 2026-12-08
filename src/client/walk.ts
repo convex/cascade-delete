@@ -53,19 +53,30 @@ export async function walk(
   plan: Plan,
   stack: StackEntry[],
   budget: Budget,
-  opts: { hasMoreBelow: boolean },
+  _opts?: { hasMoreBelow: boolean },
 ): Promise<WalkResult> {
   const counts: Counts = { deleted: 0, nulled: 0, byTable: {} };
   const popped: string[] = [];
   let writes = 0;
   let reads = 0;
   let ranges = 0;
+  let netPushed = 0;
+  const pushCap = Math.min(FANOUT, budget.writes);
   const left = () => budget.writes - writes;
   const spent = () =>
     writes >= budget.writes || reads >= budget.reads || ranges >= budget.ranges;
   const isLeaf = (table: string) => !plan.into.has(table);
   const onPath = (id: string) =>
     stack.some((e) => e.frame.kind === "row" && e.frame.id === id);
+  const pushFrame = (frame: Frame) => {
+    stack.push({ frame });
+    netPushed++;
+  };
+  const popTop = (top: StackEntry) => {
+    stack.pop();
+    if (top.frameId) popped.push(top.frameId);
+    else netPushed--;
+  };
   const deleted = async (table: string, id: string) => {
     await db.delete(table as any, id as any);
     writes++;
@@ -94,7 +105,9 @@ export async function walk(
     const f = top.frame;
 
     if (f.kind === "range") {
-      const limit = isLeaf(f.table) ? left() : Math.min(FANOUT, left());
+      // Non-leaf roots are processed one at a time so hitting `restrict` on a
+      // later matched row never leaves an earlier root's subtree orphaned.
+      const limit = isLeaf(f.table) ? left() : 1;
       ranges++;
       const docs = await db
         .query(f.table)
@@ -102,8 +115,7 @@ export async function walk(
         .take(limit);
       reads += docs.length;
       if (docs.length === 0) {
-        stack.pop();
-        if (top.frameId) popped.push(top.frameId);
+        popTop(top);
         continue;
       }
       for (const doc of docs) {
@@ -113,7 +125,7 @@ export async function walk(
         if (blockedBy) return done(blockedBy);
         await deleted(f.table, doc._id);
         if (!isLeaf(f.table)) {
-          stack.push({ frame: { kind: "row", table: f.table, id: doc._id, root: true } });
+          pushFrame({ kind: "row", table: f.table, id: doc._id, root: true });
         }
       }
       continue;
@@ -155,20 +167,17 @@ export async function walk(
         if (docs.length === limit) continue outer; // there may be more
         continue;
       }
-      // A cascade into a table that has children of its own: push the rows
-      // and clear under them first. Rows already on the stack (a cycle) are
-      // skipped; they're deleted when their own frame finishes.
+      // A cascade into a table that has children of its own: push one child at
+      // a time so `stack` stays a strict ancestor path (never confusing a waiting
+      // sibling for a cycle) and net frame pushes never exceed `min(FANOUT, budget.writes)`.
       const skip = stack.filter((e) => e.frame.kind === "row" && e.frame.table === rel.child).length;
       ranges++;
-      const docs = await children(rel.child, rel.index, rel.field, f.id).take(
-        Math.min(FANOUT, left()) + skip,
-      );
+      const docs = await children(rel.child, rel.index, rel.field, f.id).take(1 + skip);
       reads += docs.length;
-      const fresh = docs.filter((d) => !onPath(d._id));
-      if (fresh.length > 0) {
-        for (const d of fresh) {
-          stack.push({ frame: { kind: "row", table: rel.child, id: d._id, root: false } });
-        }
+      const next = docs.find((d) => !onPath(d._id));
+      if (next) {
+        if (netPushed >= pushCap) break outer;
+        pushFrame({ kind: "row", table: rel.child, id: next._id, root: false });
         continue outer;
       }
     }
@@ -179,9 +188,7 @@ export async function walk(
       reads++;
       if (doc) await deleted(f.table, f.id);
     }
-    stack.pop();
-    if (top.frameId) popped.push(top.frameId);
-    if (opts.hasMoreBelow && !stack.some((e) => e.frameId)) break;
+    popTop(top);
   }
   return done();
 }

@@ -1,7 +1,7 @@
 import { StrictMode, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { DocsLayout } from "./DocsLayout";
-import { BookIcon, PlayIcon } from "./Icons";
+import { BookIcon, GitHubIcon, PlayIcon } from "./Icons";
 import { docByPath, docPages, resolveLegacyPath } from "./pages";
 import { Playground } from "./Playground";
 import { Link, usePath } from "./router";
@@ -53,6 +53,15 @@ function Header({ path }: { path: string }) {
           <PlayIcon />
           <span>Playground</span>
         </Link>
+        <a
+          href="https://github.com/convex/cascade-delete"
+          target="_blank"
+          rel="noreferrer"
+          aria-label="GitHub repository"
+        >
+          <GitHubIcon />
+          <span>GitHub</span>
+        </a>
       </nav>
     </header>
   );

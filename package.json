@@ -1,6 +1,14 @@
 {
   "name": "@convex-dev/cascade-delete",
   "description": "ON DELETE for Convex: cascade, setNull and restrict on v.id references, for parents of any size, plus batched delete-by-index-range for TTL clean-up.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/convex/cascade-delete.git"
+  },
+  "homepage": "https://github.com/convex/cascade-delete#readme",
+  "bugs": {
+    "url": "https://github.com/convex/cascade-delete/issues"
+  },
   "version": "0.0.1",
   "license": "Apache-2.0",
   "private": true,
@@ -26,6 +34,7 @@
     "typecheck": "tsc --noEmit && tsc -p example && tsc -p example/convex",
     "lint": "eslint .",
     "test": "vitest run --typecheck",
+    "test:oracles": "vitest run --config vitest.oracle.config.ts",
     "test:watch": "vitest --typecheck --clearScreen false",
     "prepare": "npm run build"
   },
@@ -83,6 +92,8 @@
     "@convex-dev/eslint-plugin": "^5.0.0",
     "@edge-runtime/vm": "^5.0.0",
     "@eslint/js": "9.39.5",
+    "@tanstack/eslint-plugin-oracles": "^0.0.1",
+    "@tanstack/oracles": "^0.0.1",
     "@types/node": "^24.13.3",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
@@ -92,6 +103,7 @@
     "convex-helpers": "^0.1.138",
     "convex-test": "0.0.75",
     "eslint": "9.39.5",
+    "fast-check": "^4.11.0",
     "globals": "^17.9.0",
     "prettier": "3.9.6",
     "react": "^19.3.1",

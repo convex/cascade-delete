@@ -235,7 +235,11 @@ export const commit = mutation({
     }
     if (!(await topFrame(ctx, job._id))) {
       move(job, "done");
-      await ctx.db.patch("jobs", job._id, { state: "done", finishedAt: Date.now() });
+      await ctx.db.patch("jobs", job._id, {
+        state: "done",
+        error: undefined,
+        finishedAt: Date.now(),
+      });
       return "done";
     }
     if (madeProgress) {
@@ -274,8 +278,12 @@ export const onStepComplete = internalMutation({
     if (!job || job.gen !== context.gen || job.state !== "running") return null;
     if (result.kind === "success") {
       const batchSize = Math.min(DEFAULT_BATCH_SIZE, Math.ceil(job.batchSize * 1.5));
-      if (batchSize !== job.batchSize || job.failures !== 0) {
-        await ctx.db.patch("jobs", job._id, { batchSize, failures: 0 });
+      if (batchSize !== job.batchSize || job.failures !== 0 || job.error !== undefined) {
+        await ctx.db.patch("jobs", job._id, {
+          batchSize,
+          failures: 0,
+          error: undefined,
+        });
       }
       await enqueueStep(ctx, job);
       return null;

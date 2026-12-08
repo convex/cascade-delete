@@ -2,6 +2,7 @@ import globals from "globals";
 import pluginJs from "@eslint/js";
 import tseslint from "typescript-eslint";
 import convexPlugin from "@convex-dev/eslint-plugin";
+import oraclesPlugin from "@tanstack/eslint-plugin-oracles";
 import cascadePlugin from "./dist/eslint/index.js";
 
 export default [
@@ -53,4 +54,6 @@ export default [
     },
   },
   ...cascadePlugin.configs.recommended,
+  oraclesPlugin.configs.recommended,
+  oraclesPlugin.configs.production,
 ];

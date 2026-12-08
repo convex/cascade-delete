@@ -40,7 +40,7 @@ export const seedInitial = internalMutation({
           folderId: subId,
           remaining: n,
           offset: 0,
-          lockLast: Boolean(spec.withDeepLock && b === 0),
+          lockLast: Boolean(spec.withDeepLock && b === buckets - 1),
         });
       }
     }

@@ -220,8 +220,8 @@ describe("restrict", () => {
 
   test("deep in a big delete: the job blocks, then carries on after retry", async () => {
     const t = initConvexTest();
-    // The second user has more events than the inline step can delete, so
-    // the cascade reaches the first user (who has a payout) in the background.
+    // The first user has more events than the inline step can delete, so
+    // the cascade reaches the second user (who has a payout) in the background.
     const a = await t.mutation(internal.seed.workspace, {
       name: "big",
       users: 2,
@@ -229,7 +229,7 @@ describe("restrict", () => {
       messagesPerChannel: 0,
       eventsPerUser: 200,
     });
-    const [blocker, other] = a.userIds;
+    const [other, blocker] = a.userIds;
     const payout = await t.run((ctx) => ctx.db.insert("payouts", { amount: 5, userId: blocker }));
     const r = await t.mutation(api.workspaces.remove, { id: a.workspaceId });
     expect(r.status).toBe("running");
@@ -306,10 +306,10 @@ describe("failures", () => {
     // that fail whenever a single step tries to delete more than 2 of them.
     await t.run(async (ctx) => {
       for (let i = 0; i < 140; i++) {
-        await ctx.db.insert("messages", { body: `m${i}`, channelId: channels[1]._id });
+        await ctx.db.insert("messages", { body: `m${i}`, channelId: channels[0]._id });
       }
       for (let i = 0; i < 10; i++) {
-        await ctx.db.insert("messages", { body: "heavy", channelId: channels[0]._id });
+        await ctx.db.insert("messages", { body: "heavy", channelId: channels[1]._id });
       }
     });
 
@@ -319,6 +319,7 @@ describe("failures", () => {
 
     const status = await t.query(api.workspaces.deleteStatus, { id: a.workspaceId });
     expect(status?.state).toBe("done");
+    expect(status?.error).toBeUndefined();
     expect(await counts(t)).toMatchObject({ workspaces: 0, channels: 0, messages: 0 });
   });
 
@@ -492,7 +493,7 @@ describe("cleanup", () => {
       eventsPerUser: 200,
     });
     await t.run((ctx) =>
-      ctx.db.insert("payouts", { amount: 5, userId: oldBlockedWs.userIds[0] }),
+      ctx.db.insert("payouts", { amount: 5, userId: oldBlockedWs.userIds[1] }),
     );
     const oldBlocked = await t.mutation(api.workspaces.remove, {
       id: oldBlockedWs.workspaceId,
@@ -759,13 +760,14 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
     });
     await settle(t);
 
-    // Add a second lock in the same shard so the job blocks twice in sequence.
+    // Add a second lock in the last shard so the job blocks twice in sequence in the background.
     const subs = await t.query(api.fs.listSubfolders, {
       folderId: rootId,
       paginationOpts: { numItems: 10, cursor: null },
     });
+    const lastShard = subs.page[subs.page.length - 1];
     const files = await t.query(api.fs.listFiles, {
-      folderId: subs.page[0]._id,
+      folderId: lastShard._id,
       paginationOpts: { numItems: 10, cursor: null },
     });
     const firstFile = files.page[0];
@@ -888,7 +890,7 @@ describe("file-system demo (fsFolders -> fsFiles -> fsLocks)", () => {
       eventsPerUser: 200,
     });
     await t.run((ctx) =>
-      ctx.db.insert("payouts", { amount: 5, userId: blockedWs.userIds[0] }),
+      ctx.db.insert("payouts", { amount: 5, userId: blockedWs.userIds[1] }),
     );
     const blockedWsJob = await t.mutation(api.workspaces.remove, { id: blockedWs.workspaceId });
     await settle(t);
