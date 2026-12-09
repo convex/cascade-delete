@@ -227,6 +227,10 @@ describe("@convex-dev/cascade-delete/eslint no-direct-delete", () => {
           parserOptions: {
             project: "./example/convex/tsconfig.json",
             tsconfigRootDir: REPO_ROOT,
+            // Under CI=true, typescript-eslint defaults to singleRun and reads
+            // `workspaces.ts` from disk instead of the virtual code passed to
+            // `Linter.verify`.
+            disallowAutomaticSingleRunInference: true,
           },
         },
       },
