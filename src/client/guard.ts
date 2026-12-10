@@ -1,8 +1,16 @@
 import type { GenericDataModel, GenericDatabaseWriter } from "convex/server";
 import type { Plan, Relation } from "./rules.js";
 
-/** Non-enumerable symbol holding the underlying db when `cascade.wrapDB` is the outer wrapper. */
-const CASCADE_BYPASS_DB = Symbol.for("@convex-dev/cascade-delete/bypassDb");
+/**
+ * Maps each `guardedDb` proxy instance (by exact object identity, never via
+ * forwarded Proxy properties) back to its underlying `db` and any inner
+ * authorization callback (when `wrapDBWithGuard` wraps outside another wrapper
+ * that itself wraps a guarded db).
+ */
+const guardedMeta = new WeakMap<
+  object,
+  { base: GenericDatabaseWriter<any>; plan: Plan; innerAuthorize?: AuthorizeDelete }
+>();
 /**
  * Enumerable symbol attached to `ctx` by `cascade.wrapDB`. Object spread
  * (`{ ...ctx }` in `triggers.wrapDB` and `customCtx`) preserves it so
@@ -53,7 +61,7 @@ export class DirectDeleteError extends Error {
 export function isDirectDeleteError(e: unknown): e is DirectDeleteError {
   return (
     e instanceof DirectDeleteError ||
-    (typeof e === "object" && e !== null && DIRECT_DELETE_ERROR in e)
+    (typeof e === "object" && e !== null && (e as any)[DIRECT_DELETE_ERROR] === true)
   );
 }
 
@@ -61,11 +69,11 @@ function findProtectedTable(
   db: GenericDatabaseWriter<any>,
   plan: Plan,
   id: string,
-): string | null {
+): string | undefined {
   for (const parent of plan.into.keys()) {
     if (db.normalizeId(parent, id)) return parent;
   }
-  return null;
+  return undefined;
 }
 
 /**
@@ -85,66 +93,76 @@ export function wrapDBWithGuard<
   C extends { db: GenericDatabaseWriter<any> },
 >(ctx: C, plan: Plan): C {
   const inner = ctx.db;
-  const base: GenericDatabaseWriter<any> = (inner as any)[CASCADE_BYPASS_DB] ?? inner;
+  // eslint-disable-next-line @convex-dev/explicit-table-ids -- WeakMap.get, not ctx.db.get
+  const existingMeta = guardedMeta.get(inner);
+  const samePlan = existingMeta?.plan === plan;
+  const base: GenericDatabaseWriter<any> = samePlan ? existingMeta.base : inner;
+  const innerAuthorize: AuthorizeDelete | undefined = samePlan
+    ? existingMeta.innerAuthorize
+    : ((ctx as any)[CASCADE_AUTHORIZE] as AuthorizeDelete | undefined);
 
-  // Per-mutation single-use authorization tokens for `cascade.step`.
-  // Consumed immediately on the inner delete, BEFORE any convex-helpers
-  // triggers drain, so triggers fired during a cascade step remain guarded.
-  const pending: Array<{ key: string; consumed: boolean }> = [];
+  // Per-mutation serialized single-use authorization slot for `cascade.step`.
+  // Serializing prevents overlapping calls from exposing a second row's token
+  // while the first row's trigger handlers run; clearing the slot before
+  // `base.delete` returns keeps triggers guarded even for the same `(table, id)`.
+  let activeKey: string | null = null;
+  let queue: Promise<void> = Promise.resolve();
 
-  const authorizeDelete: AuthorizeDelete = async (table, id, fn) => {
-    const entry = { key: `${table}\0${id}`, consumed: false };
-    pending.push(entry);
-    try {
-      await fn();
-    } finally {
-      if (!entry.consumed) {
-        const idx = pending.indexOf(entry);
-        if (idx !== -1) pending.splice(idx, 1);
+  const authorizeSelf: AuthorizeDelete = async (table, id, fn) => {
+    const run = async () => {
+      activeKey = `${table}\0${id}`;
+      try {
+        await fn();
+      } finally {
+        activeKey = null;
       }
-    }
+    };
+    const next = queue.then(run, run);
+    queue = next.then(
+      () => {},
+      () => {},
+    );
+    await next;
   };
 
+  const authorizeDelete: AuthorizeDelete = innerAuthorize
+    ? (table, id, fn) => authorizeSelf(table, id, () => innerAuthorize(table, id, fn))
+    : authorizeSelf;
+
   const guardedDelete: GenericDatabaseWriter<any>["delete"] = (async (
-    arg0: any,
-    arg1?: any,
+    ...args: any[]
   ) => {
+    const [arg0, arg1] = args;
     const table =
       arg1 !== undefined
         ? typeof arg0 === "string"
           ? arg0
-          : null
+          : undefined
         : typeof arg0 === "string"
           ? findProtectedTable(base, plan, arg0)
-          : null;
+          : undefined;
     const id = arg1 !== undefined ? arg1 : arg0;
 
-    if (table !== null) {
-      const rels = plan.into.get(table);
-      if (rels && rels.length > 0) {
-        const key = `${table}\0${String(id)}`;
-        const idx = pending.findIndex((p) => p.key === key && !p.consumed);
-        if (idx !== -1) {
-          pending[idx].consumed = true;
-          pending.splice(idx, 1);
-        } else {
-          throw new DirectDeleteError(table, rels);
-        }
+    const rels = table !== undefined ? plan.into.get(table) : undefined;
+    if (rels && rels.length > 0) {
+      const key = `${table}\0${String(id)}`;
+      if (activeKey === key) {
+        activeKey = null;
+      } else {
+        throw new DirectDeleteError(table!, rels);
       }
     }
-    return arg1 !== undefined
-      ? await (base.delete as any)(arg0, arg1)
-      : await (base.delete as any)(arg0);
+    await (base.delete as any)(...args);
   }) as GenericDatabaseWriter<any>["delete"];
 
   const guardedDb = new Proxy(base, {
     get(target, prop) {
-      if (prop === CASCADE_BYPASS_DB) return base;
       if (prop === "delete") return guardedDelete;
       const value = Reflect.get(target, prop, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+  guardedMeta.set(guardedDb, { base, plan, innerAuthorize });
 
   return {
     ...ctx,
@@ -155,31 +173,32 @@ export function wrapDBWithGuard<
 
 /**
  * Returns the `db` writer for `cascade.step`:
- * - If `triggers.wrapDB` wraps outside `cascade.wrapDB` (recommended), authorizes
- *   each single `(table, id)` delete made by `cascade.step` while keeping
- *   triggers active and keeping trigger handlers guarded.
- * - If `cascade.wrapDB` wraps outside `triggers.wrapDB` (or alone), unwraps to
- *   the underlying db so triggers still run.
+ * - If `triggers.wrapDB` (or any custom Proxy/class wrapper) wraps outside
+ *   `cascade.wrapDB` (recommended), authorizes each single `(table, id)`
+ *   delete made by `cascade.step` while keeping outer wrappers active and
+ *   keeping trigger handlers guarded.
+ * - If `cascade.wrapDB` wraps outside `triggers.wrapDB` (or alone), unwraps
+ *   the outer guard (while preserving any inner authorization if sandwiched)
+ *   so triggers still run.
  */
 export function stepDBFor<DM extends GenericDataModel>(ctx: {
   db: GenericDatabaseWriter<DM>;
 }): GenericDatabaseWriter<DM> {
   const db = ctx.db;
-  if ((db as any)?.[CASCADE_BYPASS_DB]) {
-    return (db as any)[CASCADE_BYPASS_DB] as GenericDatabaseWriter<DM>;
-  }
-  const authorize = (ctx as any)?.[CASCADE_AUTHORIZE] as AuthorizeDelete | undefined;
+  // eslint-disable-next-line @convex-dev/explicit-table-ids -- WeakMap.get, not ctx.db.get
+  const meta = guardedMeta.get(db);
+  const targetDb = (meta ? meta.base : db) as GenericDatabaseWriter<DM>;
+  const authorize = meta
+    ? meta.innerAuthorize
+    : ((ctx as any)[CASCADE_AUTHORIZE] as AuthorizeDelete | undefined);
   if (authorize) {
-    return new Proxy(db, {
+    return new Proxy(targetDb, {
       get(target, prop) {
         if (prop === "delete") {
-          return async (arg0: any, arg1?: any) => {
-            if (arg1 !== undefined && typeof arg0 === "string" && typeof arg1 === "string") {
-              return await authorize(arg0, arg1, () => (target.delete as any)(arg0, arg1));
-            }
-            return arg1 !== undefined
-              ? await (target.delete as any)(arg0, arg1)
-              : await (target.delete as any)(arg0);
+          return async (...args: any[]) => {
+            await authorize(String(args[0]), String(args[1]), () =>
+              (target.delete as any)(...args),
+            );
           };
         }
         const value = Reflect.get(target, prop, target);
@@ -187,5 +206,5 @@ export function stepDBFor<DM extends GenericDataModel>(ctx: {
       },
     });
   }
-  return db;
+  return targetDb;
 }

@@ -40,7 +40,7 @@ import {
 import { recordOps, rootBlocker, walk, type Budget, type StackEntry } from "./walk.js";
 
 export type { CascadeRules, OnDelete, RuleSpec } from "./rules.js";
-export type { BlockedBy, Status } from "../component/shared.js";
+export { vBlockedBy, vStatus, type BlockedBy, type Status } from "../component/shared.js";
 export { DirectDeleteError, isDirectDeleteError, type ProtectedRelationSummary };
 
 /** Small deletes finish inside this budget, atomically with the caller. */
@@ -62,12 +62,15 @@ const vStepArgs = {
   ),
 };
 
-const vStepResult = v.object({
+/** Convex validator for the return value of `cascade.delete` and `cascade.deleteRange`. */
+export const vDeleteResult = v.object({
   status: v.union(v.literal("done"), v.literal("running"), v.literal("skipped")),
   jobId: v.optional(v.string()),
   deleted: v.number(),
   nulled: v.number(),
 });
+
+const vStepResult = vDeleteResult;
 
 type StepArgs = { jobId?: string; gen?: number; start?: { target: Target; stepHandle: string; metadata?: any } };
 export type DeleteResult = Infer<typeof vStepResult>;

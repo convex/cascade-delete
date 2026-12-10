@@ -35,7 +35,7 @@
     "lint": "eslint .",
     "knip": "knip",
     "test": "vitest run --typecheck",
-    "test:oracles": "oracle-gaps --package . --config vitest.oracle.config.ts --source src/client/walk.ts,src/client/rules.ts --seed 1",
+    "test:oracles": "oracle-gaps --package . --config vitest.oracle.config.ts --source src/client/walk.ts,src/client/rules.ts,src/client/guard.ts,src/component/jobsCore.ts --seed 1",
     "test:watch": "vitest --typecheck --clearScreen false",
     "check": "npm run build && npm run typecheck && npm run lint && npm run knip && npm test && npm run test:oracles",
     "prepare": "npm run build"

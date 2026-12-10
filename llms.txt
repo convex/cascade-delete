@@ -81,18 +81,23 @@ export const triggers = new Triggers<DataModel>();
 import { defineCascade } from "@convex-dev/cascade-delete";
 import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
 import { components, internal } from "./_generated/api";
-import { internalMutation as rawInternalMutation } from "./_generated/server";
+import {
+  internalMutation as rawInternalMutation,
+  type MutationCtx,
+} from "./_generated/server";
 import schema from "./schema";
 import { triggers } from "./triggers";
 
 const rules = defineCascade(components.cascadeDelete, schema, { /* ... */ });
 
-const stepInternalMutation = customMutation(
-  rawInternalMutation,
-  customCtx((ctx) => triggers.wrapDB(rules.wrapDB(ctx))),
-);
+/** Shared ctx wrapper so wrapper order lives in one place (triggers outside guard). */
+export function wrapMutationCtx<Ctx extends MutationCtx>(ctx: Ctx): Ctx {
+  return triggers.wrapDB(rules.wrapDB(ctx));
+}
 
-export const step = rules.step(stepInternalMutation);
+export const step = rules.step(
+  customMutation(rawInternalMutation, customCtx(wrapMutationCtx)),
+);
 export const cascade = rules.client(internal.cascade.step);
 ```
 
@@ -103,16 +108,12 @@ import {
   internalMutation as rawInternalMutation,
   mutation as rawMutation,
 } from "./_generated/server";
-import { cascade } from "./cascade";
-import { triggers } from "./triggers";
+import { wrapMutationCtx } from "./cascade";
 
-export const mutation = customMutation(
-  rawMutation,
-  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
-);
+export const mutation = customMutation(rawMutation, customCtx(wrapMutationCtx));
 export const internalMutation = customMutation(
   rawInternalMutation,
-  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
+  customCtx(wrapMutationCtx),
 );
 ```
 
@@ -134,19 +135,29 @@ export default [
 ];
 ```
 
-`recommended` auto-discovers protected tables from `convex/schema.ts` and `convex/cascade.ts`. You can also pass explicit tables via `...cascadePlugin.recommended({ tables: ["workspaces", "users"] })`.
+`recommended` auto-discovers protected tables from `convex/schema.ts` and `convex/cascade.ts`, and skips `**/_generated/**` and `**/*.test.ts` (so guard tests can test direct deletes). You can also pass explicit tables via `...cascadePlugin.recommended({ tables: ["workspaces", "users"] })`.
 
-## 4. Deleting, errors, and progress
+## 4. Deleting, validators, errors, and progress
 
 ```ts
-import { isRestrictedError } from "@convex-dev/cascade-delete";
+import {
+  isRestrictedError,
+  vDeleteResult,
+  vStatus,
+} from "@convex-dev/cascade-delete";
 
-const result = await cascade.delete(ctx, "workspaces", id);
+export const removeWorkspace = mutation({
+  args: { id: v.id("workspaces") },
+  returns: vDeleteResult,
+  handler: async (ctx, { id }) => await cascade.delete(ctx, "workspaces", id),
+});
 // result:
 // - { status: "done", deleted, nulled }            (small tree finished atomically)
 // - { status: "running", jobId, deleted, nulled }  (large tree continuing in background)
 // - { status: "skipped", deleted: 0, nulled: 0 }   (document was already deleted)
 ```
+
+- Exported Convex validators: `vDeleteResult` (for `delete` / `deleteRange` return values), `vStatus` (for `status` / `statusFor` / `list` queries), and `vBlockedBy`.
 
 - Root-first order: the target document is deleted in the first transaction; descendants are deleted bottom-up (post-order).
 - Inline `restrict` throws `ConvexError` (`isRestrictedError(err) === true`) and rolls back the entire transaction.
@@ -193,6 +204,9 @@ export const purgeOld = internalMutation({
 import { convexTest } from "convex-test";
 import cascadeTest from "@convex-dev/cascade-delete/test";
 import schema from "./schema";
+
+// Include `_generated` files and exclude test files:
+const modules = import.meta.glob(["./**/*.ts", "./**/*.js", "!./**/*.test.ts"]);
 
 const t = convexTest(schema, modules);
 cascadeTest.register(t); // registers both cascade and its nested workpool

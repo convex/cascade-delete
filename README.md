@@ -163,10 +163,45 @@ export default [
 ```
 
 `recommended` auto-discovers protected parent tables from `convex/schema.ts` and
-`convex/cascade.ts` and flags direct `ctx.db.delete(...)` calls on them (both
+`convex/cascade.ts`, flags direct `ctx.db.delete(...)` calls on them (both
 two-arg `ctx.db.delete("workspaces", id)` and, with typed linting, one-arg
-`ctx.db.delete(id)`). You can also pass explicit tables via
+`ctx.db.delete(id)`), and skips `**/_generated/**` and `**/*.test.ts`. You can
+also pass explicit tables via
 `...cascadePlugin.recommended({ tables: ["workspaces", "users"] })`.
+
+## Return validators
+
+Exported Convex validators (`vDeleteResult`, `vStatus`, `vBlockedBy`) let you
+keep `returns:` validators on your mutations and queries without hand-copying
+shapes:
+
+```ts
+import { vDeleteResult, vStatus } from "@convex-dev/cascade-delete";
+
+export const removeWorkspace = mutation({
+  args: { id: v.id("workspaces") },
+  returns: vDeleteResult,
+  handler: async (ctx, { id }) => await cascade.delete(ctx, "workspaces", id),
+});
+
+export const deleteStatus = query({
+  args: { id: v.id("workspaces") },
+  returns: v.union(vStatus, v.null()),
+  handler: async (ctx, { id }) => await cascade.statusFor(ctx, id),
+});
+```
+
+## Testing with `convex-test`
+
+```ts
+import { convexTest } from "convex-test";
+import cascadeTest from "@convex-dev/cascade-delete/test";
+import schema from "./schema";
+
+const modules = import.meta.glob(["./**/*.ts", "./**/*.js", "!./**/*.test.ts"]);
+const t = convexTest(schema, modules);
+cascadeTest.register(t); // registers both cascade and its nested workpool
+```
 
 ## TTL clean-up
 

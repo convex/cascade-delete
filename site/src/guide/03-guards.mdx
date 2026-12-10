@@ -21,24 +21,24 @@ export const triggers = new Triggers<DataModel>();
 // convex/cascade.ts
 const rules = defineCascade(components.cascadeDelete, schema, { /* ... */ });
 
-const stepInternalMutation = customMutation(
-  rawInternalMutation,
-  customCtx((ctx) => triggers.wrapDB(rules.wrapDB(ctx))),
-);
+export function wrapMutationCtx<Ctx extends MutationCtx>(ctx: Ctx): Ctx {
+  return triggers.wrapDB(rules.wrapDB(ctx));
+}
 
-export const step = rules.step(stepInternalMutation);
+export const step = rules.step(
+  customMutation(rawInternalMutation, customCtx(wrapMutationCtx)),
+);
 export const cascade = rules.client(internal.cascade.step);
 ```
 
 ```ts
 // convex/functions.ts
-export const mutation = customMutation(
-  rawMutation,
-  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
-);
+import { wrapMutationCtx } from "./cascade";
+
+export const mutation = customMutation(rawMutation, customCtx(wrapMutationCtx));
 export const internalMutation = customMutation(
   rawInternalMutation,
-  customCtx((ctx) => triggers.wrapDB(cascade.wrapDB(ctx))),
+  customCtx(wrapMutationCtx),
 );
 ```
 
@@ -62,7 +62,7 @@ export default [
 ];
 ```
 
-`recommended` auto-discovers protected parent tables from `convex/schema.ts` and `convex/cascade.ts` (including local table/rules variables, shorthand `defineSchema({ channels })`, and `as` / `satisfies` assertions), catches both 2-arg and typed 1-arg `ctx.db.delete(...)` calls, and reports `discovery-incomplete` instead of failing silently if an external import or spread can't be resolved.
+`recommended` auto-discovers protected parent tables from `convex/schema.ts` and `convex/cascade.ts` (including local table/rules variables, shorthand `defineSchema({ channels })`, and `as` / `satisfies` assertions), catches both 2-arg and typed 1-arg `ctx.db.delete(...)` calls, ignores `**/_generated/**` and `**/*.test.ts`, and reports `discovery-incomplete` instead of failing silently if an external import or spread can't be resolved.
 
 To pass tables explicitly:
 
