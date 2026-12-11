@@ -168,35 +168,77 @@ DELETE rules pointing at it: `ctx.db.delete("workspaces", id)`,
 [typed linting](https://typescript-eslint.io/getting-started/typed-linting/),
 `ctx.db.delete(id)`.
 
+**Turn on typed linting.** The one-argument `ctx.db.delete(id)` only says which
+table it hits through the type of `id`. Without type information the rule can't
+check it, so once any table is protected every one-argument delete is an error.
+Give the parser your tsconfig:
+
+```js
+// eslint.config.js
+import tseslint from "typescript-eslint";
+import cascadePlugin from "@convex-dev/cascade-delete/eslint";
+
+export default [
+  // ...your existing configs
+  {
+    files: ["convex/**/*.ts"],
+    languageOptions: {
+      parser: tseslint.parser,
+      parserOptions: {
+        projectService: true,
+        tsconfigRootDir: import.meta.dirname,
+        // or, instead of projectService: project: ["./convex/tsconfig.json"],
+      },
+    },
+  },
+  ...cascadePlugin.configs.recommended,
+];
+```
+
+If you'd rather not, write the two-argument form everywhere:
+`ctx.db.delete("reactions", id)`.
+
 **It works out the protected tables for you.** For each file it finds the Convex
 functions directory the file belongs to (the nearest folder with a
 `convex.config.ts`, else the `functions` folder named in `convex.json`, else
 `convex/` next to `package.json`), reads that folder's `schema.ts`, and reads
 every `defineCascade(...)` call in it, subfolders included. Rules and tables
-kept in a `const` or imported from a relative path are followed. It reads the
-files with the TypeScript parser, so `typescript` has to be installed (it is, if
-you lint TypeScript).
+kept in a `const` are followed, and so are imports: relative paths, and packages
+through their `exports`, so `...authTables` from `@convex-dev/auth/server` is
+read from the installed package. It reads the files with the TypeScript parser,
+so `typescript` has to be installed (it is, if you lint TypeScript). The search
+for these files stops at the repository root.
 
 **It fails closed.** A database delete the rule can't check is an error too,
 with a message that says what is missing:
 
 - _The rules can't be found or read_: no `defineCascade(...)` call, a
   `schemaFile` / `cascadeFile` path that doesn't exist, an unreadable file, or
-  rules built in a way that can't be read from the source (for example imported
-  from a package). Fix what the message names, or list the tables yourself with
-  `tables`.
+  rules built in a way that can't be read from the source. That covers a rules
+  or tables object that is a function parameter, a `let`, or the result of a
+  call; one that is written to after it is declared (`rules.users = ...`,
+  `Object.assign(rules, ...)`) or passed to a function of yours; and an import
+  that can't be followed (a tsconfig path alias, a CommonJS or bundled package).
+  Fix what the message names, or list the tables yourself with `tables`.
 - _Nothing says which table a delete hits_: the table name is a variable, or the
   id is typed `any`. Without typed linting this includes every one-argument
   `ctx.db.delete(id)`. Write the table name as a string literal
   (`ctx.db.delete("reactions", id)`), give the id a real type, or call
   `cascade.delete`.
-- _The delete isn't called where it's written_: `ids.map(ctx.db.delete)` or
-  `ctx.db.delete.bind(ctx.db)` hands the function to code the rule can't follow.
-  Call it directly.
+- _The delete isn't called where it's written_: `ids.map(ctx.db.delete)`,
+  `ctx.db.delete.bind(ctx.db)` and `const { delete: remove } = ctx.db` hand the
+  function to code the rule can't follow, and `ctx.db[method](...)` may be a
+  delete or not. Call `ctx.db.delete(...)` directly.
 
-A project whose rules were all read and protect no table gets no reports. A
-local component that doesn't install `@convex-dev/cascade-delete` has no rules,
-so its deletes pass too.
+A project whose rules were all read and protect no table gets no reports. An app
+or component whose `convex.config.ts` doesn't install
+`@convex-dev/cascade-delete` has no rules, so its deletes pass too. That holds
+for a second Convex app in the same repository, and for a component folder
+inside your functions directory, which is always judged by its own
+`convex.config.ts` and never by the options you set for the app around it. A
+functions directory with no `convex.config.ts` and no `defineCascade(...)` call
+is reported, because the rule can't tell it from a broken setup: give it
+`{ tables: [] }`.
 
 `cascadePlugin.recommended({...})` takes options:
 
@@ -206,18 +248,31 @@ so its deletes pass too.
 | `schemaFile`  | Path to `schema.ts`, when it isn't found. The folder it is in is searched for `defineCascade(...)`.                                                        |
 | `cascadeFile` | Path to the one file that calls `defineCascade(...)`, when it lives outside the functions directory.                                                       |
 | `files`       | Globs of the files to check. Default: `**/convex/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}`. Set it when your functions aren't in a `convex/` folder.           |
-| `ignores`     | More globs to skip. `**/_generated/**` and `**/*.test.*` are always skipped.                                                                               |
+| `ignores`     | More globs to skip. `**/_generated/**`, `**/*.test.*` and `**/*.spec.*` are always skipped.                                                                |
 
 ```js
 // Functions in backend/ instead of convex/:
 ...cascadePlugin.recommended({ files: ["backend/**/*.{ts,js}"] }),
 ```
 
-What it can't see: a delete through an alias the code hides from it. Without
-typed linting, only a writer named `db` (`ctx.db`, `db`) is recognized, so
-`const writer = ctx.db; writer.delete(...)` passes. With typed linting the
-writer is recognized by its type whatever it is called. The runtime guard above
-catches what lint can't.
+What it still can't see:
+
+- _A writer under another name, without typed linting._ Only `db` and `innerDb`
+  (`ctx.db`, `db`) are recognized by name, so
+  `const writer = ctx.db; writer.delete(...)` and
+  `const { db: writer } = ctx; writer.delete(...)` pass. With typed linting the
+  writer is recognized by its type whatever it is called. A hand-written type
+  that isn't Convex's is checked by name, as without types.
+- _A delete reached through reflection or a helper._ `Reflect.get(ctx.db,
+  "delete")`, or handing `ctx.db` to a function that deletes through a parameter
+  with another name and no writer type.
+- _Rules changed from another file._ A rules object that a different file
+  imports and writes to, or that is changed after a function returns it, is read
+  as declared.
+- _A second `defineCascade(...)` hidden behind a wrapper function_, when a
+  direct call exists as well.
+
+The runtime guard above catches what lint can't.
 
 ## Return validators
 

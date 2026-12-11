@@ -580,12 +580,17 @@ describe("no-direct-delete: delete taken off the writer", () => {
         const pick = ctx.db[method];                     // line 4
         await ctx.db["insert"]("workspaces", {});
         await ctx.cache[method](id);
-        return pick;
+        const { [method]: picked } = ctx.db;             // line 7
+        const { [method]: other } = ctx.cache;
+        await ctx.db["del" + "ete"]("workspaces", id);   // line 9
+        return [pick, picked, other];
       }
     `);
     expect(listReports(untyped)).toEqual([
       [3, "unverifiable-delete"],
       [4, "unverifiable-delete"],
+      [7, "unverifiable-delete"],
+      [9, "unverifiable-delete"],
     ]);
     expect(untyped[0].message).toContain("run time");
 

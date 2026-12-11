@@ -121,10 +121,11 @@ describe("finding the Convex functions directory", () => {
   });
 
   test("F14 neighbour: nested schema.ts two levels down, with no package.json or convex.json", () => {
-    // The project is one folder down from a decoy Convex project, and ESLint
-    // runs in the project: the search must stop at ESLint's working directory
-    // and never pick up whatever sits above it.
+    // The project is a repository one folder down from a decoy Convex project:
+    // the search must stop at the repository root (the folder with `.git`) and
+    // never pick up whatever sits above it, here or on the machine running this.
     const outer = createProject({
+      "project/.git/HEAD": "ref: refs/heads/main\n",
       "package.json": "{}",
       "convex/schema.ts": SCHEMA,
       "convex/cascade.ts": CASCADE.replace(`"cascade"`, `"noAction"`).replace(
@@ -261,9 +262,24 @@ describe("finding the Convex functions directory", () => {
     expect(lintCode(root, "apps/blog/convex/posts.ts", PROTECTED_DELETE)).toEqual([]);
     expect(lintCode(root, "apps/blog/convex/posts.ts", LEAF_DELETE)).toEqual([]);
 
+    // Without a convex.config.ts, or with one that does not parse, nothing says the app has no rules.
+    fs.rmSync(path.join(root, "apps/blog/convex/convex.config.ts"));
+    vi.useFakeTimers({ now: Date.now() + 5_000 });
+    expect(listMessageIds(lintCode(root, "apps/blog/convex/posts.ts", LEAF_DELETE))).toEqual([
+      "discovery-incomplete",
+    ]);
+    fs.writeFileSync(
+      path.join(root, "apps/blog/convex/convex.config.ts"),
+      `import { defineApp } from "convex/server";\nexport default defineApp(;\n`,
+    );
+    vi.setSystemTime(Date.now() + 5_000);
+    expect(listMessageIds(lintCode(root, "apps/blog/convex/posts.ts", LEAF_DELETE))).toEqual([
+      "discovery-incomplete",
+    ]);
+
     // An app that does install it, with no defineCascade call found, is not known to be safe.
     fs.rmSync(path.join(root, "apps/shop/convex/cascade.ts"));
-    vi.useFakeTimers({ now: Date.now() + 5_000 });
+    vi.setSystemTime(Date.now() + 5_000);
     expect(
       listMessageIds(lintCode(root, "apps/shop/convex/workspaces.ts", LEAF_DELETE)),
     ).toEqual(["discovery-incomplete"]);
@@ -1356,6 +1372,23 @@ describe("following imports from packages", () => {
     }
   });
 
+  test("a namespace import, and a package that node_modules only links to, are followed", () => {
+    const store = createAuthPackage(AUTH_EXPORTS, "store/auth");
+    const root = createProject({
+      "package.json": "{}",
+      ...store,
+      ...AUTH_APP,
+      "convex/schema.ts": AUTH_APP["convex/schema.ts"]
+        .replace(`import { authTables } from`, `import * as auth from`)
+        .replace(`...authTables`, `...auth.authTables`),
+    });
+    fs.mkdirSync(path.join(root, "node_modules/@convex-dev"), { recursive: true });
+    fs.symlinkSync(path.join(root, "store/auth"), path.join(root, "node_modules/@convex-dev/auth"));
+    const result = discoverProtectedTablesDetailed(path.join(root, "convex/notes.ts"), { cwd: root });
+    expect(result.reasons).toEqual([]);
+    expect([...result.tables].sort()).toEqual(AUTH_PROTECTED);
+  });
+
   test("a package import that cannot be followed is incomplete and names the import", () => {
     const broken: Record<string, Record<string, string>> = {
       "the package is not installed": {},
@@ -1507,6 +1540,34 @@ describe("names are resolved by scope, and only when nothing can have changed th
     expect(result.reasons.join("\n")).toContain("convex/ruleSet.ts:3");
   });
 
+  test("an imported object that the importing file writes to is not read as final", () => {
+    const files = (statement: string) => ({
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/ruleSet.ts": `export const myRules = ${leaveAll};\nexport const action = "noAction";\n`,
+      "convex/cascade.ts": `
+        import { myRules, action } from "./ruleSet";
+        ${statement}
+        export const rules = defineCascade(components.cascadeDelete, schema, {
+          ...myRules,
+          reactions: { userId: action },
+        });
+      `,
+    });
+    const changed = createProject(files(`myRules.users = { workspaceId: "cascade" };`));
+    const result = discoverProtectedTablesDetailed(path.join(changed, "convex/a.ts"), {
+      cwd: changed,
+    });
+    expect(result.status).toBe("incomplete");
+    expect(result.reasons.join("\n")).toContain('"myRules" is written to at convex/cascade.ts:3');
+
+    // Only reading it, and handing a string to other code, changes nothing.
+    const untouched = createProject(files(`console.log(myRules.users); track(action);`));
+    expect(
+      discoverProtectedTablesDetailed(path.join(untouched, "convex/a.ts"), { cwd: untouched }),
+    ).toEqual({ status: "ok", tables: new Set(), reasons: [] });
+  });
+
   test("reading, spreading, freezing and passing to Convex builders leaves an object readable", () => {
     const schemaSource = `
       import { defineSchema, defineTable } from "convex/server";
@@ -1546,11 +1607,13 @@ describe("syntax errors", () => {
     expect(analyze.parseSourceModule(loaded.compiler, broken, "cascade.ts", null).syntaxError).not.toBeNull();
 
     // A compiler whose source files do not carry `parseDiagnostics` (an internal field).
-    const withoutDiagnostics = Object.assign(Object.create(loaded.compiler), {
-      createSourceFile: (...args: Parameters<typeof loaded.compiler.createSourceFile>) => {
-        const sourceFile = loaded.compiler.createSourceFile(...args);
-        delete (sourceFile as any).parseDiagnostics;
-        return sourceFile;
+    const withoutDiagnostics: typeof loaded.compiler = Object.create(loaded.compiler, {
+      createSourceFile: {
+        value: (...args: Parameters<typeof loaded.compiler.createSourceFile>) => {
+          const sourceFile = loaded.compiler.createSourceFile(...args);
+          delete (sourceFile as any).parseDiagnostics;
+          return sourceFile;
+        },
       },
     });
     expect(analyze.parseSourceModule(withoutDiagnostics, broken, "cascade.ts", null).syntaxError).not.toBeNull();

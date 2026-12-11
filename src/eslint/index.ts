@@ -29,7 +29,7 @@ export type RecommendedOptions = NoDirectDeleteOptions & {
    * else, for example `["backend/**\/*.{ts,js}"]`.
    */
   files?: string[];
-  /** Globs to skip, on top of `_generated` folders and `*.test.*` files. */
+  /** Globs to skip, on top of `_generated` folders and `*.test.*` / `*.spec.*` files. */
   ignores?: string[];
 };
 
@@ -40,7 +40,7 @@ const DATABASE_NAMES = new Set(["db", "innerDb"]);
 const WRITER_INTERFACES = new Set(["GenericDatabaseWriter", "BaseTableWriter"]);
 const WRITER_METHODS = ["delete", "insert", "patch", "replace", "get", "query"];
 
-type TypeInfo = { checker: any; tsNodeMap: any };
+type TypeInfo = { checker: any; tsNodeMap: any; program: any };
 
 /** Strips wrappers that do not change the value: `x!`, `x as T`, `x satisfies T`, `<T>x`, `x?.y`. */
 function unwrapExpression(node: any): any {
@@ -70,6 +70,13 @@ function readStaticString(node: any): string | null {
     return node.quasis[0].value?.cooked ?? null;
   }
   return null;
+}
+
+/** The key of a property in an object pattern or literal: `{ name: ... }`, or `{ "name": ... }`. */
+function readPropertyKey(node: any): string | null {
+  if (node?.type !== "Property") return null;
+  if (!node.computed && node.key?.type === "Identifier") return node.key.name;
+  return readStaticString(node.key);
 }
 
 /** The property a member expression reads: `x.name`, or `x["name"]`. */
@@ -111,17 +118,23 @@ function findType(node: any, types: TypeInfo): any {
   }
 }
 
-/** The writer's type when types are on and `node` resolves to one; "loose" when the type says nothing. */
-function findWriterType(node: any, types: TypeInfo): any | "loose" | null {
+/**
+ * What the type of `node` says about it being a database writer:
+ * - a type: it is one (Convex's, or a wrapper with the same methods);
+ * - "exempt": it is clearly something else, a `Map`, `Set` or other built-in with its own `delete`;
+ * - "unsure": the type says nothing (`any`, `unknown`), or it is a hand-written
+ *   type this rule does not know. The caller then goes by the name, as without types.
+ */
+function findWriterType(node: any, types: TypeInfo): any | "exempt" | "unsure" {
   const type = findType(node, types);
   try {
     if (isLooseType(type) || isLooseType(types.checker.getApparentType(type)))
-      return "loose";
-    return isWriterType(type, types.tsNodeMap.get(node), types.checker)
-      ? type
-      : null;
+      return "unsure";
+    const tsNode = types.tsNodeMap.get(node);
+    if (isWriterType(type, tsNode, types.checker)) return type;
+    return isBuiltInCollection(type, types) ? "exempt" : "unsure";
   } catch {
-    return "loose";
+    return "unsure";
   }
 }
 
@@ -131,14 +144,18 @@ function isLooseType(type: any): boolean {
   return !type || name === "any" || name === "unknown" || name === "error";
 }
 
+function listTypeParts(type: any, checker: any): any[] {
+  const present = checker.getNonNullableType(type);
+  return present.isUnion?.() ? present.types : [present];
+}
+
 /**
  * Is this the type of a Convex database writer (or one scoped to a table)?
  * Decided by where its `delete` is declared, or failing that by its shape, so
  * a wrapper counts and a `Map<string, DatabaseWriter>` does not.
  */
 function isWriterType(type: any, tsNode: any, checker: any): boolean {
-  const parts: any[] = type.isUnion?.() ? type.types : [type];
-  return parts.some((part) => {
+  return listTypeParts(type, checker).some((part) => {
     const apparent = checker.getApparentType(part);
     const remove = apparent.getProperty?.("delete");
     if (!remove) return false;
@@ -154,6 +171,27 @@ function isWriterType(type: any, tsNode: any, checker: any): boolean {
       WRITER_METHODS.every((name) => apparent.getProperty(name))
     );
   });
+}
+
+/**
+ * True when every `delete` the type has comes from TypeScript's own library
+ * files: `Map`, `Set`, `WeakMap`, `URLSearchParams`, `Headers` and the like.
+ */
+function isBuiltInCollection(type: any, types: TypeInfo): boolean {
+  const { checker, program } = types;
+  const declarations: any[] = listTypeParts(type, checker).flatMap(
+    (part) =>
+      checker.getApparentType(part).getProperty?.("delete")?.declarations ?? [],
+  );
+  return (
+    declarations.length > 0 &&
+    declarations.every((declaration) => {
+      const sourceFile = declaration.getSourceFile();
+      return typeof program?.isSourceFileDefaultLibrary === "function"
+        ? program.isSourceFileDefaultLibrary(sourceFile)
+        : /(^|[\\/])lib\.[^\\/]*\.d\.ts$/.test(sourceFile.fileName);
+    })
+  );
 }
 
 /**
@@ -256,10 +294,10 @@ function findReceiver(
 ): Receiver | null {
   if (types) {
     const writerType = findWriterType(objectNode, types);
-    if (writerType !== "loose")
-      return writerType ? { writerType, tableArgument: null } : null;
+    if (writerType === "exempt") return null;
+    if (writerType !== "unsure") return { writerType, tableArgument: null };
   }
-  // No types, or a receiver typed `any`: go by how it is written.
+  // No types, a receiver typed `any`, or a type of the app's own: go by how it is written.
   const tableCall = findTableCall(objectNode);
   if (tableCall) {
     return isDatabaseName(tableCall.receiver)
@@ -309,6 +347,40 @@ function findTargetTables(
   } catch {
     return null;
   }
+}
+
+/**
+ * Is `{ delete: ... }` in this object pattern taking the method off a database
+ * writer? The pattern's value is `ctx.db` in `const { delete: d } = ctx.db`,
+ * and the `db` property in `const { db: { delete: d } } = ctx`.
+ */
+function isWriterPattern(pattern: any, types: TypeInfo | null): boolean {
+  let holder = pattern;
+  if (
+    holder.parent?.type === "AssignmentPattern" &&
+    holder.parent.left === holder
+  )
+    holder = holder.parent; // `{ delete: d } = fallback`
+  const parent = holder.parent;
+  if (parent?.type === "VariableDeclarator" && parent.id === holder) {
+    if (parent.init) return findReceiver(parent.init, types) !== null;
+  } else if (
+    parent?.type === "AssignmentExpression" &&
+    parent.left === holder
+  ) {
+    return findReceiver(parent.right, types) !== null;
+  }
+  // A nested pattern or a parameter: there is no expression, only a type and maybe a key.
+  if (types) {
+    const writerType = findWriterType(pattern, types);
+    if (writerType === "exempt") return false;
+    if (writerType !== "unsure") return true;
+  }
+  const key =
+    parent?.type === "Property" && parent.value === holder
+      ? readPropertyKey(parent)
+      : null;
+  return key !== null && DATABASE_NAMES.has(key);
 }
 
 function describeTables(tables: Set<string>): string {
@@ -376,13 +448,12 @@ export const noDirectDelete = {
     // Read on first use, so a file with no database delete costs nothing.
     let discovered: DiscoveryResult | undefined;
     const getDiscovery = (): DiscoveryResult =>
-      (discovered ??= options.tables
-        ? { status: "ok", tables: new Set(options.tables), reasons: [] }
-        : discoverProtectedTablesDetailed(filename, {
-            schemaFile: options.schemaFile,
-            cascadeFile: options.cascadeFile,
-            cwd: context.cwd ?? context.getCwd?.(),
-          }));
+      (discovered ??= discoverProtectedTablesDetailed(filename, {
+        tables: options.tables,
+        schemaFile: options.schemaFile,
+        cascadeFile: options.cascadeFile,
+        cwd: context.cwd ?? context.getCwd?.(),
+      }));
 
     const services =
       context.sourceCode?.parserServices ?? context.parserServices;
@@ -390,7 +461,7 @@ export const noDirectDelete = {
     const tsNodeMap = services?.esTreeNodeToTSNodeMap;
     const types: TypeInfo | null =
       checker && typeof tsNodeMap?.get === "function"
-        ? { checker, tsNodeMap }
+        ? { checker, tsNodeMap, program: services.program }
         : null;
 
     /** Reports a delete that cannot be checked: unknown protected tables, or an unknown target. */
@@ -413,24 +484,62 @@ export const noDirectDelete = {
     };
 
     return {
-      // `ctx.db.delete` used as a value (`ids.map(ctx.db.delete)`, `.bind`, `.call`):
-      // where it ends up being called, and on what, is out of sight.
+      // `ctx.db.delete` used as a value (`ids.map(ctx.db.delete)`, `.bind`, `.call`),
+      // and `ctx.db[method]`: where a delete ends up being called, or whether
+      // this is one, is out of sight.
       MemberExpression(node: any) {
-        if (readMemberName(node) !== "delete") return;
+        const name = readMemberName(node);
+        const pickedAtRunTime =
+          node.computed && name === null && node.property?.type !== "Literal";
+        if (name !== "delete" && !pickedAtRunTime) return;
         let outer = node;
         while (unwrapExpression(outer.parent) === node) outer = outer.parent;
         const parent = outer.parent;
-        if (parent?.type === "CallExpression" && parent.callee === outer)
-          return;
         if (parent?.type === "AssignmentExpression" && parent.left === outer)
           return;
         if (parent?.type === "UnaryExpression") return; // `typeof ctx.db.delete`
-        if (findReceiver(node.object, types)) {
+        const called =
+          parent?.type === "CallExpression" && parent.callee === outer;
+        if (called && !pickedAtRunTime) return; // a plain call: see CallExpression
+        if (!findReceiver(node.object, types)) return;
+        if (!pickedAtRunTime) {
           reportUnverifiable(
             node,
             "delete is passed around instead of being called here",
           );
+          return;
         }
+        // With types, a key that can only be other method names is not a delete.
+        const keys = types
+          ? readTableNames(findType(node.property, types), types.checker)
+          : null;
+        if (keys && !keys.has("delete")) return;
+        reportUnverifiable(
+          node,
+          "the method is picked at run time, so this may be a delete",
+        );
+      },
+
+      // `const { delete: remove } = ctx.db`: the delete leaves the writer under another name.
+      Property(node: any) {
+        if (node.parent?.type !== "ObjectPattern") return;
+        const key = readPropertyKey(node);
+        const pickedAtRunTime =
+          node.computed && key === null && node.key?.type !== "Literal";
+        if (key !== "delete" && !pickedAtRunTime) return;
+        if (!isWriterPattern(node.parent, types)) return;
+        if (pickedAtRunTime) {
+          const keys = types
+            ? readTableNames(findType(node.key, types), types.checker)
+            : null;
+          if (keys && !keys.has("delete")) return;
+        }
+        reportUnverifiable(
+          node,
+          pickedAtRunTime
+            ? "the method is picked at run time, so this may be a delete"
+            : "delete is taken off the writer by destructuring instead of being called on it",
+        );
       },
 
       CallExpression(node: any) {
@@ -491,6 +600,7 @@ function createRecommendedConfig(options: RecommendedOptions = {}) {
       ignores: [
         "**/_generated/**",
         `**/*.test.${SOURCE_EXTENSIONS}`,
+        `**/*.spec.${SOURCE_EXTENSIONS}`,
         ...(ignores ?? []),
       ],
       plugins: {

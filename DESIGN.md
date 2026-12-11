@@ -287,7 +287,10 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   `no-direct-delete` rule that auto-discovers protected tables from `schema.ts`
   and every `defineCascade(...)` call in the functions directory. It reads both
   with the TypeScript parser (`src/eslint/analyze.ts`), never with regexes, and
-  finds the files in `src/eslint/discover.ts`. The rule fails closed: a
+  finds the files in `src/eslint/discover.ts`. Names are resolved by scope, an
+  object that is written to or handed to unknown code is not read as final, and
+  imports are followed into packages through `exports` (so Convex Auth's
+  `authTables` is read). The rule fails closed: a
   database delete it can't verify is reported, whether because the rules
   couldn't be found or read (a wrong option path is an error, never "no
   rules") or because nothing narrows the delete to specific tables (an
