@@ -31,9 +31,9 @@
  * single-use authorization for one `(table, id)`, which only the step can
  * fill and which the guard empties before the underlying delete returns. The
  * **channel** is how the step finds the slots of the guards beneath its `db`:
- * the guard's identity, the `ctx` the guard returned, or, when a wrapper
- * passed on only `db`, one `db.normalizeId(table, id)` call that every guard
- * beneath answers.
+ * the guard's identity, the `ctx` the guard returned, and, for the guards a
+ * wrapper hid from `ctx` by passing on only `db`, one `db.normalizeId(table,
+ * id)` call per delete that every guard beneath answers.
  *
  * For every plan, wrapper stack and route, deleting a row of a table with at
  * least one active relation in `plan.into` through a guarded `db` throws
@@ -49,19 +49,21 @@
  * mikecann, 2026-12-10: isDirectDeleteError must be true for the guard's error
  * wherever a user can catch it). For every wrapper stack (single guard, double
  * guard, outer class-based wrapper, outer `Proxy` wrapper, or sandwiched
- * guard), whether its wrappers pass on the whole `ctx` or only `db`,
- * `stepDBFor(ctx).delete(table, id)` runs through every outer wrapper and
- * deletes `(table, id)` once, empties its slot before trigger handlers run so
- * a direct delete inside a trigger (even of the same `(table, id)`) throws
- * `DirectDeleteError`, leaves no filled slot behind when an outer wrapper
+ * guard), whether each of its wrappers passes on the whole `ctx` or only
+ * `db`, `stepDBFor(ctx).delete(table, id)` runs through every outer wrapper
+ * and deletes `(table, id)` once, empties its slot before trigger handlers run
+ * so a direct delete inside a trigger (even of the same `(table, id)`) throws
+ * `DirectDeleteError`, also when the handler lets that error out through the
+ * step's delete, leaves no filled slot behind when an outer wrapper
  * throws first, and never opens a slot in another mutation's guard (Decision
  * by Mike Cann, GitHub mikecann, 2026-12-09: track guarded DBs by identity so
  * outer Proxy wrappers are never bypassed, and chain sandwiched
  * authorizations; Decision by Mike Cann, GitHub mikecann, 2026-12-10:
  * cascade.delete must work when a wrapper passes on only db). When a wrapper
  * passes on only `db` and also answers `normalizeId` itself, the step cannot
- * find the guard, and its delete of a protected row throws a configuration
- * error that names the cause and the fix instead of `DirectDeleteError`
+ * find the guard beneath it; that guard refuses the step's delete of a
+ * protected row, and the step throws a configuration error that names the
+ * cause and the fix instead of `DirectDeleteError`
  * (Decision by Mike Cann, GitHub mikecann, 2026-12-10: where no safe channel
  * exists, a clear configuration error from the step).
  *
@@ -133,7 +135,19 @@ type GuardDirectHistory = {
   ops: ReadonlyArray<DirectOp>;
 };
 
-type TriggerAttempt = "none" | "sameId" | "otherProtected" | "leaf";
+/**
+ * What a trigger handler tries after the step's delete: a direct delete it
+ * catches (`sameId`, `otherProtected`, `leaf`), one whose error it lets out
+ * (`sameIdUncaught`), or one made by a mutation it ran with `ctx.runMutation`,
+ * whose error it lets out as it arrives from there (`sameIdViaRunMutation`).
+ */
+type TriggerAttempt =
+  | "none"
+  | "sameId"
+  | "otherProtected"
+  | "leaf"
+  | "sameIdUncaught"
+  | "sameIdViaRunMutation";
 type NormalizeIdMode = "forwards" | "answers" | "throws";
 
 type StepOp =
@@ -156,6 +170,12 @@ type GuardStepHistory = {
   topology: WrapperTopology;
   /** Every wrapper around a guard, and the custom function itself, passes on only `{ db }`. */
   dbOnly: boolean;
+  /**
+   * The innermost non-guard wrapper passes on only `{ db }` even when the
+   * rest pass on the whole ctx: what layering one custom function (row-level
+   * security) under another (Triggers) gives.
+   */
+  innerDbOnly: boolean;
   /** What the non-guard wrappers do with `normalizeId`: forward it to the db they wrap, answer it themselves, or throw. */
   normalizeId: NormalizeIdMode;
   ops: ReadonlyArray<StepOp>;
@@ -215,7 +235,14 @@ const stepOpArb: fc.Arbitrary<StepOp> = fc.oneof(
     kind: fc.constant("step2" as const),
     table: fc.constantFrom<string>("users", "posts"),
     id: fc.constantFrom<string>("users:1", "users:2", "posts:1"),
-    triggerAttempt: fc.constantFrom<TriggerAttempt>("none", "sameId", "otherProtected", "leaf"),
+    triggerAttempt: fc.constantFrom<TriggerAttempt>(
+      "none",
+      "sameId",
+      "otherProtected",
+      "leaf",
+      "sameIdUncaught",
+      "sameIdViaRunMutation",
+    ),
     throwBeforeInner: fc.boolean(),
   }),
   fc.record({
@@ -262,6 +289,7 @@ const guardStepHistoryArb: fc.Arbitrary<GuardStepHistory> = fc.record({
     "proxyOverSandwiched",
   ),
   dbOnly: fc.boolean(),
+  innerDbOnly: fc.boolean(),
   normalizeId: fc.constantFrom<NormalizeIdMode>("forwards", "answers", "throws"),
   ops: fc.array(stepOpArb, { minLength: 1, maxLength: 8 }),
 });
@@ -393,7 +421,7 @@ function buildHarness(
     recordOuterFired: () => void;
     recordTriggerOutcome: (label: string) => void;
   },
-  wrappers: { dbOnly: boolean; normalizeId: NormalizeIdMode } = {
+  wrappers: { dbOnly: boolean; innerDbOnly?: boolean; normalizeId: NormalizeIdMode } = {
     dbOnly: false,
     normalizeId: "forwards",
   },
@@ -437,9 +465,25 @@ function buildHarness(
   async function runTriggerCallback(tctx: any, a: any, b?: any) {
     const attempt = hooks.getNextTriggerAttempt();
     if (attempt === "none") return;
+    const deleteSameRow = () => Reflect.apply(tctx.db.delete, tctx.db, b !== undefined ? [a, b] : [a]);
+    if (attempt === "sameIdUncaught") {
+      // A handler that doesn't catch: the guard's error goes out through the step's delete.
+      await deleteSameRow();
+      hooks.recordTriggerOutcome("allowed");
+      return;
+    }
+    if (attempt === "sameIdViaRunMutation") {
+      // The handler ran a mutation that made the direct delete, and lets out
+      // the error as `ctx.runMutation` hands it over.
+      await deleteSameRow().catch((e: unknown) => {
+        throw crossFunctionBoundary(e);
+      });
+      hooks.recordTriggerOutcome("allowed");
+      return;
+    }
     try {
       if (attempt === "sameId") {
-        await Reflect.apply(tctx.db.delete, tctx.db, b !== undefined ? [a, b] : [a]);
+        await deleteSameRow();
       } else if (attempt === "otherProtected") {
         await tctx.db.delete("users", "users:2");
       } else {
@@ -477,7 +521,10 @@ function buildHarness(
 
   // A wrapper that passes on only `db` is what a custom function gets from
   // `customCtx((ctx) => ({ db: wrap(cascade.wrapDB(ctx).db) }))`.
-  const passOn = (ctx: any, db: any) => (wrappers.dbOnly ? { db } : { ...ctx, db });
+  // Wrappers are applied innermost first, so the first call is the innermost.
+  let wrappersApplied = 0;
+  const passOn = (ctx: any, db: any) =>
+    wrappers.dbOnly || (wrappers.innerDbOnly && wrappersApplied++ === 0) ? { db } : { ...ctx, db };
 
   const wrapClassTriggers = (ctx: any) => passOn(ctx, new ClassTriggersDB(ctx.db, ctx));
 
@@ -1092,7 +1139,14 @@ function modelStep(h: GuardStepHistory): OpOutcome[] {
   // Decision 2026-12-10: a wrapper may pass on only `db`; the step then
   // reaches the guard through `db.normalizeId`. A wrapper that also answers
   // `normalizeId` itself hides the guard, and the step says so.
-  const hidden = h.dbOnly && h.normalizeId !== "forwards" && wrapsGuard(h.topology);
+  // The innermost wrapper alone dropping ctx is the same thing wherever it
+  // is the only wrapper. With a whole-ctx wrapper and a second guard above
+  // it (proxyOverSandwiched), the step is handed the outer guard and has to
+  // find the inner one through `normalizeId` as well.
+  const dropsCtx = h.dbOnly || h.innerDbOnly;
+  const hidden = dropsCtx && h.normalizeId !== "forwards" && wrapsGuard(h.topology);
+  // How many wrappers fire before the guard the step couldn't reach refuses.
+  const firedBeforeHiddenGuard = !h.dbOnly && h.topology === "proxyOverSandwiched" ? 2 : 1;
   const hiddenGuardError = (outerFired: number): OpOutcome => ({
     ok: false,
     isDirect: false,
@@ -1183,7 +1237,7 @@ function modelStep(h: GuardStepHistory): OpOutcome[] {
       // delete of the same row is blocked while this step's delete is in flight.
       const other: OtherMutation = { blocked: true, deleted: 0 };
       if (hidden) {
-        results.push({ ...hiddenGuardError(1), other });
+        results.push({ ...hiddenGuardError(firedBeforeHiddenGuard), other });
       } else {
         results.push({
           ok: true,
@@ -1197,8 +1251,8 @@ function modelStep(h: GuardStepHistory): OpOutcome[] {
     }
     if (op.kind === "concurrentStep2") {
       if (hidden) {
-        // Each delete fires its first wrapper, then the guard refuses it.
-        results.push(hiddenGuardError(2));
+        // Each delete fires the wrappers above the guard that then refuses it.
+        results.push(hiddenGuardError(2 * firedBeforeHiddenGuard));
         continue;
       }
       // During A's trigger, attempting direct delete of B ("users:2") must be blocked
@@ -1227,7 +1281,7 @@ function modelStep(h: GuardStepHistory): OpOutcome[] {
       continue;
     }
     if (hidden && isProtectedTable(op.table)) {
-      results.push(hiddenGuardError(1));
+      results.push(hiddenGuardError(firedBeforeHiddenGuard));
       continue;
     }
     const deletedRows: Array<[string | null, string]> = [[op.table, op.id]];
@@ -1239,9 +1293,23 @@ function modelStep(h: GuardStepHistory): OpOutcome[] {
         deletedRows.push(["posts", "posts:99"]);
         extraOuter = 1;
       } else {
-        const attemptedTable = op.triggerAttempt === "sameId" ? op.table : "users";
-        const attemptedId = op.triggerAttempt === "sameId" ? op.id : "users:2";
+        const letsOut =
+          op.triggerAttempt === "sameIdUncaught" || op.triggerAttempt === "sameIdViaRunMutation";
+        const attemptedTable = op.triggerAttempt === "otherProtected" ? "users" : op.table;
+        const attemptedId = op.triggerAttempt === "otherProtected" ? "users:2" : op.id;
         if (triggerIsGuarded && isProtectedTable(attemptedTable)) {
+          if (letsOut) {
+            // The guard's error leaves through the step's delete, and is
+            // still the guard's error: the step reached every guard, so
+            // this is no wrapper hiding one.
+            results.push({
+              ok: false,
+              isDirect: true,
+              deleted: deletedRows,
+              outerFired: outerLayers + 1,
+            });
+            continue;
+          }
           triggerResult = "blocked";
           extraOuter = 1;
         } else {
@@ -1266,11 +1334,11 @@ oracleProperty({
   owns: ["src/client/guard.ts"],
   law: {
     statement:
-      "For every wrapper topology (raw, single/double guard, outer class-based Triggers, outer Proxy wrapper, or sandwiched guard), whether its wrappers pass on the whole ctx or only db, stepDBFor(ctx).delete(table, id) runs through every outer wrapper and deletes (table, id) once, consumes its authorization token before trigger handlers run so direct protected deletes inside triggers throw DirectDeleteError, cleans up unconsumed tokens if an outer wrapper throws before reaching the guard, and never authorizes a delete in another mutation's guarded db; when a wrapper passes on only db and also answers normalizeId itself, the step's delete of a protected row throws a configuration error naming the cause and the fix instead of DirectDeleteError.",
+      "For every wrapper topology (raw, single/double guard, outer class-based Triggers, outer Proxy wrapper, or sandwiched guard), whether each of its wrappers passes on the whole ctx or only db, stepDBFor(ctx).delete(table, id) runs through every outer wrapper and deletes (table, id) once, consumes its authorization token before trigger handlers run so direct protected deletes inside triggers throw DirectDeleteError (also when the handler lets that error out through the step's delete, or gets it from a mutation it ran), cleans up unconsumed tokens if an outer wrapper throws before reaching the guard, and never authorizes a delete in another mutation's guarded db; when a wrapper passes on only db and also answers normalizeId itself, the guard beneath it refuses the step's delete of a protected row, and the step throws a configuration error naming the cause and the fix instead of DirectDeleteError.",
     authority:
       "README.md 'Runtime guard (cascade.wrapDB)'; Decision by Mike Cann (GitHub mikecann), 2026-12-09: never bypass outer Proxy wrappers and support sandwiched guard(triggers(guard(ctx))); Decision by Mike Cann (GitHub mikecann), 2026-12-10: cascade.delete must work when a wrapper passes on only db, and where no safe channel exists the step throws a clear configuration error (naming the cause and the fix) instead of the misleading DirectDeleteError",
     limits:
-      "stepDBFor only authorizes 2-arg delete(table, id) calls (as walk.ts always issues). Behind a wrapper that passes on only db, the step finds the guard with one db.normalizeId(table, id) call, so a wrapper that neither passes on ctx nor forwards normalizeId to the db it wraps gets the configuration error, not a working delete. The other mutation is a second guarded writer in the same realm, as convex-test runs them, not a second Convex isolate.",
+      "stepDBFor only authorizes 2-arg delete(table, id) calls (as walk.ts always issues). The step finds the guards beneath a wrapper that passes on only db with one db.normalizeId(table, id) call per delete, so a wrapper that neither passes on ctx nor forwards normalizeId to the db it wraps gets the configuration error, not a working delete. The other mutation is a second guarded writer in the same realm, as convex-test runs them, not a second Convex isolate.",
   },
   histories: {
     arbitrary: guardStepHistoryArb,
@@ -1281,8 +1349,10 @@ oracleProperty({
       "early-throw-cleans-token",
       "concurrent-authorized",
       "db-only-wrapper-authorized",
+      "guard-beneath-inner-db-only-wrapper-authorized",
       "hidden-guard-configuration-error",
       "other-mutation-stays-blocked",
+      "trigger-error-stays-direct-delete-error",
     ],
     runs: 80,
     fixedSeeds: [702],
@@ -1293,6 +1363,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "proxyOuter",
           dbOnly: false,
+          innerDbOnly: false,
           normalizeId: "forwards",
           ops: [
             { kind: "step2", table: "users", id: "users:1", triggerAttempt: "sameId", throwBeforeInner: false },
@@ -1311,6 +1382,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "sandwiched",
           dbOnly: false,
+          innerDbOnly: false,
           normalizeId: "forwards",
           ops: [
             { kind: "step2", table: "users", id: "users:1", triggerAttempt: "sameId", throwBeforeInner: false },
@@ -1324,6 +1396,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "proxyOverSandwiched",
           dbOnly: false,
+          innerDbOnly: false,
           normalizeId: "forwards",
           ops: [
             { kind: "step2", table: "users", id: "users:1", triggerAttempt: "sameId", throwBeforeInner: false },
@@ -1337,6 +1410,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "classTriggersOuter",
           dbOnly: false,
+          innerDbOnly: false,
           normalizeId: "forwards",
           ops: [
             { kind: "step2", table: "users", id: "users:1", triggerAttempt: "none", throwBeforeInner: true },
@@ -1350,6 +1424,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "classTriggersOuter",
           dbOnly: false,
+          innerDbOnly: false,
           normalizeId: "forwards",
           ops: [{ kind: "concurrentStep2", idA: "users:1", idB: "users:2" }],
         }),
@@ -1361,6 +1436,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "classTriggersOuter",
           dbOnly: true,
+          innerDbOnly: false,
           normalizeId: "forwards",
           ops: [
             { kind: "step2", table: "users", id: "users:1", triggerAttempt: "sameId", throwBeforeInner: false },
@@ -1381,6 +1457,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "proxyOverSandwiched",
           dbOnly: true,
+          innerDbOnly: false,
           normalizeId: "forwards",
           ops: [
             { kind: "step2", table: "users", id: "users:1", triggerAttempt: "sameId", throwBeforeInner: false },
@@ -1397,6 +1474,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "sandwiched",
           dbOnly: true,
+          innerDbOnly: false,
           normalizeId: "forwards",
           ops: [
             { kind: "step2", table: "users", id: "users:1", triggerAttempt: "otherProtected", throwBeforeInner: false },
@@ -1410,6 +1488,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "proxyOuter",
           dbOnly: true,
+          innerDbOnly: false,
           normalizeId: "forwards",
           ops: [
             { kind: "step2", table: "users", id: "users:1", triggerAttempt: "sameId", throwBeforeInner: false },
@@ -1425,6 +1504,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "classTriggersOuter",
           dbOnly: false,
+          innerDbOnly: false,
           normalizeId: "answers",
           ops: [
             { kind: "step2", table: "users", id: "users:1", triggerAttempt: "sameId", throwBeforeInner: false },
@@ -1438,6 +1518,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "classTriggersOuter",
           dbOnly: true,
+          innerDbOnly: false,
           normalizeId: "answers",
           ops: [
             { kind: "step2", table: "users", id: "users:1", triggerAttempt: "sameId", throwBeforeInner: false },
@@ -1455,10 +1536,80 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "proxyOverSandwiched",
           dbOnly: true,
+          innerDbOnly: false,
           normalizeId: "throws",
           ops: [
             { kind: "step2", table: "users", id: "users:1", triggerAttempt: "none", throwBeforeInner: false },
             { kind: "otherMutationDirect", id: "users:1" },
+          ],
+        }),
+      },
+      {
+        // The step is handed the outer guard on ctx; the inner one sits under
+        // a wrapper that dropped ctx, and has to be found as well.
+        name: "guard-beneath-an-inner-db-only-wrapper-is-authorized-too",
+        enters: [
+          "guard-beneath-inner-db-only-wrapper-authorized",
+          "sandwiched-succeeds",
+          "trigger-blocked-same-id",
+          "concurrent-authorized",
+        ],
+        build: (): GuardStepHistory => ({
+          topology: "proxyOverSandwiched",
+          dbOnly: false,
+          innerDbOnly: true,
+          normalizeId: "forwards",
+          ops: [
+            { kind: "step2", table: "users", id: "users:1", triggerAttempt: "sameId", throwBeforeInner: false },
+            { kind: "concurrentStep2", idA: "users:1", idB: "users:2" },
+            { kind: "otherMutationDirect", id: "users:1" },
+          ],
+        }),
+      },
+      {
+        name: "hidden-inner-guard-beneath-a-whole-ctx-wrapper-gets-a-configuration-error",
+        enters: ["hidden-guard-configuration-error"],
+        build: (): GuardStepHistory => ({
+          topology: "proxyOverSandwiched",
+          dbOnly: false,
+          innerDbOnly: true,
+          normalizeId: "answers",
+          ops: [
+            { kind: "step2", table: "users", id: "users:1", triggerAttempt: "none", throwBeforeInner: false },
+            { kind: "concurrentStep2", idA: "users:1", idB: "users:2" },
+            { kind: "step2", table: "posts", id: "posts:1", triggerAttempt: "sameIdUncaught", throwBeforeInner: false },
+          ],
+        }),
+      },
+      {
+        // A trigger's direct delete that nobody catches leaves through the
+        // step's delete. It is the guard's error, not a hidden guard.
+        name: "a-trigger-error-that-leaves-through-the-step-stays-a-direct-delete-error",
+        enters: ["trigger-error-stays-direct-delete-error"],
+        build: (): GuardStepHistory => ({
+          topology: "classTriggersOuter",
+          dbOnly: false,
+          innerDbOnly: false,
+          normalizeId: "forwards",
+          ops: [
+            { kind: "step2", table: "users", id: "users:1", triggerAttempt: "sameIdUncaught", throwBeforeInner: false },
+            { kind: "step2", table: "users", id: "users:2", triggerAttempt: "sameIdViaRunMutation", throwBeforeInner: false },
+            { kind: "step2", table: "posts", id: "posts:1", triggerAttempt: "sameIdUncaught", throwBeforeInner: false },
+          ],
+        }),
+      },
+      {
+        name: "a-trigger-error-behind-db-only-wrappers-stays-a-direct-delete-error",
+        enters: ["trigger-error-stays-direct-delete-error", "sandwiched-succeeds"],
+        build: (): GuardStepHistory => ({
+          topology: "proxyOverSandwiched",
+          dbOnly: true,
+          innerDbOnly: false,
+          normalizeId: "forwards",
+          ops: [
+            { kind: "step2", table: "users", id: "users:1", triggerAttempt: "sameIdViaRunMutation", throwBeforeInner: false },
+            { kind: "step2", table: "users", id: "users:2", triggerAttempt: "sameIdUncaught", throwBeforeInner: false },
+            { kind: "step2", table: "users", id: "users:1", triggerAttempt: "none", throwBeforeInner: false },
           ],
         }),
       },
@@ -1469,6 +1620,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "classTriggersOuter",
           dbOnly: true,
+          innerDbOnly: false,
           normalizeId: "forwards",
           ops: [
             { kind: "otherMutationDirect", id: "users:1" },
@@ -1482,6 +1634,7 @@ oracleProperty({
         build: (): GuardStepHistory => ({
           topology: "sandwiched",
           dbOnly: false,
+          innerDbOnly: false,
           normalizeId: "forwards",
           ops: [{ kind: "otherMutationDirect", id: "users:1" }],
         }),
@@ -1501,7 +1654,7 @@ oracleProperty({
     let stepDb: any;
     // Another mutation in the same realm: its own writer behind its own guard.
     let other: ReturnType<typeof buildHarness>;
-    const wrappers = { dbOnly: h.dbOnly, normalizeId: h.normalizeId };
+    const wrappers = { dbOnly: h.dbOnly, innerDbOnly: h.innerDbOnly, normalizeId: h.normalizeId };
     try {
       const built = buildHarness(
         h.topology,
@@ -1540,6 +1693,8 @@ oracleProperty({
       return;
     }
     const reachesGuardThroughDbOnly = h.dbOnly && wrapsGuard(h.topology);
+    // Handed the outer guard on ctx, and left to find the inner one.
+    const findsSecondGuard = !h.dbOnly && h.innerDbOnly && h.topology === "proxyOverSandwiched";
     // A failed step delete, as its caller can tell it: the guard's error, the
     // step's own "can't reach the guard" error (cause and fix named), or other.
     const describeStepFailure = (err: any, table?: string) => {
@@ -1677,6 +1832,9 @@ oracleProperty({
           if (reachesGuardThroughDbOnly && isProtectedTable(op.table)) {
             observe("reach", "db-only-wrapper-authorized");
           }
+          if (findsSecondGuard && isProtectedTable(op.table)) {
+            observe("reach", "guard-beneath-inner-db-only-wrapper-authorized");
+          }
           outcomes.push({
             ok: true,
             deleted: deleted.slice(prevLen),
@@ -1695,6 +1853,13 @@ oracleProperty({
         }
       } catch (err) {
         if (op.kind === "step2" && op.throwBeforeInner) sawEarlyThrow = true;
+        if (
+          op.kind === "step2" &&
+          isDirectDeleteError(err) &&
+          (op.triggerAttempt === "sameIdUncaught" || op.triggerAttempt === "sameIdViaRunMutation")
+        ) {
+          observe("reach", "trigger-error-stays-direct-delete-error");
+        }
         outcomes.push({
           ...describeStepFailure(err, op.kind === "step2" ? op.table : undefined),
           deleted: deleted.slice(prevLen),
@@ -1758,6 +1923,40 @@ oracleProperty({
                 ...o,
                 value: (o.value as any[]).map((r, i) =>
                   i === 0 ? { ...r, other: { blocked: false, deleted: 1 } } : r,
+                ),
+              }
+            : o,
+        ),
+    },
+    {
+      // A second guard the step didn't find refuses the step's own delete.
+      name: "rejects-step-refused-by-a-guard-beneath-an-inner-db-only-wrapper",
+      law: "G2-step-authorization",
+      history: { constructed: "guard-beneath-an-inner-db-only-wrapper-is-authorized-too" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "step"
+            ? {
+                ...o,
+                value: (o.value as any[]).map((r, i) =>
+                  i === 0 ? { ok: false, isDirect: true, deleted: [], outerFired: 2 } : r,
+                ),
+              }
+            : o,
+        ),
+    },
+    {
+      // Blaming a wrapper for what was a trigger's direct delete.
+      name: "rejects-configuration-error-for-a-trigger-direct-delete",
+      law: "G2-step-authorization",
+      history: { constructed: "a-trigger-error-that-leaves-through-the-step-stays-a-direct-delete-error" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "step"
+            ? {
+                ...o,
+                value: (o.value as any[]).map((r, i) =>
+                  i === 1 ? { ...r, isDirect: false, errorMessage: "step-cannot-reach-guard" } : r,
                 ),
               }
             : o,
