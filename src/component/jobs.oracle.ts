@@ -358,6 +358,8 @@ type J1Op =
       noWork?: boolean;
       /** The sweep's bound is an int64, not a float. */
       int64Bound?: boolean;
+      /** The caller hands over no frames, as a delete does when it joins a job for the same row. */
+      noFrames?: boolean;
     }
   | { kind: "active"; key: "k0" | "k1" }
   /** Is this row saved in the job's stack: its root, the child its start queued, or a row it never had. */
@@ -391,6 +393,7 @@ const j1OpArb: fc.Arbitrary<J1Op> = fc.oneof(
       altRange: fc.boolean(),
       noWork: fc.boolean(),
       int64Bound: fc.boolean(),
+      noFrames: fc.boolean(),
     },
     { requiredKeys: ["kind", "key", "asRange", "withMeta"] },
   ),
@@ -510,7 +513,9 @@ function startRequest(op: StartOp) {
   const target: Target = op.asRange
     ? { kind: "range", table: "events", index: "by_ts", ops }
     : { kind: "row", table: "workspaces", id: op.key };
-  const frames: Frame[] = op.asRange
+  const frames: Frame[] = op.noFrames
+    ? []
+    : op.asRange
     ? [{ kind: "range", table: "events", index: "by_ts", ops }]
     : [
         { kind: "row", table: "workspaces", id: op.key, root: true },
@@ -891,6 +896,8 @@ oracleProperty({
       "join-skips-a-range-already-queued",
       "join-keeps-the-callers-counts",
       "join-with-an-int64-bound",
+      "join-onto-an-empty-stack",
+      "join-under-a-queue-deeper-than-an-earlier-jobs",
       "load-beside-a-later-jobs-frames",
       "saved-row-found",
       "another-jobs-saved-row-not-found",
@@ -969,6 +976,30 @@ oracleProperty({
             { kind: "start", key: "k0", asRange: true, withMeta: false },
             { kind: "start", key: "k0", asRange: true, withMeta: false, int64Bound: true, altRange: true },
             { kind: "load", slot: 0, genDelta: 0, maxFrames: 4 },
+          ],
+        }),
+      },
+      {
+        name: "a-sweep-joins-a-job-that-was-handed-no-frames",
+        enters: ["dedup-joined", "join-onto-an-empty-stack"],
+        build: (): J1History => ({
+          ops: [
+            { kind: "start", key: "k0", asRange: true, withMeta: false, noFrames: true },
+            { kind: "start", key: "k0", asRange: true, withMeta: false },
+            { kind: "load", slot: 0, genDelta: 0, maxFrames: 4 },
+          ],
+        }),
+      },
+      {
+        name: "a-third-range-is-queued-under-its-own-job-not-an-earlier-one",
+        enters: ["dedup-joined", "join-under-a-queue-deeper-than-an-earlier-jobs"],
+        build: (): J1History => ({
+          ops: [
+            { kind: "start", key: "k0", asRange: false, withMeta: false },
+            { kind: "start", key: "k1", asRange: true, withMeta: false },
+            { kind: "start", key: "k1", asRange: true, withMeta: false, altRange: true },
+            { kind: "start", key: "k1", asRange: true, withMeta: false, int64Bound: true },
+            { kind: "load", slot: 1, genDelta: 0, maxFrames: 4 },
           ],
         }),
       },
@@ -1074,6 +1105,7 @@ oracleProperty({
           const { target, frames: initFrames, counts } = startRequest(op);
           const prevJobCount = env.tables.jobs.length;
           const prevFrameCount = env.tables.frames.length;
+          const prevFrames = [...env.tables.frames];
           const jobId = await jobs.startHandler(env.ctx, {
             target,
             dedupKey: op.key,
@@ -1094,6 +1126,13 @@ oracleProperty({
             if (!grew && op.asRange) observe("reach", "join-skips-a-range-already-queued");
             if (!op.noWork) observe("reach", "join-keeps-the-callers-counts");
             if (op.asRange && op.int64Bound) observe("reach", "join-with-an-int64-bound");
+            const bottomOf = (rows: typeof prevFrames) => Math.min(...rows.map((f) => f.seq));
+            const mine = prevFrames.filter((f) => f.jobId === jobId);
+            const others = prevFrames.filter((f) => f.jobId !== jobId);
+            if (grew && mine.length === 0) observe("reach", "join-onto-an-empty-stack");
+            if (grew && mine.length > 0 && others.length > 0 && bottomOf(mine) < bottomOf(others)) {
+              observe("reach", "join-under-a-queue-deeper-than-an-earlier-jobs");
+            }
             const progress = env.tables.progress.find((p) => p.jobId === jobId);
             outputs.push({
               kind: "start",
