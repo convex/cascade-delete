@@ -111,38 +111,57 @@ const progress = useCascadeProgress(api.workspaces.deleteStatus, { id: workspace
 const { jobs, running, blocked, failed } = useCascadeJobs(api.workspaces.listJobs, {});
 ```
 
-`useCascadeDelete` follows one delete at a time. `del.state` says exactly where
-it stands:
+`useCascadeDelete` shows the latest `remove` call started. Gate your buttons on
+two flags: show Retry while `del.canRetry` is true and Cancel while
+`del.canCancel` is true. `del.state` says exactly where the delete stands:
 
 | `state` | Meaning |
 | --- | --- |
 | `idle`, `submitting` | Nothing asked yet; `remove` is in flight. |
 | `done`, `skipped` | Finished in the call; there was nothing to delete. |
 | `restricted` | A restrict rule stopped it in the first transaction. Nothing was deleted and there is no job. `blockedBy` names the row in the way. |
-| `error` | Your delete mutation threw. Nothing was deleted. |
+| `error` | Your delete mutation threw (nothing was deleted), or it returned something that is not the result of `cascade.delete` (the delete may have run). `error` says which. |
 | `running`, `blocked`, `failed`, `canceled`, `done` | A background job (`jobId`) owns the delete; this is its state, live from your status query. |
 | `missing` | The job's record can't be seen (your status query answered `null`). Finished jobs are cleaned up after a week, so it has most likely finished, but the hook didn't see how. |
 
-Flags and counts come with it: `isActive` (`submitting` or `running`),
-`isBlocked` (`restricted` or a `blocked` job), `isFailed` (`error` or a `failed`
-job), `isDone`, `deleted`, `nulled`, `byTable`, `blockedBy`, `error`.
+Counts come with it: `deleted`, `nulled`, `byTable`, plus `blockedBy` and
+`error`. So do flags, and three of them need care:
 
-- `del.remove(args)` resolves with what happened and never rejects: your
-  mutation's result, `{ status: "restricted", blockedBy }`, or
-  `{ status: "error", error }`. While one call is in flight another one runs
-  nothing and resolves `{ status: "busy" }`: use one hook for each thing you
-  delete at the same time.
-- `del.retry()` works whenever `canRetry` is true. It resumes a `blocked` or
-  `failed` job; after `restricted` or `error` there is no job, so it runs the
-  last `remove` again. `del.cancel()` stops a job, whenever `canCancel` is
-  true. Both reject when there is nothing to act on.
+- `isBlocked` is true for a `blocked` job and also for `restricted`, and
+  `isFailed` is true for a `failed` job and also for `error`. In `restricted`
+  and `error` there is no job, so `cancel()` rejects there: that is why buttons
+  go on `canRetry` / `canCancel`, not on these.
+- `missing` sets none of `isActive`, `isDone` and `isFailed`: only `isMissing`.
+- `isActive` is `submitting` or `running`.
+
+The functions:
+
+- `del.remove(args)` resolves with what happened to that call and never
+  rejects: your mutation's result, `{ status: "restricted", blockedBy }`, or
+  `{ status: "error", error }`. Every call runs its mutation. The hook shows
+  the latest call started, and an older call's result no longer changes what is
+  shown. One exception keeps a double click honest: a `skipped` result never
+  replaces a success the hook has for the same arguments, because then it was
+  this hook that deleted it.
+- `del.retry()` resumes a `blocked` or `failed` job. After `restricted` or
+  `error` there is no job, so it sends the delete again with the last
+  arguments. It resolves when that went through and rejects when it did not
+  (restricted again, or it threw). Because it re-sends the last arguments, a
+  component reused for another record should call `del.reset()` first, or be
+  given a `key` per record.
+- `del.cancel()` stops a `running`, `blocked` or `failed` job. `retry()` and
+  `cancel()` reject when there is nothing to act on.
+- `del.reset()` goes back to `idle` at any time. A call still in flight
+  resolves for its caller but no longer changes what is shown; a job carries on
+  in the background.
 - A job the hook saw finish stays `done` (or `canceled`) with its last counts
   after its record is cleaned up. A job is never shown as `running` once its
   record is gone.
-- `del.reset()` forgets a settled delete (a job carries on in the background).
 
 `useCascadeProgress` and `useCascadeJobs` report what their query says now.
-Pass `"skip"` and they are `isSkipped`, not `isLoading`.
+Pass `"skip"` and they are `isSkipped`, not `isLoading`. There `isSkipped`
+means the query was skipped; on `useCascadeDelete` it means there was nothing
+to delete.
 
 ## Guard against raw `ctx.db.delete`
 
