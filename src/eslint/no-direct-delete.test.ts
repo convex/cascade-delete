@@ -431,6 +431,46 @@ describe("no-direct-delete: which receivers count as the database", () => {
   });
 });
 
+describe("no-direct-delete: deletes that are not written as a plain call", () => {
+  test("a writer's delete passed around as a value is reported, with and without types", () => {
+    const untyped = lintUntyped(`
+      export async function remove(ctx: any, ids: any[], seen: Set<string>) {
+        await Promise.all(ids.map(ctx.db.delete));          // line 3
+        const remove = ctx.db.delete.bind(ctx.db);          // line 4
+        await ctx.db.delete.call(ctx.db, ids[0]);           // line 5
+        ids.forEach(seen.delete, seen);
+        if (typeof ctx.db.delete === "function") await (ctx.db.delete as any)("reactions", ids[0]);
+        return remove;
+      }
+    `);
+    expect(listReports(untyped)).toEqual([
+      [3, "unverifiable-delete"],
+      [4, "unverifiable-delete"],
+      [5, "unverifiable-delete"],
+    ]);
+    expect(untyped[0].message).toContain("passed around");
+
+    const typed = lintTyped(`
+      import type { Id } from "./_generated/dataModel";
+      import type { DatabaseWriter, MutationCtx } from "./_generated/server";
+      export async function remove(
+        ctx: MutationCtx,
+        narrow: { delete: DatabaseWriter["delete"] },
+        ids: Id<"workspaces">[],
+        seen: Set<Id<"workspaces">>,
+      ) {
+        await Promise.all(ids.map(ctx.db.delete));          // line 10
+        await narrow.delete(ids[0]);                        // line 11: typed with the writer's own delete
+        ids.forEach(seen.delete, seen);
+      }
+    `);
+    expect(listReports(typed)).toEqual([
+      [10, "unverifiable-delete"],
+      [11, "no-direct-delete"],
+    ]);
+  });
+});
+
 describe("no-direct-delete: which table a delete targets", () => {
   test("F42: a delete with a generic table or id type is reported", () => {
     const messages = lintTyped(`

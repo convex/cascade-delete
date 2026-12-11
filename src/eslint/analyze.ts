@@ -45,9 +45,15 @@ export type SourceModule = {
 };
 
 /** Finds the module a relative import points at, or null when it cannot be read. */
-export type ModuleLoader = (fromFile: string, specifier: string) => SourceModule | null;
+export type ModuleLoader = (
+  fromFile: string,
+  specifier: string,
+) => SourceModule | null;
 
-type Located<N extends ts.Node = ts.Expression> = { node: N; module: SourceModule };
+type Located<N extends ts.Node = ts.Expression> = {
+  node: N;
+  module: SourceModule;
+};
 type Context = { loader: ModuleLoader | null };
 type Hops = { left: number };
 
@@ -67,7 +73,10 @@ export function findTypeScript(cwd: string = process.cwd()): TypeScript | null {
   const cached = compilers.get(cwd);
   if (cached !== undefined) return cached;
   let found: TypeScript | null = null;
-  for (const base of [import.meta.url, pathToFileURL(path.join(cwd, "package.json")).href]) {
+  for (const base of [
+    import.meta.url,
+    pathToFileURL(path.join(cwd, "package.json")).href,
+  ]) {
     try {
       const candidate = createRequire(base)("typescript");
       if (typeof candidate?.createSourceFile === "function") {
@@ -82,8 +91,13 @@ export function findTypeScript(cwd: string = process.cwd()): TypeScript | null {
   return found;
 }
 
-function findSyntaxError(compiler: TypeScript, sourceFile: ts.SourceFile): string | null {
-  const diagnostics: ts.DiagnosticWithLocation[] | undefined = (sourceFile as any).parseDiagnostics;
+function findSyntaxError(
+  compiler: TypeScript,
+  sourceFile: ts.SourceFile,
+): string | null {
+  const diagnostics: ts.DiagnosticWithLocation[] | undefined = (
+    sourceFile as any
+  ).parseDiagnostics;
   const first = diagnostics?.[0];
   if (!first) return null;
   const { line } = sourceFile.getLineAndCharacterOfPosition(first.start);
@@ -122,7 +136,11 @@ export function parseSourceModule(
       if (!compiler.isStringLiteral(statement.moduleSpecifier)) continue;
       const specifier = statement.moduleSpecifier.text;
       const clause = statement.importClause;
-      if (clause?.name) module.imports.set(clause.name.text, { specifier, imported: "default" });
+      if (clause?.name)
+        module.imports.set(clause.name.text, {
+          specifier,
+          imported: "default",
+        });
       const bindings = clause?.namedBindings;
       if (bindings && compiler.isNamespaceImport(bindings)) {
         module.imports.set(bindings.name.text, { specifier, imported: "*" });
@@ -136,20 +154,28 @@ export function parseSourceModule(
       }
     } else if (compiler.isVariableStatement(statement)) {
       // Only `const`: a `let` or `var` can be reassigned, so its initializer proves nothing.
-      if ((statement.declarationList.flags & compiler.NodeFlags.Const) === 0) continue;
+      if ((statement.declarationList.flags & compiler.NodeFlags.Const) === 0)
+        continue;
       const exported = statement.modifiers?.some(
         (modifier) => modifier.kind === compiler.SyntaxKind.ExportKeyword,
       );
       for (const declaration of statement.declarationList.declarations) {
-        if (!compiler.isIdentifier(declaration.name) || !declaration.initializer) continue;
+        if (
+          !compiler.isIdentifier(declaration.name) ||
+          !declaration.initializer
+        )
+          continue;
         module.consts.set(declaration.name.text, declaration.initializer);
-        if (exported) module.exports.set(declaration.name.text, declaration.initializer);
+        if (exported)
+          module.exports.set(declaration.name.text, declaration.initializer);
       }
     } else if (compiler.isExportAssignment(statement)) {
-      if (!statement.isExportEquals) module.defaultExport = statement.expression;
+      if (!statement.isExportEquals)
+        module.defaultExport = statement.expression;
     } else if (compiler.isExportDeclaration(statement)) {
       const specifier =
-        statement.moduleSpecifier && compiler.isStringLiteral(statement.moduleSpecifier)
+        statement.moduleSpecifier &&
+        compiler.isStringLiteral(statement.moduleSpecifier)
           ? statement.moduleSpecifier.text
           : null;
       const clause = statement.exportClause;
@@ -159,7 +185,10 @@ export function parseSourceModule(
         for (const element of clause.elements) {
           const local = element.propertyName ?? element.name;
           if (specifier !== null) {
-            module.reexports.set(element.name.text, { specifier, imported: local.text });
+            module.reexports.set(element.name.text, {
+              specifier,
+              imported: local.text,
+            });
           } else if (compiler.isIdentifier(local)) {
             module.exports.set(element.name.text, local);
           }
@@ -181,7 +210,9 @@ function describeLocation(node: ts.Node, module: SourceModule): string {
   return `${module.label}:${module.sourceFile.getLineAndCharacterOfPosition(start).line + 1}`;
 }
 
-function isObjectLiteral(value: Located<ts.Node>): value is Located<ts.ObjectLiteralExpression> {
+function isObjectLiteral(
+  value: Located<ts.Node>,
+): value is Located<ts.ObjectLiteralExpression> {
   return value.module.compiler.isObjectLiteralExpression(value.node);
 }
 
@@ -195,10 +226,19 @@ function findExport(
   if (hops.left-- <= 0 || !context.loader || !from.filePath) return null;
   const target = context.loader(from.filePath, specifier);
   if (!target) return null;
-  const local = (name === "default" ? target.defaultExport : null) ?? target.exports.get(name);
+  const local =
+    (name === "default" ? target.defaultExport : null) ??
+    target.exports.get(name);
   if (local) return { node: local, module: target };
   const reexport = target.reexports.get(name);
-  if (reexport) return findExport(target, reexport.specifier, reexport.imported, context, hops);
+  if (reexport)
+    return findExport(
+      target,
+      reexport.specifier,
+      reexport.imported,
+      context,
+      hops,
+    );
   for (const star of target.starReexports) {
     const found = findExport(target, star, name, context, hops);
     if (found) return found;
@@ -207,7 +247,12 @@ function findExport(
 }
 
 /** What `name` stands for at the top level of `module`: a const's initializer or an import. */
-function findBinding(module: SourceModule, name: string, context: Context, hops: Hops): Located | null {
+function findBinding(
+  module: SourceModule,
+  name: string,
+  context: Context,
+  hops: Hops,
+): Located | null {
   const initializer = module.consts.get(name);
   if (initializer) return { node: initializer, module };
   const binding = module.imports.get(name);
@@ -216,7 +261,12 @@ function findBinding(module: SourceModule, name: string, context: Context, hops:
 }
 
 /** What `object.name` stands for, when `object` is a namespace import or an object literal. */
-function findMember(object: Located, name: string, context: Context, hops: Hops): Located | null {
+function findMember(
+  object: Located,
+  name: string,
+  context: Context,
+  hops: Hops,
+): Located | null {
   const compiler = object.module.compiler;
   if (compiler.isIdentifier(object.node)) {
     const binding = object.module.imports.get(object.node.text);
@@ -235,7 +285,11 @@ function findMember(object: Located, name: string, context: Context, hops: Hops)
  * imports, and members of object literals. Stops at the first thing it cannot
  * follow and returns that.
  */
-function resolveExpression(value: Located, context: Context, hops: Hops = { left: MAX_HOPS }): Located {
+function resolveExpression(
+  value: Located,
+  context: Context,
+  hops: Hops = { left: MAX_HOPS },
+): Located {
   let { node, module } = value;
   while (hops.left-- > 0) {
     const compiler = module.compiler;
@@ -253,10 +307,25 @@ function resolveExpression(value: Located, context: Context, hops: Hops = { left
     if (compiler.isIdentifier(node)) {
       next = findBinding(module, node.text, context, hops);
     } else if (compiler.isPropertyAccessExpression(node)) {
-      next = findMember({ node: node.expression, module }, node.name.text, context, hops);
+      next = findMember(
+        { node: node.expression, module },
+        node.name.text,
+        context,
+        hops,
+      );
     } else if (compiler.isElementAccessExpression(node)) {
-      const key = readString({ node: node.argumentExpression, module }, context, hops);
-      if (key !== null) next = findMember({ node: node.expression, module }, key, context, hops);
+      const key = readString(
+        { node: node.argumentExpression, module },
+        context,
+        hops,
+      );
+      if (key !== null)
+        next = findMember(
+          { node: node.expression, module },
+          key,
+          context,
+          hops,
+        );
     }
     if (!next) break;
     ({ node, module } = next);
@@ -265,10 +334,15 @@ function resolveExpression(value: Located, context: Context, hops: Hops = { left
 }
 
 /** The string an expression stands for, or null when it is not a plain string. */
-function readString(value: Located, context: Context, hops?: Hops): string | null {
+function readString(
+  value: Located,
+  context: Context,
+  hops?: Hops,
+): string | null {
   const { node, module } = resolveExpression(value, context, hops);
   const compiler = module.compiler;
-  return compiler.isStringLiteral(node) || compiler.isNoSubstitutionTemplateLiteral(node)
+  return compiler.isStringLiteral(node) ||
+    compiler.isNoSubstitutionTemplateLiteral(node)
     ? node.text
     : null;
 }
@@ -294,7 +368,11 @@ function readObject(
 ): ObjectShape {
   const { module } = object;
   const compiler = module.compiler;
-  const shape: ObjectShape = { certain: new Map(), shadowed: new Map(), holes: [] };
+  const shape: ObjectShape = {
+    certain: new Map(),
+    shadowed: new Map(),
+    holes: [],
+  };
   const setKey = (key: string, value: Located | null) => {
     shape.shadowed.delete(key);
     shape.certain.set(key, value);
@@ -307,7 +385,11 @@ function readObject(
 
   for (const property of object.node.properties) {
     if (compiler.isSpreadAssignment(property)) {
-      const spread = resolveExpression({ node: property.expression, module }, context, hops);
+      const spread = resolveExpression(
+        { node: property.expression, module },
+        context,
+        hops,
+      );
       if (!isObjectLiteral(spread)) {
         addHoles([describeNode(property, module)]);
         continue;
@@ -350,8 +432,10 @@ type Lookup =
   | { kind: "missing" };
 
 function lookUpKey(shape: ObjectShape, key: string): Lookup {
-  if (shape.certain.has(key)) return { kind: "found", value: shape.certain.get(key) ?? null };
-  if (shape.holes.length > 0) return { kind: "uncertain", hole: shape.holes[0] };
+  if (shape.certain.has(key))
+    return { kind: "found", value: shape.certain.get(key) ?? null };
+  if (shape.holes.length > 0)
+    return { kind: "uncertain", hole: shape.holes[0] };
   return { kind: "missing" };
 }
 
@@ -359,7 +443,10 @@ function lookUpKey(shape: ObjectShape, key: string): Lookup {
  * The function a call names: `defineTable(...)`, an import alias of it, or
  * `anything.defineTable(...)`. Null for any other kind of callee.
  */
-function readCalleeName(call: ts.CallExpression, module: SourceModule): string | null {
+function readCalleeName(
+  call: ts.CallExpression,
+  module: SourceModule,
+): string | null {
   const compiler = module.compiler;
   const callee = call.expression;
   if (compiler.isIdentifier(callee)) {
@@ -371,18 +458,26 @@ function readCalleeName(call: ts.CallExpression, module: SourceModule): string |
   return compiler.isPropertyAccessExpression(callee) ? callee.name.text : null;
 }
 
-function listCalls(module: SourceModule, name: string): ts.CallExpression[] {
+/** Every call to `name` in the file's code (never one in a comment or a string). */
+export function listCalls(
+  module: SourceModule,
+  name: string,
+): ts.CallExpression[] {
   const compiler = module.compiler;
   const calls: ts.CallExpression[] = [];
   const visit = (node: ts.Node) => {
-    if (compiler.isCallExpression(node) && readCalleeName(node, module) === name) calls.push(node);
+    if (
+      compiler.isCallExpression(node) &&
+      readCalleeName(node, module) === name
+    )
+      calls.push(node);
     compiler.forEachChild(node, visit);
   };
   visit(module.sourceFile);
   return calls;
 }
 
-/** Every `defineCascade(...)` call in the file's code (never one in a comment or a string). */
+/** Every `defineCascade(...)` call in the file, including `defineCascade<...>(` and import aliases. */
 export function listCascadeCalls(module: SourceModule): ts.CallExpression[] {
   return listCalls(module, "defineCascade");
 }
@@ -398,7 +493,12 @@ type SchemaModel = {
 
 function readSchema(module: SourceModule, context: Context): SchemaModel {
   const { label, compiler } = module;
-  const schema: SchemaModel = { label, problem: null, tables: null, fields: new Map() };
+  const schema: SchemaModel = {
+    label,
+    problem: null,
+    tables: null,
+    fields: new Map(),
+  };
   if (module.syntaxError) {
     schema.problem = `${label} has a syntax error (${module.syntaxError})`;
     return schema;
@@ -408,7 +508,10 @@ function readSchema(module: SourceModule, context: Context): SchemaModel {
   let call: Located<ts.CallExpression> | null =
     calls.length === 1 ? { node: calls[0], module } : null;
   if (!call && module.defaultExport) {
-    const exported = resolveExpression({ node: module.defaultExport, module }, context);
+    const exported = resolveExpression(
+      { node: module.defaultExport, module },
+      context,
+    );
     if (
       exported.module.compiler.isCallExpression(exported.node) &&
       readCalleeName(exported.node, exported.module) === "defineSchema"
@@ -429,7 +532,10 @@ function readSchema(module: SourceModule, context: Context): SchemaModel {
     schema.problem = `defineSchema(...) has no tables argument in ${label}`;
     return schema;
   }
-  const tables = resolveExpression({ node: tablesArgument, module: call.module }, context);
+  const tables = resolveExpression(
+    { node: tablesArgument, module: call.module },
+    context,
+  );
   if (!isObjectLiteral(tables)) {
     schema.problem = `could not resolve schema tables expression "${describeNode(tablesArgument, call.module)}" in ${label}`;
     return schema;
@@ -439,7 +545,12 @@ function readSchema(module: SourceModule, context: Context): SchemaModel {
 }
 
 /** Reads the fields of `defineTable({...})`, also through `.index(...)` chains and `v.object({...})`. */
-function readTableFields(table: Located, name: string, label: string, context: Context): ObjectShape | string {
+function readTableFields(
+  table: Located,
+  name: string,
+  label: string,
+  context: Context,
+): ObjectShape | string {
   const hops: Hops = { left: MAX_HOPS };
   let current = resolveExpression(table, context, hops);
   let definition: Located<ts.CallExpression> | null = null;
@@ -453,9 +564,14 @@ function readTableFields(table: Located, name: string, label: string, context: C
     }
     // `defineTable({...}).index(...)`: step back to what the method was called on.
     if (!compiler.isPropertyAccessExpression(node.expression)) break;
-    current = resolveExpression({ node: node.expression.expression, module }, context, hops);
+    current = resolveExpression(
+      { node: node.expression.expression, module },
+      context,
+      hops,
+    );
   }
-  if (!definition) return `could not resolve table definition for "${name}" in ${label}`;
+  if (!definition)
+    return `could not resolve table definition for "${name}" in ${label}`;
 
   const { module } = definition;
   const compiler = module.compiler;
@@ -471,9 +587,14 @@ function readTableFields(table: Located, name: string, label: string, context: C
     fields.node.arguments.length > 0
   ) {
     // `defineTable(v.object({...}))`
-    fields = resolveExpression({ node: fields.node.arguments[0], module: fields.module }, context, hops);
+    fields = resolveExpression(
+      { node: fields.node.arguments[0], module: fields.module },
+      context,
+      hops,
+    );
   }
-  if (!isObjectLiteral(fields)) return `could not statically parse fields of table "${name}" in ${label}`;
+  if (!isObjectLiteral(fields))
+    return `could not statically parse fields of table "${name}" in ${label}`;
   return readObject(fields, context, hops);
 }
 
@@ -528,12 +649,20 @@ function collectIdTables(
     found.other = true;
     return;
   }
-  if (kind !== "id" && kind !== "optional" && kind !== "nullable" && kind !== "union") {
+  if (
+    kind !== "id" &&
+    kind !== "optional" &&
+    kind !== "nullable" &&
+    kind !== "union"
+  ) {
     // Not a validator this reader knows, such as a helper that builds one.
     found.unknown ??= describeNode(node, module);
     return;
   }
-  if (members.length === 0 || members.some((member) => compiler.isSpreadElement(member))) {
+  if (
+    members.length === 0 ||
+    members.some((member) => compiler.isSpreadElement(member))
+  ) {
     found.unknown ??= describeNode(node, module);
     return;
   }
@@ -549,10 +678,18 @@ function collectIdTables(
 }
 
 /** The table that `table.field` references, read from the schema. */
-function findIdTarget(schema: SchemaModel, table: string, field: string, context: Context): IdTarget {
+function findIdTarget(
+  schema: SchemaModel,
+  table: string,
+  field: string,
+  context: Context,
+): IdTarget {
   const { label } = schema;
   if (!schema.tables) {
-    return { kind: "unknown", why: schema.problem ?? `could not read ${label}` };
+    return {
+      kind: "unknown",
+      why: schema.problem ?? `could not read ${label}`,
+    };
   }
   const tableLookup = lookUpKey(schema.tables, table);
   if (tableLookup.kind === "missing") {
@@ -565,7 +702,10 @@ function findIdTarget(schema: SchemaModel, table: string, field: string, context
     };
   }
   if (!tableLookup.value) {
-    return { kind: "unknown", why: `could not resolve table definition for "${table}"` };
+    return {
+      kind: "unknown",
+      why: `could not resolve table definition for "${table}"`,
+    };
   }
 
   let fields = schema.fields.get(table);
@@ -577,7 +717,10 @@ function findIdTarget(schema: SchemaModel, table: string, field: string, context
 
   const fieldLookup = lookUpKey(fields, field);
   if (fieldLookup.kind === "missing") {
-    return { kind: "notId", why: `table "${table}" has no field "${field}" in ${label}` };
+    return {
+      kind: "notId",
+      why: `table "${table}" has no field "${field}" in ${label}`,
+    };
   }
   if (fieldLookup.kind === "uncertain") {
     return {
@@ -585,19 +728,33 @@ function findIdTarget(schema: SchemaModel, table: string, field: string, context
       why: `the field may be set by "${fieldLookup.hole}", which could not be read`,
     };
   }
-  if (!fieldLookup.value) return { kind: "unknown", why: "the field is not a plain value" };
+  if (!fieldLookup.value)
+    return { kind: "unknown", why: "the field is not a plain value" };
 
-  const found = { tables: new Set<string>(), other: false, unknown: null as string | null };
+  const found = {
+    tables: new Set<string>(),
+    other: false,
+    unknown: null as string | null,
+  };
   collectIdTables(fieldLookup.value, context, { left: MAX_HOPS }, found);
   if (found.unknown !== null) {
-    return { kind: "unknown", why: `could not read the validator "${found.unknown}"` };
+    return {
+      kind: "unknown",
+      why: `could not read the validator "${found.unknown}"`,
+    };
   }
   const [target] = found.tables;
   if (found.tables.size !== 1 || found.other) {
-    return { kind: "notId", why: "the field is not a v.id(...) of exactly one table" };
+    return {
+      kind: "notId",
+      why: "the field is not a v.id(...) of exactly one table",
+    };
   }
   if (target.startsWith("_")) {
-    return { kind: "notId", why: `the field references the system table "${target}"` };
+    return {
+      kind: "notId",
+      why: `the field references the system table "${target}"`,
+    };
   }
   return { kind: "id", table: target };
 }
@@ -615,7 +772,9 @@ function readRuleAction(rule: Located, context: Context): string | null {
   const resolved = resolveExpression(rule, context);
   if (!isObjectLiteral(resolved)) return readString(resolved, context);
   const action = lookUpKey(readObject(resolved, context), "action");
-  return action.kind === "found" && action.value ? readString(action.value, context) : null;
+  return action.kind === "found" && action.value
+    ? readString(action.value, context)
+    : null;
 }
 
 /** Reads the rules argument of every `defineCascade(...)` call in a file. */
@@ -624,14 +783,21 @@ function readRules(module: SourceModule, context: Context): RuleSet {
   const calls = listCascadeCalls(module);
   const rules: RuleSet = { calls: calls.length, active: [], reasons: [] };
   if (module.syntaxError) {
-    rules.reasons.push(`${module.label} has a syntax error (${module.syntaxError})`);
+    rules.reasons.push(
+      `${module.label} has a syntax error (${module.syntaxError})`,
+    );
   }
 
   for (const call of calls) {
     const where = describeLocation(call, module);
     const argument = call.arguments[2];
-    if (!argument || call.arguments.some((each) => compiler.isSpreadElement(each))) {
-      rules.reasons.push(`could not find the rules argument of defineCascade(...) (${where})`);
+    if (
+      !argument ||
+      call.arguments.some((each) => compiler.isSpreadElement(each))
+    ) {
+      rules.reasons.push(
+        `could not find the rules argument of defineCascade(...) (${where})`,
+      );
       continue;
     }
     const tables = resolveExpression({ node: argument, module }, context);
@@ -648,7 +814,10 @@ function readRules(module: SourceModule, context: Context): RuleSet {
       );
     }
     // A shadowed entry is most likely still in force, and counting it can only protect more.
-    for (const [table, value] of [...tableShape.shadowed, ...tableShape.certain]) {
+    for (const [table, value] of [
+      ...tableShape.shadowed,
+      ...tableShape.certain,
+    ]) {
       const fields = value ? resolveExpression(value, context) : null;
       if (!fields || !isObjectLiteral(fields)) {
         rules.reasons.push(
@@ -662,7 +831,10 @@ function readRules(module: SourceModule, context: Context): RuleSet {
           `could not statically parse rule "${hole}" on table "${table}" (${where})`,
         );
       }
-      for (const [field, rule] of [...fieldShape.shadowed, ...fieldShape.certain]) {
+      for (const [field, rule] of [
+        ...fieldShape.shadowed,
+        ...fieldShape.certain,
+      ]) {
         const action = rule ? readRuleAction(rule, context) : null;
         if (action === null) {
           rules.reasons.push(
@@ -719,11 +891,17 @@ export function analyzeModules(
     // Unread rules may name any table, so every unread part of the schema counts too.
     if (schema.problem) reasons.add(schema.problem);
     for (const hole of schema.tables?.holes ?? []) {
-      reasons.add(`could not statically parse schema entry "${hole}" in ${schema.label}`);
+      reasons.add(
+        `could not statically parse schema entry "${hole}" in ${schema.label}`,
+      );
     }
   }
 
-  return { status: reasons.size > 0 ? "incomplete" : "ok", tables, reasons: [...reasons] };
+  return {
+    status: reasons.size > 0 ? "incomplete" : "ok",
+    tables,
+    reasons: [...reasons],
+  };
 }
 
 /**
@@ -732,9 +910,17 @@ export function analyzeModules(
  * Imports cannot be followed from a string: use `discoverProtectedTablesDetailed`
  * for files on disk.
  */
-export function analyzeProtectedTables(schemaSource: string, cascadeSource: string): DiscoveryResult {
+export function analyzeProtectedTables(
+  schemaSource: string,
+  cascadeSource: string,
+): DiscoveryResult {
   const compiler = findTypeScript();
-  if (!compiler) return { status: "incomplete", tables: new Set(), reasons: [TYPESCRIPT_MISSING] };
+  if (!compiler)
+    return {
+      status: "incomplete",
+      tables: new Set(),
+      reasons: [TYPESCRIPT_MISSING],
+    };
   return analyzeModules(
     parseSourceModule(compiler, schemaSource, "schema.ts", null),
     [parseSourceModule(compiler, cascadeSource, "cascade.ts", null)],
@@ -742,6 +928,9 @@ export function analyzeProtectedTables(schemaSource: string, cascadeSource: stri
   );
 }
 
-export function computeProtectedTables(schemaSource: string, cascadeSource: string): Set<string> {
+export function computeProtectedTables(
+  schemaSource: string,
+  cascadeSource: string,
+): Set<string> {
   return analyzeProtectedTables(schemaSource, cascadeSource).tables;
 }

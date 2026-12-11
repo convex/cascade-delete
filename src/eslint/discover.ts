@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   analyzeModules,
   findTypeScript,
+  listCalls,
   listCascadeCalls,
   parseSourceModule,
   TYPESCRIPT_MISSING,
@@ -13,7 +14,7 @@ import {
 
 type TypeScript = NonNullable<ReturnType<typeof findTypeScript>>;
 
-export type DiscoveryOptions = {
+type DiscoveryOptions = {
   /** Path to `schema.ts` (absolute, or relative to `cwd`). */
   schemaFile?: string;
   /** Path to the file calling `defineCascade(...)` (absolute, or relative to `cwd`). */
@@ -22,9 +23,20 @@ export type DiscoveryOptions = {
   cwd?: string;
 };
 
-const SOURCE_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+const SOURCE_EXTENSIONS = [
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+];
 const SCHEMA_NAMES = SOURCE_EXTENSIONS.map((extension) => `schema${extension}`);
-const CONFIG_NAMES = SOURCE_EXTENSIONS.map((extension) => `convex.config${extension}`);
+const CONFIG_NAMES = SOURCE_EXTENSIONS.map(
+  (extension) => `convex.config${extension}`,
+);
 const SKIPPED_DIRECTORIES = new Set(["_generated", "node_modules"]);
 /** The TypeScript source a compiled-style import (`./rules.js`) may really point at. */
 const TYPESCRIPT_TWINS: Record<string, string[]> = {
@@ -53,19 +65,14 @@ const resultCache = new Map<string, Timed<DiscoveryResult>>();
 const functionsDirCache = new Map<string, Timed<FunctionsDir | null>>();
 const sourceCache = new Map<string, SourceEntry>();
 
-/** Forgets everything read so far, so the next discovery reads the disk again. */
-export function resetDiscoveryCache(): void {
-  resultCache.clear();
-  functionsDirCache.clear();
-  sourceCache.clear();
-}
-
 function isFile(filePath: string): boolean {
   return fs.statSync(filePath, { throwIfNoEntry: false })?.isFile() ?? false;
 }
 
 function isDirectory(filePath: string): boolean {
-  return fs.statSync(filePath, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  return (
+    fs.statSync(filePath, { throwIfNoEntry: false })?.isDirectory() ?? false
+  );
 }
 
 function findFileNamed(dir: string, names: string[]): string | null {
@@ -85,12 +92,14 @@ function describeError(error: unknown): string {
 /** `filePath` as a short path for messages: relative to `cwd` when it is inside it. */
 function describePath(filePath: string, cwd: string): string {
   const relative = path.relative(cwd, filePath);
-  const shown = relative === "" ? "." : relative.startsWith("..") ? filePath : relative;
+  const shown =
+    relative === "" ? "." : relative.startsWith("..") ? filePath : relative;
   return shown.split(path.sep).join("/");
 }
 
 function isSourceFileName(name: string): boolean {
-  if (/\.d\.[cm]?ts$/.test(name) || /\.(test|spec)\.[^.]+$/.test(name)) return false;
+  if (/\.d\.[cm]?ts$/.test(name) || /\.(test|spec)\.[^.]+$/.test(name))
+    return false;
   return SOURCE_EXTENSIONS.includes(path.extname(name));
 }
 
@@ -105,7 +114,10 @@ function readConvexJsonFunctionsDir(convexJson: string): FunctionsDir {
       problem: `could not read ${convexJson} to find the functions directory (${describeError(error)}); fix it, or set { schemaFile: "path/to/schema.ts" }`,
     };
   }
-  const dir = path.resolve(path.dirname(convexJson), typeof functions === "string" ? functions : "convex");
+  const dir = path.resolve(
+    path.dirname(convexJson),
+    typeof functions === "string" ? functions : "convex",
+  );
   if (isDirectory(dir)) return { dir };
   return {
     problem: `${convexJson} points the functions directory at "${dir}", which does not exist; fix it, or set { schemaFile: "path/to/schema.ts" }`,
@@ -144,7 +156,8 @@ function findFunctionsDir(startDir: string): FunctionsDir | null {
     const conventional = path.join(dir, "convex");
     if (
       isFile(path.join(dir, "package.json")) &&
-      (findFileNamed(conventional, SCHEMA_NAMES) || findFileNamed(conventional, CONFIG_NAMES))
+      (findFileNamed(conventional, SCHEMA_NAMES) ||
+        findFileNamed(conventional, CONFIG_NAMES))
     ) {
       found = { dir: conventional };
       break;
@@ -161,12 +174,15 @@ function findFunctionsDir(startDir: string): FunctionsDir | null {
 function getSourceEntry(filePath: string): SourceEntry {
   const stat = fs.statSync(filePath);
   const cached = sourceCache.get(filePath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached;
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size)
+    return cached;
   const entry: SourceEntry = {
     mtimeMs: stat.mtimeMs,
     size: stat.size,
     // A cheap first pass: only files with the word are parsed to look for a real call.
-    mentionsCascade: fs.readFileSync(filePath, "utf8").includes("defineCascade"),
+    mentionsCascade: fs
+      .readFileSync(filePath, "utf8")
+      .includes("defineCascade"),
     module: null,
   };
   sourceCache.set(filePath, entry);
@@ -174,7 +190,11 @@ function getSourceEntry(filePath: string): SourceEntry {
 }
 
 /** Parses a source file from disk. Throws if it cannot be read. */
-function getSourceModule(compiler: TypeScript, filePath: string, cwd: string): SourceModule {
+function getSourceModule(
+  compiler: TypeScript,
+  filePath: string,
+  cwd: string,
+): SourceModule {
   const entry = getSourceEntry(filePath);
   entry.module ??= parseSourceModule(
     compiler,
@@ -195,7 +215,8 @@ function listImportCandidates(base: string): string[] {
     candidates.push(base);
   }
   for (const each of SOURCE_EXTENSIONS) candidates.push(base + each);
-  for (const each of SOURCE_EXTENSIONS) candidates.push(path.join(base, `index${each}`));
+  for (const each of SOURCE_EXTENSIONS)
+    candidates.push(path.join(base, `index${each}`));
   return candidates;
 }
 
@@ -228,7 +249,11 @@ type CascadeSearch = {
  * `defineCascade(...)`. Skips generated code, tests, and nested components
  * (a subfolder with its own `convex.config.ts` has its own rules).
  */
-function findCascadeModules(compiler: TypeScript, functionsDir: string, cwd: string): CascadeSearch {
+function findCascadeModules(
+  compiler: TypeScript,
+  functionsDir: string,
+  cwd: string,
+): CascadeSearch {
   const search: CascadeSearch = { modules: [], searched: 0, problems: [] };
   const visited = new Set<string>();
 
@@ -240,19 +265,24 @@ function findCascadeModules(compiler: TypeScript, functionsDir: string, cwd: str
       visited.add(real);
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (error) {
-      search.problems.push(`could not list ${describePath(dir, cwd)} (${describeError(error)})`);
+      search.problems.push(
+        `could not list ${describePath(dir, cwd)} (${describeError(error)})`,
+      );
       return;
     }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
-      if (entry.name.startsWith(".") || SKIPPED_DIRECTORIES.has(entry.name)) continue;
+      if (entry.name.startsWith(".") || SKIPPED_DIRECTORIES.has(entry.name))
+        continue;
       let directory = entry.isDirectory();
       if (entry.isSymbolicLink()) {
         const target = fs.statSync(full, { throwIfNoEntry: false });
         if (!target && isSourceFileName(entry.name)) {
-          search.problems.push(`could not read ${describePath(full, cwd)} (broken link)`);
+          search.problems.push(
+            `could not read ${describePath(full, cwd)} (broken link)`,
+          );
         }
         if (!target) continue;
         directory = target.isDirectory();
@@ -274,7 +304,9 @@ function findCascadeModules(compiler: TypeScript, functionsDir: string, cwd: str
           );
         }
       } catch (error) {
-        search.problems.push(`could not read ${describePath(full, cwd)} (${describeError(error)})`);
+        search.problems.push(
+          `could not read ${describePath(full, cwd)} (${describeError(error)})`,
+        );
       }
     }
   };
@@ -283,11 +315,40 @@ function findCascadeModules(compiler: TypeScript, functionsDir: string, cwd: str
   return search;
 }
 
+/**
+ * True when `dir` is a Convex component that does not install
+ * `@convex-dev/cascade-delete`. Such a component has its own tables and no way
+ * to call `defineCascade`, so it has no ON DELETE rules to bypass.
+ */
+function isComponentWithoutCascade(
+  compiler: TypeScript,
+  dir: string,
+  cwd: string,
+): boolean {
+  const configPath = findFileNamed(dir, CONFIG_NAMES);
+  if (!configPath) return false;
+  try {
+    const config = getSourceModule(compiler, configPath, cwd);
+    if (config.syntaxError || listCalls(config, "defineComponent").length === 0)
+      return false;
+    return ![...config.imports.values()].some(({ specifier }) =>
+      specifier.includes("cascade-delete"),
+    );
+  } catch {
+    return false;
+  }
+}
+
 function createFailure(...reasons: string[]): DiscoveryResult {
   return { status: "incomplete", tables: new Set(), reasons };
 }
 
-function discover(compiler: TypeScript, file: string, cwd: string, opts: DiscoveryOptions): DiscoveryResult {
+function discover(
+  compiler: TypeScript,
+  file: string,
+  cwd: string,
+  opts: DiscoveryOptions,
+): DiscoveryResult {
   // A path the user configured must exist: a typo is an error, never "no rules".
   let schemaPath: string | null = null;
   let cascadePath: string | null = null;
@@ -335,10 +396,16 @@ function discover(compiler: TypeScript, file: string, cwd: string, opts: Discove
   let search: CascadeSearch;
   if (cascadePath) {
     try {
-      search = { modules: [getSourceModule(compiler, cascadePath, cwd)], searched: 1, problems: [] };
+      search = {
+        modules: [getSourceModule(compiler, cascadePath, cwd)],
+        searched: 1,
+        problems: [],
+      };
     } catch (error) {
       return remember(
-        createFailure(`could not read the cascadeFile "${opts.cascadeFile}" (${describeError(error)})`),
+        createFailure(
+          `could not read the cascadeFile "${opts.cascadeFile}" (${describeError(error)})`,
+        ),
       );
     }
     if (listCascadeCalls(search.modules[0]).length === 0) {
@@ -351,6 +418,9 @@ function discover(compiler: TypeScript, file: string, cwd: string, opts: Discove
   } else {
     search = findCascadeModules(compiler, functionsDir, cwd);
     if (search.modules.length === 0 && search.problems.length === 0) {
+      if (isComponentWithoutCascade(compiler, functionsDir, cwd)) {
+        return remember({ status: "ok", tables: new Set(), reasons: [] });
+      }
       return remember({
         status: "none",
         tables: new Set(),
@@ -359,7 +429,8 @@ function discover(compiler: TypeScript, file: string, cwd: string, opts: Discove
         ],
       });
     }
-    if (search.modules.length === 0) return remember(createFailure(...search.problems));
+    if (search.modules.length === 0)
+      return remember(createFailure(...search.problems));
   }
 
   schemaPath ??= findFileNamed(functionsDir, SCHEMA_NAMES);
@@ -383,7 +454,11 @@ function discover(compiler: TypeScript, file: string, cwd: string, opts: Discove
     );
   }
 
-  const result = analyzeModules(schemaModule, search.modules, createModuleLoader(compiler, cwd));
+  const result = analyzeModules(
+    schemaModule,
+    search.modules,
+    createModuleLoader(compiler, cwd),
+  );
   if (search.problems.length === 0) return remember(result);
   return remember({
     status: "incomplete",
@@ -411,11 +486,16 @@ export function discoverProtectedTablesDetailed(
   try {
     return discover(compiler, path.resolve(cwd, fromFile), cwd, opts);
   } catch (error) {
-    return createFailure(`reading the schema and rules failed (${describeError(error)})`);
+    return createFailure(
+      `reading the schema and rules failed (${describeError(error)})`,
+    );
   }
 }
 
 /** Convenience wrapper returning only the set of discovered protected tables. */
-export function discoverProtectedTables(fromFile: string, opts?: DiscoveryOptions): Set<string> {
+export function discoverProtectedTables(
+  fromFile: string,
+  opts?: DiscoveryOptions,
+): Set<string> {
   return discoverProtectedTablesDetailed(fromFile, opts).tables;
 }
