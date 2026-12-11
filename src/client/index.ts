@@ -15,7 +15,7 @@ import {
   type IndexRangeBuilder,
   type IndexRange,
 } from "convex/server";
-import { ConvexError, v, type GenericId, type Infer } from "convex/values";
+import { ConvexError, convexToJson, v, type GenericId, type Infer, type Value } from "convex/values";
 import type { ComponentApi } from "../component/_generated/component.js";
 import {
   vTarget,
@@ -132,10 +132,20 @@ function budgetFor(batchSize: number, maxRelations: number): Budget {
   };
 }
 
+/**
+ * What one job at a time works on: a row, or the sweeps of one index. Sweeps
+ * whose `eq` bounds differ match different rows (one user's, another's), so
+ * each gets a job of its own and neither waits for the other. Sweeps that
+ * differ only in a `lt` or `gt` bound share one, so a cron with a moving
+ * cutoff doesn't pile up jobs over the same rows.
+ */
 function dedupKey(target: Target) {
-  return target.kind === "row"
-    ? `row:${target.id}`
-    : `range:${target.table}:${target.index}`;
+  if (target.kind === "row") return `row:${target.id}`;
+  const fixed = target.ops
+    .filter((o) => o.op === "eq")
+    .map(({ field, value }) => ({ field, value }));
+  const key = `range:${target.table}:${target.index}`;
+  return fixed.length === 0 ? key : `${key}:${JSON.stringify(convexToJson(fixed as Value))}`;
 }
 
 type StepMutation = RegisteredMutation<"internal", StepArgs, Promise<DeleteResult>>;
@@ -369,9 +379,11 @@ export class Cascade<DM extends GenericDataModel> {
    *   (q) => q.lt("createdAt", Date.now() - 30 * DAY));
    * ```
    *
-   * One job sweeps a table and index at a time. A call made while that job
-   * is active adds its range to the job and returns it, with the job's real
-   * state: `running`, or `blocked` / `failed` if it needs `retry` first.
+   * One job at a time sweeps a table and index with the same `q.eq(...)`
+   * values. A call made while that job is active adds its range to the job
+   * and returns it, with the job's real state: `running`, or `blocked` /
+   * `failed` if it needs `retry` first. Calls whose `q.eq(...)` values differ
+   * run as separate jobs.
    */
   async deleteRange<
     T extends TableNamesInDataModel<DM>,

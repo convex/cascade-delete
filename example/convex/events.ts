@@ -1,3 +1,4 @@
+import { v } from "convex/values";
 import { internalMutation } from "./functions";
 import { cascade } from "./cascade";
 
@@ -15,4 +16,11 @@ export const purgeUnauthored = internalMutation({
   args: {},
   handler: async (ctx) =>
     await cascade.deleteRange(ctx, "messages", "by_authorId", (q) => q.eq("authorId", undefined)),
+});
+
+/** Drops one user's events and leaves the user. */
+export const purgeUserEvents = internalMutation({
+  args: { userId: v.id("users") },
+  handler: async (ctx, { userId }) =>
+    await cascade.deleteRange(ctx, "events", "by_userId", (q) => q.eq("userId", userId)),
 });

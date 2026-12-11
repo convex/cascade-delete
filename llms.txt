@@ -169,7 +169,7 @@ export const removeWorkspace = mutation({
 //                                  (a job for this row already exists and has stopped: retry or cancel it)
 // - { status: "skipped", deleted: 0, nulled: 0, byTable: {} } (document was already deleted)
 // deleted / nulled / byTable count what this call did itself. When a job for the
-// same row (or the same table + index for deleteRange) already exists, the call
+// same row (or, for deleteRange, the same table, index and q.eq values) already exists, the call
 // does no deleting itself: it hands its target to that job and returns the job's state.
 ```
 

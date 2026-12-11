@@ -9,6 +9,7 @@
  * start(dedupKey) → jobId (state: "running", gen: 0, batchSize: 256)
  * start(same dedupKey while running|blocked|failed) → same jobId (no duplicate)
  * start(same dedupKey, a range with other bounds) → that range queued under the stack
+ * start(same dedupKey, frames [range, root row, child row]) → range and root row queued, child row left out
  * list({ state: "done" }) → latest started first
  * cleanup({ maxDeletes: 0 }) → still deletes one row
  * hasRow(jobId, "folders:abc") → true while that row is saved in the job's stack
@@ -33,10 +34,14 @@
  * failed`) job for the same `dedupKey` without dropping the caller's work (its
  * frames are queued under the job's stack, to run after what the job already
  * has, so a root the job is half-way through is finished first; a range the
- * job already has queued is skipped, whatever type its bounds are; and what
- * its inline step deleted is added to the job's progress; Decision by
- * Mike Cann, GitHub mikecann, 2026-12-10: fix every real finding of the Agatha
- * report), `hasRow` says whether a row is saved in that job's own stack (the
+ * job already has queued is skipped, whatever type its bounds are; a row the
+ * caller had saved under one of its roots is left out, because the root finds
+ * it again and a stack must never hold one delete's half-cleared children
+ * under another delete's frames, where a move of one would be taken for a move
+ * of the frames above it; and what its inline step deleted is added to the
+ * job's progress; Decision by Mike Cann, GitHub mikecann, 2026-12-10: fix
+ * every real finding of the Agatha report; the left-out rows are a decision
+ * made for him by his agent on 2026-12-11, listed in PR #5), `hasRow` says whether a row is saved in that job's own stack (the
  * walker asks it about rows below the frames it loaded, so a cycle longer than
  * one step's frames still closes; finding 13 of the same decision), `error` is
  * cleared on `done`,
@@ -584,7 +589,11 @@ function modelJ1(h: J1History) {
           existing.frames.some(
             (ef) => ef.frame.kind === "range" && boundsOf(ef.frame.ops) === boundsOf(f.ops),
           );
-        const queued = initFrames.filter((f) => !sameRange(f));
+        // A row saved under a root is not carried over: the root finds it
+        // again, and nothing above the queued frames descends from it.
+        const queued = initFrames.filter(
+          (f) => !sameRange(f) && (f.kind === "range" || f.root),
+        );
         const bottom = existing.frames.length
           ? Math.min(...existing.frames.map((f) => f.seq))
           : 0;
@@ -883,9 +892,9 @@ oracleProperty({
   owns: ["src/component/jobsCore.ts"],
   law: {
     statement:
-      "For every sequence of job lifecycle operations, state transitions obey transitions, cancel and retry increment gen so stale load/commit/onStepComplete calls are ignored or rejected, hasRow says whether a row is saved in that job's own stack, start joins any active (running|blocked|failed) job for the same dedupKey without dropping the caller's work (its frames are queued under the job's stack, to run after what the job already has, except a range already queued, whatever type its bounds are; and its counts are added to the job's progress), error is cleared on done/blocked/canceled/retry, and a Workpool canceled callback on a running job transitions it to retryable failed.",
+      "For every sequence of job lifecycle operations, state transitions obey transitions, cancel and retry increment gen so stale load/commit/onStepComplete calls are ignored or rejected, hasRow says whether a row is saved in that job's own stack, start joins any active (running|blocked|failed) job for the same dedupKey without dropping the caller's work (its ranges and root rows are queued under the job's stack, to run after what the job already has, except a range already queued, whatever type its bounds are; a row it had saved under a root is left out, since that root finds it again; and its counts are added to the job's progress), error is cleared on done/blocked/canceled/retry, and a Workpool canceled callback on a running job transitions it to retryable failed.",
     authority:
-      "DESIGN.md, sections \"One step\" and \"Hard cases\"; Decision by Mike Cann (GitHub mikecann), 2026-12-09: clear stale errors on blocked/canceled and transition Workpool-canceled steps to retryable failed; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here findings 2 and 5 (a joining caller's queued work and a sweep with other bounds must not be dropped)",
+      "DESIGN.md, sections \"One step\" and \"Hard cases\"; Decision by Mike Cann (GitHub mikecann), 2026-12-09: clear stale errors on blocked/canceled and transition Workpool-canceled steps to retryable failed; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here findings 2 and 5 (a joining caller's queued work and a sweep with other bounds must not be dropped); Decision made for Mike Cann (GitHub mikecann) by his agent, 2026-12-11, listed in PR #5: a join carries over ranges and root rows only, so no delete's saved children sit under another delete's frames",
     limits: "Workpool enqueue is observed at the ctx.runMutation boundary.",
   },
   histories: {
@@ -898,6 +907,7 @@ oracleProperty({
       "join-with-an-int64-bound",
       "join-onto-an-empty-stack",
       "join-under-a-queue-deeper-than-an-earlier-jobs",
+      "join-leaves-out-a-row-saved-under-a-root",
       "load-beside-a-later-jobs-frames",
       "saved-row-found",
       "another-jobs-saved-row-not-found",
@@ -911,7 +921,12 @@ oracleProperty({
     constructed: [
       {
         name: "transient-failure-then-blocked-clears-error-and-dedup-joins",
-        enters: ["transient-error-cleared-on-blocked", "dedup-joined", "stale-gen-rejected"],
+        enters: [
+          "transient-error-cleared-on-blocked",
+          "dedup-joined",
+          "stale-gen-rejected",
+          "join-leaves-out-a-row-saved-under-a-root",
+        ],
         build: (): J1History => ({
           ops: [
             { kind: "start", key: "k0", asRange: false, withMeta: true },
@@ -1130,6 +1145,9 @@ oracleProperty({
             const mine = prevFrames.filter((f) => f.jobId === jobId);
             const others = prevFrames.filter((f) => f.jobId !== jobId);
             if (grew && mine.length === 0) observe("reach", "join-onto-an-empty-stack");
+            if (!op.asRange && !op.noFrames) {
+              observe("reach", "join-leaves-out-a-row-saved-under-a-root");
+            }
             if (grew && mine.length > 0 && others.length > 0 && bottomOf(mine) < bottomOf(others)) {
               observe("reach", "join-under-a-queue-deeper-than-an-earlier-jobs");
             }

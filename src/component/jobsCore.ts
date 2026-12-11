@@ -152,9 +152,13 @@ export async function startHandler(
   const existing = await activeJob(ctx, args.dedupKey);
   if (existing) {
     // Joining never drops work: the caller's frames are queued under the
-    // job's stack, except a range the job is already going to sweep.
+    // job's stack, except a range the job is already going to sweep. A row
+    // the caller saved under one of its roots is left out: the root finds it
+    // again, and the walker relies on every frame above a saved child being
+    // that child's own descendant.
     const fresh: Frame[] = [];
     for (const frame of args.frames) {
+      if (frame.kind === "row" && !frame.root) continue;
       const key = rangeKeyOf(frame);
       const queued =
         key !== undefined &&

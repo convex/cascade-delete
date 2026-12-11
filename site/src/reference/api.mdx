@@ -16,7 +16,7 @@ Validates every `v.id(...)` field in `schema` against `rules` at both TypeScript
 | Method | Description |
 | --- | --- |
 | `cascade.delete(ctx, table, id, opts?)` | Deletes a document and applies all rules under it. Returns `{ status: "done" \| "running" \| "blocked" \| "failed" \| "skipped", jobId?, deleted, nulled, byTable }` (`blocked` / `failed` when it joined a job that has stopped). Throws `ConvexError` (`isRestrictedError`) on inline `restrict`. |
-| `cascade.deleteRange(ctx, table, index, range, opts?)` | Sweeps every document in an index range with ON DELETE rules applied. One job runs per `(table, index)`; a call made while it is going adds its bounds to that job. |
+| `cascade.deleteRange(ctx, table, index, range, opts?)` | Sweeps every document in an index range with ON DELETE rules applied. One job runs per table, index and set of `q.eq(...)` values; a call made while it is going adds its bounds to that job. Calls whose `q.eq(...)` values differ run as separate jobs. |
 | `cascade.status(ctx, jobId)` | Returns `Status \| null` for a job id (call from your own auth-checked query). |
 | `cascade.statusFor(ctx, id)` | Returns the latest `Status \| null` for a document id. |
 | `cascade.isDeleting(ctx, id)` | Returns `boolean`: true while a background delete for `id` is active (`running`, `blocked`, or `failed`). |

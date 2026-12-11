@@ -65,7 +65,10 @@
  * `restrict` field points at itself does not block its delete (finding 19). For
  * every row the app re-points between two steps, the walker re-reads it before
  * acting: the final state is a clean delete of what is reachable after the move,
- * so the moved row and everything queued under it survive (finding 1). For every
+ * so the moved row and everything queued under it survive, and a row that
+ * another reference still ties to what is being deleted is found again through
+ * it even when the job has frames below the ones the step loaded (finding 1;
+ * the second half from the cross-lab review of 2026-12-11). For every
  * trigger that deletes or re-points a row the step has already read, the step
  * neither throws nor writes to the row it no longer owns (finding 12). For every
  * byte budget, the delete still finishes with the same final state, and on a
@@ -922,6 +925,8 @@ type RunSummary = {
     snapshot: DbSnapshot;
     /** Whether a sweep of every note joined the job at the same moment. */
     joinedSweep: boolean;
+    /** Whether the job had frames saved below the ones the next step loaded. */
+    framesBelowWindow: boolean;
   } | null;
   postOrderViolations: Array<{
     deletedTable: string;
@@ -945,10 +950,12 @@ async function executeCascade(
     siblingTrigger?: boolean;
     /**
      * Before the first step at or after `fromStep` that finds a saved non-root
-     * row, the app moves one (`pick` counts up from the bottom of the stack)
-     * out from under the delete: into the surviving workspace, with no parent.
+     * row among the frames it will load, the app moves one (`pick` counts up
+     * from the lowest of them) out from under the delete: into the surviving
+     * workspace, with no parent. A `partial` move changes only the reference
+     * that condemned the row and leaves its others as they were.
      */
-    move?: { fromStep: number; pick: number; joinSweep?: boolean };
+    move?: { fromStep: number; pick: number; joinSweep?: boolean; partial?: boolean };
   } = {},
 ): Promise<RunSummary> {
   const db = createDriverDb(plan.initial, { siblingTrigger: opts.siblingTrigger });
@@ -1049,16 +1056,19 @@ async function executeCascade(
     if (opts.move && !moved && steps >= opts.move.fromStep) {
       const saved = fullStack
         .map((e, at) => ({ frame: e.frame, at }))
-        .filter((e) => e.frame.kind === "row" && !e.frame.root);
+        .filter((e) => e.frame.kind === "row" && !e.frame.root && fullStack.length - e.at <= maxFrames);
       const target = saved[opts.move.pick % Math.max(1, saved.length)];
       if (target && target.frame.kind === "row") {
         const liveWs = plan.mode === "deleteWorkspace" && plan.targetId === "ws:1" ? "ws:0" : "ws:1";
+        const everyReference =
+          target.frame.table === "folders"
+            ? { workspaceId: liveWs, parentId: null }
+            : { workspaceId: liveWs };
+        const via = target.frame.via?.field as keyof typeof everyReference | undefined;
         db.appPatch(
           target.frame.table,
           target.frame.id,
-          target.frame.table === "folders"
-            ? { workspaceId: liveWs, parentId: null }
-            : { workspaceId: liveWs },
+          opts.move.partial && via ? { [via]: everyReference[via] } : everyReference,
         );
         let queuedAbove = 0;
         for (let i = target.at + 1; i < fullStack.length; i++) {
@@ -1066,7 +1076,13 @@ async function executeCascade(
           if (above.kind !== "row" || above.root) break;
           queuedAbove++;
         }
-        moved = { id: target.frame.id, queuedAbove, snapshot: db.snapshot(), joinedSweep: false };
+        moved = {
+          id: target.frame.id,
+          queuedAbove,
+          snapshot: db.snapshot(),
+          joinedSweep: false,
+          framesBelowWindow: false,
+        };
         // A second delete joining the job: a sweep of every note, queued
         // under what the first delete had saved.
         if (opts.move.joinSweep) {
@@ -1081,6 +1097,7 @@ async function executeCascade(
           });
           moved.joinedSweep = true;
         }
+        moved.framesBelowWindow = fullStack.length > maxFrames;
       }
     }
 
@@ -2406,10 +2423,15 @@ type MoveHistory = {
   movePick: number;
   /** A sweep of every note joins the job when the row is moved. */
   joinSweep?: boolean;
+  /** The app changes only the reference that condemned the row. */
+  partial?: boolean;
+  /** How many frames a step loads, when fewer than the usual 64. */
+  maxFrames?: number;
 };
 type MovePlan = {
   plan: ResolvedPlan;
-  move: { fromStep: number; pick: number; joinSweep?: boolean };
+  move: { fromStep: number; pick: number; joinSweep?: boolean; partial?: boolean };
+  maxFrames?: number;
 };
 
 function withBase(base: Partial<WalkHistory>): WalkHistory {
@@ -2466,11 +2488,11 @@ oracleProperty({
   owns: ["src/client/walk.ts"],
   law: {
     statement:
-      "For every lock-free delete that spans several steps, and every saved row the app re-points at a surviving parent between two steps, the delete finishes exactly as a fresh delete would from the database as it stood after the move: the moved row, and every row still reachable only through it, survive. A second delete that joined the job at that moment, queued under the job's stack, still does all of its own work.",
+      "For every lock-free delete that spans several steps, and every saved row the app re-points between two steps, the delete finishes exactly as a fresh delete would from the database as it stood after the move: a row moved to a surviving parent survives with every row still reachable only through it, and a row that another reference still ties to what is being deleted goes with it, however few frames a step loads. A second delete that joined the job at that moment, queued under the job's stack, still does all of its own work.",
     authority:
-      "Decision by Mike Cann (GitHub mikecann), 2026-12-10: a row moved to a live parent during a background delete is not deleted, and neither is anything queued under it",
+      "Decision by Mike Cann (GitHub mikecann), 2026-12-10: a row moved to a live parent during a background delete is not deleted, and neither is anything queued under it; README.md, \"Delete\": a document goes only after everything pointing at it is gone",
     limits:
-      "The app moves one row, once, and the move takes it out of every cascade relation at the same time. A moved ancestor below the 64 frames a step loads is noticed only when the stack shrinks back to it.",
+      "The app moves one row, once, among the frames the next step loads: out of every cascade relation, or only out of the one that condemned it. A moved ancestor below the frames a step loads is noticed only when the stack shrinks back to it.",
   },
   histories: {
     arbitrary: fc.record(
@@ -2479,6 +2501,8 @@ oracleProperty({
         moveFromStep: fc.integer({ min: 2, max: 6 }),
         movePick: fc.integer({ min: 0, max: 7 }),
         joinSweep: fc.boolean(),
+        partial: fc.boolean(),
+        maxFrames: fc.integer({ min: 2, max: 5 }),
       },
       { requiredKeys: ["base", "moveFromStep", "movePick"] },
     ),
@@ -2486,6 +2510,7 @@ oracleProperty({
       "moved-row",
       "moved-row-with-queued-descendants",
       "moved-row-above-a-joined-sweep-with-work",
+      "row-still-condemned-after-a-partial-move-with-frames-below-the-loaded-ones",
     ],
     runs: 60,
     fixedSeeds: [606],
@@ -2529,6 +2554,35 @@ oracleProperty({
         }),
       },
       {
+        // The folder loses its parent and keeps its workspace, the deleted
+        // one. Its frame is dropped, and the same step then finds it again
+        // under the workspace while the job still has that frame saved.
+        name: "folder-taken-from-its-parent-but-not-its-workspace-above-a-joined-sweep",
+        enters: [
+          "moved-row",
+          "row-still-condemned-after-a-partial-move-with-frames-below-the-loaded-ones",
+        ],
+        build: (): MoveHistory => ({
+          base: withBase({
+            folders: [
+              { ws: 0, parentIdx: -1, tag: 1 },
+              { ws: 0, parentIdx: 0, tag: 2 },
+            ],
+            notes: [
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 1 },
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 2 },
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 3 },
+            ],
+            budgetWrites: 2,
+          }),
+          moveFromStep: 2,
+          movePick: 1,
+          joinSweep: true,
+          partial: true,
+          maxFrames: 3,
+        }),
+      },
+      {
         name: "innermost-folder-moved-with-notes-left",
         enters: ["moved-row"],
         build: (): MoveHistory => ({
@@ -2553,15 +2607,21 @@ oracleProperty({
     const plan = resolveHistory({ ...h.base, dropMidWalk: false });
     return {
       plan: { ...plan, budget: { ...plan.budget, writes: Math.min(plan.budget.writes, 3) } },
-      move: { fromStep: h.moveFromStep, pick: h.movePick, joinSweep: h.joinSweep },
+      move: {
+        fromStep: h.moveFromStep,
+        pick: h.movePick,
+        joinSweep: h.joinSweep,
+        partial: h.partial,
+      },
+      maxFrames: h.maxFrames,
     };
   },
   // Without a move the delete is the clean one. With one, the check restarts
   // this same rule from the database the driver saw right after the move.
   model: ({ plan }) => modelCleanDelete(plan),
-  driver: async ({ plan, move }, observe) => {
+  driver: async ({ plan, move, maxFrames }, observe) => {
     try {
-      const res = await executeCascade(plan, plan.budget, { move });
+      const res = await executeCascade(plan, plan.budget, { move, maxFrames });
       if (res.moved) observe("reach", "moved-row");
       if (res.moved && res.moved.queuedAbove > 0) {
         observe("reach", "moved-row-with-queued-descendants");
@@ -2576,6 +2636,19 @@ oracleProperty({
         }).finalSnapshot.notes.length > 0
       ) {
         observe("reach", "moved-row-above-a-joined-sweep-with-work");
+      }
+      if (
+        res.moved?.framesBelowWindow &&
+        move.partial &&
+        modelCleanDelete(plan, {
+          snapshot: res.moved.snapshot,
+          alreadyDeleted: idsMissing(plan.initial, res.moved.snapshot),
+        }).deletedIds.includes(res.moved.id)
+      ) {
+        observe(
+          "reach",
+          "row-still-condemned-after-a-partial-move-with-frames-below-the-loaded-ones",
+        );
       }
       observe("result", {
         threw: null,

@@ -75,7 +75,7 @@ const { jobs, running, blocked, failed, activeCount } = useCascadeJobs(
 
 ## Batched TTL clean-up (`deleteRange`)
 
-The same Workpool machinery sweeps index ranges from a cron. One job runs per table and index: an overlapping run joins it, and its bounds are added to that job, so a newer cutoff is never lost:
+The same Workpool machinery sweeps index ranges from a cron. One job runs per table, index and set of `q.eq(...)` values: an overlapping run joins it, and its bounds are added to that job, so a newer cutoff is never lost. Sweeps whose `q.eq(...)` values differ (one user's rows, another's) each get their own job:
 
 ```ts
 // convex/events.ts

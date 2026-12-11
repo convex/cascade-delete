@@ -92,17 +92,21 @@ export async function walk(
     ranges >= budget.ranges ||
     (bytes >= budget.bytes && (writes > 0 || netPushed > 0 || popped.length > 0));
   const isLeaf = (table: string) => !plan.into.has(table);
+  // Rows whose frames this step took off the stack. The job still has those
+  // frames saved until the step commits, so it would answer for them.
+  const offPath = new Set<string>();
   // A row on the path may sit below the frames this step loaded, so a cycle
   // longer than the loaded window still closes.
   const onPath = async (table: string, id: string) =>
     stack.some((e) => e.frame.kind === "row" && e.frame.id === id) ||
-    (isQueuedBelow !== undefined && (await isQueuedBelow(table, id)));
+    (isQueuedBelow !== undefined && !offPath.has(id) && (await isQueuedBelow(table, id)));
   const pushFrame = (frame: Frame) => {
     stack.push({ frame });
     netPushed++;
   };
   const drop = (from: number, to: number) => {
     for (const e of stack.splice(from, to - from)) {
+      if (e.frame.kind === "row") offPath.add(e.frame.id);
       if (e.frameId) popped.push(e.frameId);
       else netPushed--;
     }
@@ -178,9 +182,9 @@ export async function walk(
   // A saved row is still ours to delete only while it points at the row that
   // condemned it. If the app moved it since the last step, forget it and
   // everything above it: those are its descendants, since a delete that joins
-  // a job is queued under the stack. Every saved row is checked whatever the
-  // budget says, because skipping one is never safe; the bytes still count,
-  // so the rest of the step reads less.
+  // a job is queued under the stack and brings no saved children. Every saved
+  // row is checked whatever the budget says, because skipping one is never
+  // safe; the bytes still count, so the rest of the step reads less.
   for (let i = 0; i < stack.length; i++) {
     const f = stack[i].frame;
     if (f.kind !== "row" || f.root) continue;

@@ -98,9 +98,13 @@ cascade.cancel(ctx, jobId); cascade.retry(ctx, jobId)
 
 - `deleteRange` runs the builder against a recording proxy (`eq/gt/gte/lt/lte`),
   stores the bounds as data and replays them on every step (Fable). Only one
-  job runs per table and index. An overlapping call adds its bounds to that job
-  (unless the same bounds are already queued), so nothing it asked for is
-  dropped.
+  job runs per table, index and set of `eq` bounds. An overlapping call adds
+  its bounds to that job (unless the same bounds are already queued), so
+  nothing it asked for is dropped. Calls whose `eq` bounds differ match
+  different rows (one tenant's, another's), so each has its own job: a small
+  sweep for one tenant never waits behind, or is canceled with, a big or
+  blocked one for another. Bounds that differ only in `lt`/`gt` share a job, so
+  a cron with a moving cutoff doesn't stack up jobs over the same rows.
 - There is no total or percentage, because counting up front would need the
   unbounded read we're avoiding.
 
@@ -138,7 +142,8 @@ the app's trigger-wrapped `ctx.db`.
    it (`via`: field and parent id). If the row no longer points there, the app
    moved it since the last step: drop its frame and every frame above it. Those
    are its descendants, because a delete that joins a job is queued under the
-   stack, never between a row and its children. A row that is gone keeps its
+   stack, never between a row and its children, and brings only its ranges and
+   root rows (see overlapping deletes). A row that is gone keeps its
    frame, so what was under it is still cleared. These re-reads are never
    skipped and count toward the byte budget.
 3. Work the top frame while the budget lasts. The defaults are 128 writes,
@@ -199,19 +204,31 @@ is created and enqueued in the caller's transaction.
   writes nothing and goes no deeper three times in a row, the job fails with
   "no progress".
 - **Overlapping deletes:** a second delete of the same root, or a sweep of the
-  same table and index, joins the existing job: it does no inline work, its
+  same table, index and `eq` bounds, joins the existing job: it does no inline work, its
   frames are queued under the job's stack, so the work in progress finishes
   first, and it is told the job's real state (`running`, `blocked` or
   `failed`). A stopped job still takes joins, so a cron keeps adding ranges to
   a job that stays `blocked`; `resume` runs them and `cancel` drops them. The same happens when a job for the key
-  appears during the caller's inline step (a trigger started one): the frames
-  and counts of that step are added to the job. Nested roots both run and both
+  appears during the caller's inline step (a trigger started one): the counts
+  of that step are added to the job, and so are its ranges and root rows. The
+  child rows it had saved under a root are left out, because the root finds
+  them again. That keeps one delete's half-cleared children from sitting under
+  another delete's frames, where a move of one would be read as a move of
+  everything above it. Nested roots both run and both
   tolerate rows that have already gone.
 - **Rows moved mid-delete:** see step 2. Only frames in the loaded window are
   checked, so a moved ancestor more than 64 frames down is noticed when the
   stack shrinks back to it; what was queued above it has been deleted by then.
   A row matched by a range is only checked to still exist: a trigger that
   moves one out of the range's bounds in the same step doesn't save it.
+  Saved rows are checked once, at the start of a step. A trigger that moves a
+  saved row while the step is deleting its children saves the row (it is read
+  again before it is deleted) and not the children the step goes on to delete.
+  Checking the row before every child write would read it once per write,
+  which the byte budget can't afford for a large row.
+  A row the app re-points on one reference while another still ties it to
+  what is being deleted is found again through the other one, also in the
+  same step: the walker doesn't ask the job about frames it has just dropped.
 - **Paths of very large rows:** step 2 re-reads every loaded row frame
   whatever the budget. Once those reads pass the byte budget, the step does
   one unit of work and stops, so the delete crawls. If the loaded frames

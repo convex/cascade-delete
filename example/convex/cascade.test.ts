@@ -692,6 +692,36 @@ describe("deleteRange (TTL)", () => {
     expect((await counts(t)).events).toBe(7);
   });
 
+  test("sweeps of one index with different `eq` values don't wait for each other", async () => {
+    const t = initConvexTest();
+    const big = await t.mutation(internal.seed.workspace, {
+      name: "big",
+      users: 1,
+      channels: 0,
+      messagesPerChannel: 0,
+      eventsPerUser: 300,
+    });
+    const small = await t.mutation(internal.seed.workspace, {
+      name: "small",
+      users: 1,
+      channels: 0,
+      messagesPerChannel: 0,
+      eventsPerUser: 5,
+    });
+    const first = await t.mutation(internal.events.purgeUserEvents, { userId: big.userIds[0] });
+    expect(first.status).toBe("running");
+    // Another user's events are other rows: deleted here and now, not queued
+    // behind the first user's job.
+    const other = await t.mutation(internal.events.purgeUserEvents, { userId: small.userIds[0] });
+    expect(other).toMatchObject({ status: "done", deleted: 5 });
+    expect((await counts(t)).events).toBeLessThan(300);
+    // The same user again is the same rows: that joins.
+    const again = await t.mutation(internal.events.purgeUserEvents, { userId: big.userIds[0] });
+    expect(again).toMatchObject({ status: "running", jobId: first.jobId, deleted: 0 });
+    await settle(t);
+    expect((await counts(t)).events).toBe(0);
+  });
+
   test("a job for the same index that appears during the first step takes that step's work too", async () => {
     const t = initConvexTest();
     vi.setSystemTime(new Date("2026-11-24T00:00:00Z"));

@@ -6,8 +6,9 @@ export default defineSchema({
   jobs: defineTable({
     target: vTarget,
     /**
-     * `row:<id>` or `range:<table>:<index>`. At most one active job per key: a
-     * second sweep of the same table and index adds its range to the first.
+     * `row:<id>`, or `range:<table>:<index>` followed by the sweep's `eq`
+     * bounds when it has any. At most one active job per key: a second sweep
+     * with the same key adds its range to the first.
      */
     dedupKey: v.string(),
     state: vState,
