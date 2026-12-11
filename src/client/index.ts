@@ -278,7 +278,8 @@ async function runStep(
       return { status: "done", ...total };
     }
     // A trigger fired by this step may have started a job for the same key
-    // in the meantime; `start` adds this work to it rather than dropping it.
+    // in the meantime; `start` adds this step's ranges and root rows to it
+    // rather than dropping them.
     return await handOver(
       r.stack.map((e) => e.frame),
       total,
