@@ -66,9 +66,14 @@ export const removeWorkspace = mutation({
   args: { id: v.id("workspaces") },
   handler: async (ctx, { id }) => await cascade.delete(ctx, "workspaces", id),
 });
-// → { status: "done", deleted, nulled }
-// → { status: "running", jobId, deleted, nulled }  (carrying on in the background)
+// → { status: "done", deleted, nulled, byTable }
+// → { status: "running", jobId, deleted, nulled, byTable }  (carrying on in the background)
+// → { status: "blocked" | "failed", jobId, ... }  (this row's job already exists and has stopped)
+// → { status: "skipped", ... }                    (the row was already gone)
 ```
+
+`deleted`, `nulled` and `byTable` count what this call did itself. Use the
+exported `vDeleteResult` as your mutation's `returns` validator.
 
 The workspace itself is gone as soon as this returns. Everything under it is
 deleted bottom-up: a document goes only after everything pointing at it is gone.
@@ -76,6 +81,24 @@ If a `restrict` rule stops the delete in this first transaction, it throws
 (check with `isRestrictedError`) and nothing changes. If it stops a background
 delete, the job goes `blocked` and names the document in the way; clear it and call
 `cascade.retry(ctx, jobId)`.
+
+Deleting a row that already has a job doesn't start a second one. The call
+does no deleting itself and returns that job's id and its state, so `blocked`
+or `failed` here means the job is waiting for `cascade.retry` or
+`cascade.cancel`.
+
+Your app keeps running between batches, and the delete checks again before
+each write:
+
+- A document added under the parent is deleted too.
+- A document moved to another parent before the delete reaches it is left
+  alone, with everything under it.
+- A trigger that deletes or moves a document the delete was about to handle
+  doesn't break it.
+- Large documents make a batch smaller, not fail: a batch stops once it has
+  read about 4 MiB.
+- A document whose own `restrict` field points at itself doesn't block its
+  own delete.
 
 Progress, from your own query (so you do your own auth checks):
 
@@ -299,9 +322,12 @@ export const purgeOld = internalMutation({
 });
 ```
 
-Each matched document is deleted with its rules applied. If the last sweep of the
-same table and index is still running, the call returns that job instead of
-starting another.
+Each matched document is deleted with its rules applied. One job runs per
+table and index. If one is still going, the call joins it: its bounds are added
+to that job, and it returns the job's id and state without deleting anything
+itself. So an hourly cron with a moving cutoff never loses the newer cutoff.
+The bounds can be anything the index takes, including
+`q.eq("authorId", undefined)` for an unset optional field.
 
 ## Developing
 

@@ -159,9 +159,14 @@ export const removeWorkspace = mutation({
   handler: async (ctx, { id }) => await cascade.delete(ctx, "workspaces", id),
 });
 // result:
-// - { status: "done", deleted, nulled }            (small tree finished atomically)
-// - { status: "running", jobId, deleted, nulled }  (large tree continuing in background)
-// - { status: "skipped", deleted: 0, nulled: 0 }   (document was already deleted)
+// - { status: "done", deleted, nulled, byTable }            (small tree finished atomically)
+// - { status: "running", jobId, deleted, nulled, byTable }  (large tree continuing in background)
+// - { status: "blocked" | "failed", jobId, deleted: 0, nulled: 0, byTable: {} }
+//                                  (a job for this row already exists and has stopped: retry or cancel it)
+// - { status: "skipped", deleted: 0, nulled: 0, byTable: {} } (document was already deleted)
+// deleted / nulled / byTable count what this call did itself. When a job for the
+// same row (or the same table + index for deleteRange) already exists, the call
+// does no deleting itself: it hands its target to that job and returns the job's state.
 ```
 
 - Exported Convex validators: `vDeleteResult` (for `delete` / `deleteRange` return values), `vStatus` (for `status` / `statusFor` / `list` queries), and `vBlockedBy`.

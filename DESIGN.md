@@ -91,7 +91,9 @@ cascade.cancel(ctx, jobId); cascade.retry(ctx, jobId)
 
 - `deleteRange` runs the builder against a recording proxy (`eq/gt/gte/lt/lte`),
   stores the bounds as data and replays them on every step (Fable). Only one
-  sweep can run per table and index, so an overlapping cron call does nothing.
+  job runs per table and index. An overlapping call adds its bounds to that job
+  (unless the same bounds are already queued), so nothing it asked for is
+  dropped.
 - There is no total or percentage, because counting up front would need the
   unbounded read we're avoiding.
 
@@ -112,9 +114,9 @@ Tables:
 Steps run through a Workpool nested in the component (both reviewers, and I
 agree). A scheduled mutation that dies on a limit is not retried, and its
 try/catch never runs, so a self-rescheduling chain would sit in "running"
-forever. Workpool's `onComplete` fires even then. It halves `batchSize`, backs
-off and retries; after 5 failures in a row the job is marked `failed` with the
-error. On success the batch size grows back slowly, which also copes with big
+forever. Workpool's `onComplete` fires even then. It quarters `batchSize`
+(256, 64, 16, 4, 1), backs off and retries; the fifth failure in a row marks
+the job `failed` with the error. On success the batch size grows back slowly, which also copes with big
 documents and expensive triggers. A `gen` token stops two chains running for
 one job.
 
@@ -123,20 +125,33 @@ one job.
 The step always runs as the app's `step` mutation, so every write goes through
 the app's trigger-wrapped `ctx.db`.
 
-1. Load the job and up to 16 top frames. Exit if the job isn't `running` or
+1. Load the job and up to 64 top frames. Exit if the job isn't `running` or
    `gen` doesn't match.
-2. Work the top frame while the budget lasts. The defaults are 128 writes,
-   about 4 MiB read and about 2k range reads, and the budget shrinks on failure.
-   For each relation pointing at the frame's table:
-   - `restrict`: `first()`. A hit stops the job as blocked.
-   - `setNull`: `take(n)` and patch.
-   - `cascade` into a **leaf table** (nothing points at it): `take(n)` and
-     delete directly. No frames are pushed, so 200k messages cost no frames.
-   - `cascade` into a **non-leaf table**: `take(min(16, n))` and push a frame
-     for each row.
-3. When every relation of a frame reads empty, the frame is finished: delete its
-   row (the root's row is already gone, see root order) and pop it.
-4. `commitStep` adds to the counters, pops and pushes frames, and marks the job
+2. Re-read every saved row. A row frame remembers the reference that condemned
+   it (`via`: field and parent id). If the row no longer points there, the app
+   moved it since the last step: drop its frame and the frames queued above it,
+   up to the next root. A row that is gone keeps its frame, so what was under it
+   is still cleared.
+3. Work the top frame while the budget lasts. The defaults are 128 writes,
+   about 4 MiB read and about 2k range reads, and the write budget shrinks on
+   failure. Rows are read one at a time and their size is counted, so a step
+   stops reading once it is past the byte budget (it can run over by one
+   document). For each relation pointing at the frame's table:
+   - `restrict`: read up to two rows. A hit that isn't the row itself stops the
+     job as blocked.
+   - `setNull`: read up to `n` rows and patch.
+   - `cascade` into a **leaf table** (nothing points at it): read up to `n`
+     rows and delete directly. No frames are pushed, so 200k messages cost no
+     frames.
+   - `cascade` into a **non-leaf table**: push a frame for the first child that
+     isn't already on the path, so the stack is always one chain of ancestors.
+
+   A row read before another write in the same step is read again before it is
+   written, because that write's triggers may have deleted or moved it.
+4. When every relation of a frame reads empty, the frame is finished: delete its
+   row if it still points at its parent (the root's row is already gone, see
+   root order) and pop it.
+5. `commitStep` adds to the counters, pops and pushes frames, and marks the job
    done when no frames are left. All of this is in the same transaction as the
    app deletes.
 
@@ -168,9 +183,16 @@ is created and enqueued in the caller's transaction.
 - **Cycles** (self-referencing folders, A ↔ B): see root order. If a step writes
   nothing and goes no deeper three times in a row, the job fails with "no
   progress".
-- **Overlapping deletes:** a second delete of the same root returns the
-  existing job. Nested roots both run and both tolerate rows that have already
-  gone.
+- **Overlapping deletes:** a second delete of the same root, or a sweep of the
+  same table and index, joins the existing job: it does no inline work, its
+  frames go on top of the job's stack, and it is told the job's real state
+  (`running`, `blocked` or `failed`). The same happens when a job for the key
+  appears during the caller's inline step (a trigger started one): the frames
+  and counts of that step are added to the job. Nested roots both run and both
+  tolerate rows that have already gone.
+- **Rows moved mid-delete:** see step 2. Only frames in the loaded window are
+  checked, so a moved ancestor more than 64 frames down is noticed when the
+  stack shrinks back to it; what was queued above it has been deleted by then.
 - **Triggers:** they fire on every write because the step uses the app's
   builder. A trigger that does `(await ctx.db.get(parentId))!` will break
   whenever a parent goes before its children. The docs will say to guard it.
@@ -215,9 +237,9 @@ every level and a blocked job leaves children pointing at nothing).
    half-way. The load-time path check and the exhaustive rule (which makes
    `noAction` a deliberate choice) are the guard; watch what agents actually
    write.
-2. **Budget blindness.** A mutation can't measure its own read cost or a
-   trigger's, so pacing relies on Workpool catching failures and halving the
-   batch size. Heavy triggers will waste a few failed steps before the size
+2. **Budget blindness.** A step counts the bytes of the documents it reads
+   itself, but it can't measure a trigger's reads or writes, so pacing still
+   relies on Workpool catching failures and shrinking the batch size. Heavy triggers will waste a few failed steps before the size
    settles.
 3. **Raw `ctx.db.delete` still skips everything.** Until the v0.2 guard or lint
    rule lands, the guidelines have to say "delete through `cascade.delete`".
