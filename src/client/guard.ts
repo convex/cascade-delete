@@ -109,7 +109,8 @@ function findProtectedTable(
 
 /**
  * A view of `target` with `overrides` in place of its own properties, whether
- * they are read directly or copied from a property descriptor.
+ * they are read directly or copied from a property descriptor. Every other
+ * accessor of the target's is handed out as it is.
  */
 function override<T extends object>(target: T, overrides: Record<string, unknown>): T {
   const read = (prop: string | symbol) => {
@@ -122,10 +123,34 @@ function override<T extends object>(target: T, overrides: Record<string, unknown
     getOwnPropertyDescriptor(_target, prop) {
       const own = Reflect.getOwnPropertyDescriptor(target, prop);
       if (!own) return own;
+      if ("value" in own) return { ...own, value: read(prop) };
       // A getter of the target's would hand a copy the property this view overrides.
-      return "value" in own ? { ...own, value: read(prop) } : { ...own, get: () => read(prop) };
+      return Object.hasOwn(overrides, prop) ? { ...own, get: () => read(prop) } : own;
     },
   });
+}
+
+/**
+ * `override` for a guard, whose view has to answer for the descriptor of each
+ * property it guards: a copy made from the target's own would skip the guard.
+ * A Proxy can't answer for a property that isn't configurable (a getter
+ * defined without `configurable: true`, or a frozen method) with anything but
+ * the target's own, so such a target is refused here, by name. Throwing from
+ * the descriptor itself would be too late: every Proxy stacked on the view
+ * reads it on each `db.delete`.
+ */
+function guardedView<T extends object>(target: T, overrides: Record<string, unknown>): T {
+  const view = override(target, overrides);
+  for (const prop of Object.keys(overrides)) {
+    try {
+      Reflect.getOwnPropertyDescriptor(view, prop);
+    } catch {
+      throw new Error(
+        `cascade.wrapDB can't guard a db that holds "${prop}" behind a non-configurable getter or as a frozen property: a guarded view can't stand in for it, so a copy of the view (a spread, Object.assign or a property descriptor) would hand out the unguarded "${prop}". Define "${prop}" with configurable: true.`,
+      );
+    }
+  }
+  return view;
 }
 
 /**
@@ -201,7 +226,7 @@ export function wrapDBWithGuard<
     activeKey = null;
   };
 
-  const guardedDb = override(base, {
+  const guardedDb = guardedView(base, {
     delete: async (...args: any[]) => {
       const [arg0, arg1] = args;
       if (arg1 !== undefined) checkDelete(arg0, arg1);
@@ -217,7 +242,7 @@ export function wrapDBWithGuard<
     ...(typeof (base as any).table === "function" && {
       table: (name: unknown) => {
         const tableWriter = (base as any).table(name);
-        return override(tableWriter, {
+        return guardedView(tableWriter, {
           delete: async (id: unknown) => {
             checkDelete(name, id);
             await tableWriter.delete(id);

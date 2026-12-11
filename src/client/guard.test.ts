@@ -213,26 +213,27 @@ async function setup(noteBodies: string[] = ["a", "b"], name = "u") {
 
 describe("copying a guarded db", () => {
   /** A db with a getter that can't be reconfigured and a setter with no getter, neither of them the guard's business. */
-  const fakeDb = (deleteBehindLockedGetter: boolean) => {
+  const fakeDb = () => {
     const deleted: unknown[][] = [];
-    const deleteRow = async (...args: unknown[]) => {
-      deleted.push(args);
-    };
     const db: Record<string, unknown> = {
       normalizeId: (table: string, id: string) => (id.startsWith(`${table}:`) ? id : null),
+      delete: async (...args: unknown[]) => {
+        deleted.push(args);
+      },
     };
-    if (deleteBehindLockedGetter) {
-      Object.defineProperty(db, "delete", { get: () => deleteRow, enumerable: true });
-    } else {
-      db.delete = deleteRow;
-    }
     Object.defineProperty(db, "system", { get: () => "system reader", enumerable: true });
     Object.defineProperty(db, "onWrite", { set: () => {}, enumerable: true, configurable: true });
-    return { db, deleted, guarded: rules.wrapDB({ db } as any).db as any };
+    return { db, deleted };
   };
+  const REFUSAL = (prop: string) =>
+    new RegExp(
+      `^cascade\\.wrapDB can't guard .*"${prop}".*non-configurable getter.*configurable: true`,
+      "s",
+    );
 
   test("a spread, Object.assign and a descriptor copy leave the db's other properties as they are", async () => {
-    const { db, deleted, guarded } = fakeDb(false);
+    const { db, deleted } = fakeDb();
+    const guarded = rules.wrapDB({ db } as any).db as any;
     expect({ ...guarded }.system).toBe("system reader");
     expect(Object.assign({}, guarded).system).toBe("system reader");
     const own = Object.getOwnPropertyDescriptors(guarded);
@@ -247,22 +248,31 @@ describe("copying a guarded db", () => {
     expect(deleted).toEqual([]);
   });
 
-  test("a delete behind a getter that can't be replaced: a copy is refused by name, and calls stay guarded", async () => {
-    const { deleted, guarded } = fakeDb(true);
-    for (const copy of [
-      () => ({ ...guarded }),
-      () => Object.assign({}, guarded),
-      () => Object.getOwnPropertyDescriptors(guarded),
-      () => Object.getOwnPropertyDescriptor(guarded, "delete"),
-    ]) {
-      expect(copy).toThrow(
-        /^cascade\.wrapDB can't .*"delete".*non-configurable getter.*configurable: true/s,
-      );
-    }
-    await expect(guarded.delete("users", "users:1")).rejects.toSatisfy(isDirectDeleteError);
-    await guarded.delete("notes", "notes:1");
-    expect(deleted).toEqual([["notes", "notes:1"]]);
-    expect(guarded.system).toBe("system reader");
+  test("a db whose delete the guard can't stand in for is refused by name, not wrapped", async () => {
+    // Behind a getter that isn't configurable: a copy would get that getter, and the unguarded delete.
+    const { db: locked } = fakeDb();
+    const lockedDelete = locked.delete;
+    delete locked.delete;
+    Object.defineProperty(locked, "delete", { get: () => lockedDelete, enumerable: true });
+    expect(() => rules.wrapDB({ db: locked } as any)).toThrow(REFUSAL("delete"));
+    // Frozen: a Proxy may not answer for a frozen method with another one.
+    const { db: frozen } = fakeDb();
+    expect(() => rules.wrapDB({ db: Object.freeze(frozen) } as any)).toThrow(REFUSAL("delete"));
+    // A getter that is configurable is replaced, and its copies are guarded.
+    const { db: open, deleted } = fakeDb();
+    const openDelete = open.delete;
+    Object.defineProperty(open, "delete", { get: () => openDelete, enumerable: true, configurable: true });
+    const guarded = rules.wrapDB({ db: open } as any).db as any;
+    const copy: any = Object.defineProperties({}, Object.getOwnPropertyDescriptors(guarded));
+    await expect(copy.delete("users", "users:1")).rejects.toSatisfy(isDirectDeleteError);
+    expect(deleted).toEqual([]);
+  });
+
+  test("a table writer whose delete the guard can't stand in for is refused when db.table(name) is called", () => {
+    const { db } = fakeDb();
+    db.table = () => Object.defineProperty({}, "delete", { get: () => async () => {}, enumerable: true });
+    const guarded = rules.wrapDB({ db } as any).db as any;
+    expect(() => guarded.table("users")).toThrow(REFUSAL("delete"));
   });
 });
 

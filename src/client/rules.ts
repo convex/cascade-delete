@@ -105,17 +105,21 @@ type FieldRules<Doc> = {
   [F in FieldsOf<Doc> as RuleKind<ValueOf<Doc, F>> extends "hidden" ? F : never]?: RuleSpec<"noAction">;
 };
 
+/** `true` for each key that isn't a name: `string`, or an id. */
+type IsNameless<K> = K extends PropertyKey
+  ? Record<never, never> extends Record<K, unknown>
+    ? true
+    : never
+  : never;
+
 /**
  * `true` when some of a table's rows have no named fields: a member of it is
- * a `v.record` or a `v.any()`, whose keys aren't a list of names.
+ * a `v.record` or a `v.any()`, with a key that isn't a name. Each key is
+ * judged alone, so a literal in a record's key hides none of the others. A
+ * record whose keys are all literals is an object to TypeScript, and can't be
+ * told from one here (Convex refuses to deploy it, like every record table).
  */
-type HasFieldlessRows<Doc> = Doc extends unknown
-  ? [FieldsOf<Doc>] extends [never]
-    ? never
-    : Record<never, never> extends Record<FieldsOf<Doc>, unknown>
-      ? true
-      : never
-  : never;
+type HasFieldlessRows<Doc> = Doc extends unknown ? IsNameless<FieldsOf<Doc>> : never;
 
 /** What a table's rows can hold, in their keys or under them. */
 type HeldByRows<Doc> = Doc extends unknown
