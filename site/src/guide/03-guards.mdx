@@ -70,6 +70,8 @@ export default [
 - **It fails closed.** When it can't find or fully read your rules (a missing `defineCascade` call, a wrong `schemaFile` / `cascadeFile` path, an unreadable file), it reports every database delete and says why, where it used to stay quiet. `{ tables: [] }` turns it off on purpose.
 - **Turn on typed linting.** Without type information a one-argument `ctx.db.delete(id)` can't be checked, so once any table is protected every one-argument delete is an error. Give the parser your tsconfig (`parserOptions.projectService: true`), or write the two-argument form everywhere.
 - It needs `typescript` installed in your project, which it uses to read your schema and rules.
+- **It checks `convex/` folders**, the `functions` folder that a `convex.json` next to your ESLint config names, and the folder of `schemaFile`. Functions anywhere else need `files`: `cascadePlugin.recommended({ files: ["packages/api/backend/**/*.{ts,js}"] })`.
+- **A project that doesn't install the component has no rules**, so its deletes pass: a functions directory with no `convex.config.ts`, or one whose `convex.config.ts` only installs other components. That covers a second Convex app in the same repository.
 
 To pass tables explicitly:
 

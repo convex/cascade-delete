@@ -304,7 +304,8 @@ export default [
 The `no-direct-delete` rule reports a direct delete of a table that has ON
 DELETE rules pointing at it: `ctx.db.delete("workspaces", id)`,
 `ctx.db.table("workspaces").delete(id)` (also when the table writer is kept in
-a variable first, or the name is a `const` string) and, with
+a variable first, or the name is a `const` string; a `let` that is assigned
+more than once counts as every table it is given) and, with
 [typed linting](https://typescript-eslint.io/getting-started/typed-linting/),
 `ctx.db.delete(id)`.
 
@@ -357,8 +358,9 @@ with a message that says what is missing:
   rules built in a way that can't be read from the source. That covers a rules
   or tables object that is a function parameter, a `let`, or the result of a
   call; one that is written to after it is declared (`rules.users = ...`,
-  `Object.assign(rules, ...)`) or passed to a function of yours; and an import
-  that can't be followed (a tsconfig path alias, a CommonJS or bundled package).
+  `Object.assign(rules, ...)`, also through a copy of it or a namespace import)
+  or passed to a function of yours; and an import that can't be followed (a
+  tsconfig path alias, a CommonJS or bundled package).
   Fix what the message names, or list the tables yourself with `tables`.
 - _Nothing says which table a delete hits_: the table name is a variable, or the
   id is typed `any`. Without typed linting this includes every one-argument
@@ -370,15 +372,36 @@ with a message that says what is missing:
   function to code the rule can't follow, and `ctx.db[method](...)` may be a
   delete or not. Call `ctx.db.delete(...)` directly.
 
-A project whose rules were all read and protect no table gets no reports. An app
-or component whose `convex.config.ts` doesn't install
-`@convex-dev/cascade-delete` has no rules, so its deletes pass too. That holds
-for a second Convex app in the same repository, and for a component folder
-inside your functions directory, which is always judged by its own
-`convex.config.ts` and never by the options you set for the app around it. A
-functions directory with no `convex.config.ts` and no `defineCascade(...)` call
-is reported, because the rule can't tell it from a broken setup: give it
-`{ tables: [] }`.
+A project whose rules were all read and protect no table gets no reports.
+Neither does one that can't have rules, because it doesn't install the
+component:
+
+- _Its `convex.config.ts` installs other things only._ The rule has to be able
+  to read every `app.use(...)` for that: each component is imported in that
+  file, from an installed package or a local folder. A config that hands `app`
+  to a helper, or installs something the rule can't follow (a tsconfig path
+  alias, a package that isn't installed), is reported, and the message names
+  the line.
+- _It has no `convex.config.ts`_, which is the only way to install a component.
+  The folder has to be a functions directory beyond doubt: it holds
+  `_generated/`, or it has a `schema.ts` and is the folder `convex.json` names
+  or `convex/` next to a `package.json`. The word `defineCascade` anywhere in
+  it, or a `schemaFile` / `cascadeFile` option, says rules are expected, and
+  then a missing `defineCascade(...)` call is reported as usual.
+
+That covers a second Convex app in the same repository, and a component folder
+inside your functions directory. Such a component is always judged by its own
+`convex.config.ts`, never by the `tables`, `schemaFile` or `cascadeFile` you set
+for the app around it. To give it options of its own, point `schemaFile` or
+`cascadeFile` at its files in a config block for that folder, or switch the
+rule off there:
+
+```js
+{
+  files: ["convex/widgets/**"],
+  rules: { "@convex-dev/cascade-delete/no-direct-delete": "off" },
+},
+```
 
 `cascadePlugin.recommended({...})` takes options:
 
@@ -387,13 +410,22 @@ is reported, because the rule can't tell it from a broken setup: give it
 | `tables`      | The protected tables, instead of discovering them: `{ tables: ["workspaces", "users"] }`. `{ tables: [] }` says no table has rules and turns the rule off. |
 | `schemaFile`  | Path to `schema.ts`, when it isn't found. The folder it is in is searched for `defineCascade(...)`.                                                        |
 | `cascadeFile` | Path to the one file that calls `defineCascade(...)`, when it lives outside the functions directory.                                                       |
-| `files`       | Globs of the files to check. Default: `**/convex/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}`. Set it when your functions aren't in a `convex/` folder.           |
+| `files`       | Globs of the files to check, replacing the default below. Set it when your functions are somewhere the default doesn't reach.                              |
 | `ignores`     | More globs to skip. `**/_generated/**`, `**/*.test.*` and `**/*.spec.*` are always skipped.                                                                |
 
+Without `files`, the preset (`configs.recommended` too) checks every source file
+(`.ts`, `.tsx`, `.js`, `.mjs`, ...) in three places: any `convex/` folder, the
+`functions` folder named by a `convex.json` in the directory ESLint runs from,
+and the folder `schemaFile` is in. It works that out when your ESLint config is
+loaded. Anywhere else needs `files`, for example a monorepo linted from the root
+where a package's own `convex.json` names a folder that isn't called `convex`:
+
 ```js
-// Functions in backend/ instead of convex/:
-...cascadePlugin.recommended({ files: ["backend/**/*.{ts,js}"] }),
+...cascadePlugin.recommended({ files: ["packages/api/backend/**/*.{ts,js}"] }),
 ```
+
+With only `cascadeFile` set, the schema is looked for next to that file first,
+then in the functions directory of the file being checked.
 
 What it still can't see:
 
@@ -411,6 +443,9 @@ What it still can't see:
   as declared.
 - _A second `defineCascade(...)` hidden behind a wrapper function_, when a
   direct call exists as well.
+- _Functions the preset's globs don't reach._ A folder that is neither called
+  `convex` nor named by a `convex.json` where ESLint runs is not linted at all
+  until you list it in `files`.
 
 The runtime guard above catches what lint can't.
 
