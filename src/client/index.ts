@@ -159,7 +159,9 @@ type RunQueryCtx = Pick<GenericQueryCtx<GenericDataModel>, "runQuery">;
  * export const cascade = rules.client(internal.cascade.step);
  * ```
  *
- * Every `v.id` field needs a rule (`"noAction"` to opt out), and each one
+ * Every field that holds an id of one of your tables needs a rule (`"noAction"`
+ * to opt out, and the only choice for ids held any other way than one `v.id`),
+ * and each one
  * that acts needs an index starting with the field. Both are checked here,
  * when the module loads.
  */
