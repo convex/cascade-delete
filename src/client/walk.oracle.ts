@@ -39,13 +39,13 @@
  * For every graph without `restrict` blockers, running the walker to completion
  * deletes the exact cascade-reachable set, clears every `setNull` field pointing
  * into that set (`undefined` for optional, `null` for nullable union), preserves
- * `noAction` and unreachable rows, and never throws (README.md:3-5, 52-53;
- * DESIGN.md:143-148). For every positive budget down to `writes = 1`, splitting
+ * `noAction` and unreachable rows, and never throws (README.md, opening
+ * paragraph; DESIGN.md, "One step"). For every positive budget down to `writes = 1`, splitting
  * across resumed steps reaches the same final database state and deleted count as
- * an unlimited single pass (README.md:5-8; DESIGN.md:128-148). For every non-root
+ * an unlimited single pass (README.md, opening paragraph; DESIGN.md, "One step"). For every non-root
  * document deleted along the way, no surviving document still points at it via a
  * `cascade`, `setNull`, or `restrict` relation at the moment of deletion unless
- * both lie on a cycle (DESIGN.md:194, 199-201; README.md:74). For every `restrict`
+ * both lie on a cycle (DESIGN.md, "Root order"; README.md, "Delete"). For every `restrict`
  * blocker, a root blocker prevents all writes; when `walk` pauses on a nested
  * blocker, removing that blocker and resuming the saved stack finishes the delete
  * (inline step-1 rollback vs background job creation is owned by `runStep` in
@@ -54,8 +54,11 @@
  * (Decision by Mike Cann, GitHub mikecann, 2026-12-08: process one non-leaf
  * root at a time in `deleteRange`). For every step with write budget `W >= 1`
  * and range budget `R >= 1 + directRestrictRelations` (matching `budgetFor`),
- * `walk` performs at most `W` writes, pushes at most `min(16, W)` frames, and
- * stays within `R` range queries across every step (DESIGN.md:128-141, 253-261).
+ * `walk` performs at most `W` writes, pushes at most `min(16, W)` frames,
+ * stays within `R` range queries across every step, and for a sweep of a leaf
+ * table reads no more rows than the read budget has left and deletes every row
+ * it read (DESIGN.md, "One step" and "Decided while building"; the 2026-12-10
+ * decision below: a sweep used to read past its budget and then delete one row).
  *
  * Four more laws come from one decision (Decision by Mike Cann, GitHub mikecann,
  * 2026-12-10: fix every real finding of the Agatha report). A row whose own
@@ -66,7 +69,11 @@
  * trigger that deletes or re-points a row the step has already read, the step
  * neither throws nor writes to the row it no longer owns (finding 12). For every
  * byte budget, the delete still finishes with the same final state, and on a
- * graph without cycles no step reads a row past the budget (finding 7). The
+ * graph without cycles no step reads a row past the budget, what a step reads
+ * beyond re-checking its saved rows (counted as Convex counts it: every row a
+ * query returns, every read by id, and the row each patch or delete reads
+ * first) stays within the budget plus three reads of one row, and a sweep of a
+ * table nothing points at never reads a row it does not delete (finding 7). The
  * same decision lifts the limit of 2026-12-08 on long cycles: a loop of rows
  * longer than the frames one step loads is deleted like any other, because the
  * walker asks the job whether a row is already saved below what it loaded
@@ -83,8 +90,11 @@
  * Limits: a move is seen when the moved row is in the
  * loaded window: one saved below the 64 frames a step loads is checked when a
  * later step reaches it. On a cycle a step may read past the byte budget, by the
- * rows already on its path. The byte budget counts the rows the walker reads and
- * re-reads, not what Convex itself charges a transaction for a streamed query.
+ * rows already on its path. Re-checking the saved rows is outside the byte
+ * bound: it costs one read of each, every step. The oracle's database counts
+ * bytes the way the Convex backend does (crates/database: reads.rs
+ * record_read_document, transaction.rs get_inner under patch and delete); what
+ * an app's triggers and wrappers read on top is not modelled.
  */
 
 import fc from "fast-check";
@@ -1246,7 +1256,7 @@ oracleProperty({
     statement:
       "For every valid lock-free graph of cascade, setNull, and noAction rules, running the cascade to completion never throws, deletes the exact cascade-reachable set, clears setNull fields pointing at deleted docs, and leaves noAction and unreachable docs untouched. A row's restrict reference to itself is not a lock: it goes with the row.",
     authority:
-      "README.md:3-5, 52-53; DESIGN.md:143-148; Decision by Mike Cann (GitHub mikecann), 2026-12-10: a row that references itself through a restrict field can be deleted",
+      "README.md, opening paragraph and \"Declare the rules\"; DESIGN.md, section \"One step\" (no cursors); Decision by Mike Cann (GitHub mikecann), 2026-12-10: a row that references itself through a restrict field can be deleted",
     limits: "None known.",
   },
   histories: {
@@ -1487,7 +1497,7 @@ oracleProperty({
     statement:
       "For every lock-free graph, cycles of any length included, and every write budget down to 1, multi-step execution reaches the exact same final database state and deleted count as an unlimited single pass.",
     authority:
-      "README.md:5-8; DESIGN.md:128-148; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here finding 13 (a loop longer than the frames one step loads must still be deleted), which lifts the limit adopted on 2026-12-08",
+      "README.md, opening paragraph; DESIGN.md, section \"One step\"; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here finding 13 (a loop longer than the frames one step loads must still be deleted), which lifts the limit adopted on 2026-12-08",
     limits:
       "The tight run loads 4 frames and writes once a step; the wide run does everything in one pass. Other budgets are not compared.",
   },
@@ -1605,7 +1615,7 @@ oracleProperty({
   law: {
     statement:
       "For every non-root document deleted during a cascade, no surviving document still points at it via a cascade, setNull, or restrict relation at the moment of deletion unless both lie on a cycle.",
-    authority: "DESIGN.md:194, 199-201; README.md:74",
+    authority: "DESIGN.md, section \"Root order\"; README.md, section \"Delete\"",
     limits: "Root documents (the target of delete or deleteRange) are intentionally deleted root-first.",
   },
   histories: {
@@ -1746,7 +1756,7 @@ oracleProperty({
     statement:
       "For every graph with a restrict blocker, a root blocker changes nothing, pausing walk on a nested blocker and resuming the saved stack after clearing that blocker finishes the delete, and a non-leaf deleteRange never leaves an earlier matched root's children orphaned when a later matched root blocks.",
     authority:
-      "README.md:73-77; DESIGN.md:158-163; Decision by Mike Cann (GitHub mikecann), 2026-12-08: process one non-leaf root at a time in deleteRange",
+      "README.md, section \"Delete\"; DESIGN.md, section \"Hard cases\" (restrict); Decision by Mike Cann (GitHub mikecann), 2026-12-08: process one non-leaf root at a time in deleteRange",
     limits:
       "Direct children of a single deleted root may point at that root while its own job runs. Whether step 1 rolls back inline vs persists a background job is owned by `runStep` in `src/client/index.ts` and tested in `example/convex/cascade.test.ts`.",
   },
@@ -2004,7 +2014,7 @@ oracleProperty({
     statement:
       "For every step with write budget W >= 1, read budget >= 2, and range budget R >= 1 + directRestrictRelations (at least 2 on this schema), walk performs at most W writes, pushes at most min(16, W) new frames (0 for leaf range deletes), stops before starting another relation once ranges reach R, reads no more rows for a sweep of a leaf table than the read budget has left and deletes every row it read, and emits only valid string popped IDs and boolean frame.root flags.",
     authority:
-      "DESIGN.md:128-141, 253-261; src/client/index.ts:budgetFor; Decision by Mike Cann (GitHub mikecann), 2026-12-10 (fix everything real): a sweep keeps to its read budget by reading fewer rows, where it used to read past the budget and then delete only one",
+      "DESIGN.md, sections \"One step\" and \"Decided while building\" (per-step budget); src/client/index.ts:budgetFor; Decision by Mike Cann (GitHub mikecann), 2026-12-10 (fix everything real): a sweep keeps to its read budget by reading fewer rows, where it used to read past the budget and then delete only one",
     limits:
       "Assumes budget.ranges >= 1 + directRestrictRelations (a non-leaf range root always checks its restrict relations before deleting). Job-level error clearing on done is verified in example/convex/cascade.test.ts.",
   },
@@ -2792,7 +2802,7 @@ oracleProperty({
     statement:
       "For every lock-free delete and every byte budget of at least 1, once the rows a step's queries have returned add up to the budget, no query returns that step another row; everything a step reads beyond re-checking its saved rows, counted as Convex counts it (each row a query returns, each read by id, and the row every patch or delete reads first), stays within the budget plus three reads of one row; a sweep of a table nothing points at deletes every row it reads, so no row is read by two steps; and the delete still finishes with the same final database as with an unlimited budget.",
     authority:
-      "README.md:5 (a parent of any size); DESIGN.md:128-129 (about 4 MiB read per step); Decision by Mike Cann (GitHub mikecann), 2026-12-10: large documents must not make a parent impossible to delete",
+      "README.md, opening paragraph (a parent of any size); DESIGN.md, section \"One step\" (about 4 MiB read per step); Decision by Mike Cann (GitHub mikecann), 2026-12-10: large documents must not make a parent impossible to delete",
     limits:
       "Rows already on the path of a cycle are read past whatever the budget, so the bounds are checked on graphs without folder cycles. Re-checking the rows a step had saved is outside the budget: it costs one read of each, every step. The read and range budgets are set high here, so only bytes cut a step short.",
   },

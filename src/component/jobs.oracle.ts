@@ -42,7 +42,7 @@
  * cleared on `done`,
  * `blocked`, `canceled`, and `retry`, and an external Workpool `canceled`
  * callback on a running job transitions it to `failed` so `retry` can recover
- * it (DESIGN.md:127-210; Decision by Mike Cann, GitHub mikecann, 2026-12-09:
+ * it (DESIGN.md, "One step" and "Hard cases"; Decision by Mike Cann, GitHub mikecann, 2026-12-09:
  * clear stale errors on blocked/canceled and transition Workpool-canceled steps
  * to retryable failed). For every sequence of step outcomes and commits, failed
  * steps shrink `batchSize` by `max(1, floor(batchSize / 4))` with capped
@@ -51,14 +51,15 @@
  * `batchSize` by `min(DEFAULT_BATCH_SIZE, ceil(batchSize * 1.5))` and clear
  * `failures`/`error`, steady-state steps avoid no-op patches on the `jobs` doc,
  * and 3 consecutive no-progress commits (no writes, pops, or fresh frame
- * pushes) mark the job `failed` (DESIGN.md:174-206). For every set of jobs,
+ * pushes) mark the job `failed` (DESIGN.md, "Hard cases"). For every set of jobs,
  * `commit` accumulates `deleted`/`nulled`/`byTable`/`steps` monotonically,
  * `list`/`listPage` accurately filter by `table`/`state`, clamp limits and
  * return the latest started job first whatever the filter, and
  * `cleanup`/`cleanupScheduled` prune only finished jobs older than
  * `olderThanMs` along with their `frames` and `progress` without touching
  * active or newer jobs, deleting between 1 and 1000 rows a batch whatever
- * `maxDeletes` asks for (DESIGN.md:207-225; the same 2026-12-10 decision).
+ * `maxDeletes` asks for (DESIGN.md, "Decided while building"; the same
+ * 2026-12-10 decision).
  *
  * The model maintains an independent pure state machine for jobs, stacks,
  * progress counters, enqueued Workpool calls, reactive `jobs` patches, and
@@ -879,7 +880,7 @@ oracleProperty({
     statement:
       "For every sequence of job lifecycle operations, state transitions obey transitions, cancel and retry increment gen so stale load/commit/onStepComplete calls are ignored or rejected, hasRow says whether a row is saved in that job's own stack, start joins any active (running|blocked|failed) job for the same dedupKey without dropping the caller's work (its frames are queued under the job's stack, to run after what the job already has, except a range already queued, whatever type its bounds are; and its counts are added to the job's progress), error is cleared on done/blocked/canceled/retry, and a Workpool canceled callback on a running job transitions it to retryable failed.",
     authority:
-      "DESIGN.md:127-210; Decision by Mike Cann (GitHub mikecann), 2026-12-09: clear stale errors on blocked/canceled and transition Workpool-canceled steps to retryable failed; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here findings 2 and 5 (a joining caller's queued work and a sweep with other bounds must not be dropped)",
+      "DESIGN.md, sections \"One step\" and \"Hard cases\"; Decision by Mike Cann (GitHub mikecann), 2026-12-09: clear stale errors on blocked/canceled and transition Workpool-canceled steps to retryable failed; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here findings 2 and 5 (a joining caller's queued work and a sweep with other bounds must not be dropped)",
     limits: "Workpool enqueue is observed at the ctx.runMutation boundary.",
   },
   histories: {
@@ -1578,7 +1579,7 @@ oracleProperty({
   law: {
     statement:
       "For every sequence of step failures, successes, retries, and commits, failures shrink batchSize via max(1, floor(batchSize / 4)) with backoff 1000 * 2 ** min(failures - 1, 4) and only mark failed once failures >= MAX_FAILURES and batchSize <= 1, successes grow batchSize via min(DEFAULT_BATCH_SIZE, ceil(batchSize * 1.5)) and clear failures/error without patching steady-state jobs, retry resets batchSize/failures/noProgress/error/finishedAt, and 3 consecutive no-progress commits (ignoring duplicate rowKey pushes) mark the job failed.",
-    authority: "DESIGN.md:174-206",
+    authority: "DESIGN.md, sections \"One step\" and \"Hard cases\"",
     limits: "Single job starting at DEFAULT_BATCH_SIZE (256).",
   },
   histories: {
@@ -2044,7 +2045,7 @@ oracleProperty({
     statement:
       "For every set of jobs across tables and states, commit accumulates deleted/nulled/byTable/steps monotonically, list and listPage filter accurately by table and state with clamped limits and return the latest started job first whatever the filter, and cleanup/cleanupScheduled remove only finished (done/canceled) jobs older than olderThanMs (plus their frames and progress) while preserving active and newer jobs, deleting between 1 and 1000 rows a batch whatever maxDeletes asks for.",
     authority:
-      "DESIGN.md:207-225; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here findings 34 (list by state alone is newest first, as documented) and 35 (cleanup with maxDeletes below 1 must still make progress)",
+      "DESIGN.md, section \"Decided while building\" (no-progress guard and cleanup cron); Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here findings 34 (list by state alone is newest first, as documented) and 35 (cleanup with maxDeletes below 1 must still make progress)",
     limits: "Scheduled cleanup uses default batch size 256.",
   },
   histories: {
