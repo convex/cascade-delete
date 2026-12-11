@@ -27,45 +27,85 @@ export type RuleSpec<A extends OnDelete = OnDelete> =
 
 type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never;
 
-/** The table a field's `v.id` points at, if it's a single, non-system table. */
-type IdTarget<V> =
-  NonNullable<V> extends GenericId<infer N>
-    ? IsUnion<N> extends true
-      ? never
-      : N extends `_${string}`
-        ? never
-        : N
-    : never;
-
-type IdFields<Doc> = {
-  [K in keyof Doc]-?: K extends "_id"
-    ? never
-    : [IdTarget<Doc[K]>] extends [never]
-      ? never
-      : K;
-}[keyof Doc];
-
-type Nullable<V> = null extends V ? true : undefined extends V ? true : false;
-
-type TablesWithIds<DM extends GenericDataModel> = {
-  [T in TableNamesInDataModel<DM>]: [IdFields<DocumentByName<DM, T>>] extends [never]
-    ? never
-    : T;
-}[TableNamesInDataModel<DM>];
+type IsAny<T> = 0 extends 1 & T ? true : false;
 
 /**
- * One rule for every `v.id` field in the schema. Leaving one out is a type
- * error, so a port can't forget an ON DELETE. `setNull` is only allowed on
- * fields that can be null or missing.
+ * `true` when a value of this type can hold an app table's id, at any depth.
+ * `any` (from `v.any()`) hides what it holds, so it counts as holding none.
  */
-export type CascadeRules<DM extends GenericDataModel> = {
-  [T in TablesWithIds<DM>]: {
-    [F in IdFields<DocumentByName<DM, T>>]: Nullable<
-      DocumentByName<DM, T>[F]
-    > extends true
+type HoldsAppId<V> =
+  IsAny<V> extends true
+    ? false
+    : V extends GenericId<infer N>
+      ? N extends `_${string}`
+        ? false
+        : true
+      : V extends ArrayBuffer
+        ? false
+        : V extends ReadonlyArray<infer E>
+          ? HoldsAppId<E>
+          : V extends object
+            ? HoldsAppId<keyof V> | { [K in keyof V]-?: HoldsAppId<V[K]> }[keyof V]
+            : false;
+
+/**
+ * The rule a field is owed: `"one"` table's id (alone or with null) takes any
+ * action, ids held any `"other"` way take only `"noAction"`, and a field that
+ * holds no app table's id takes `"none"`. `resolvePlan` decides the same.
+ */
+type RuleKind<V> = true extends HoldsAppId<V>
+  ? [Exclude<V, null | undefined>] extends [GenericId<infer N>]
+    ? IsUnion<N> extends true
+      ? "other"
+      : "one"
+    : "other"
+  : "none";
+
+/** A table's field names. A table defined as a union of objects has the fields of every member. */
+type FieldsOf<Doc> = Doc extends unknown ? Exclude<keyof Doc, "_id" | "_creationTime"> : never;
+
+/** What a field can hold: across the members of a union table, everything any of them lets it hold. */
+type ValueOf<Doc, F> = Doc extends unknown ? (F extends keyof Doc ? Doc[F] : never) : never;
+
+/** `true` for each union-table member whose id field can't take `X` (null, or missing). */
+type Refuses<Doc, F, X> = Doc extends unknown
+  ? F extends keyof Doc
+    ? true extends HoldsAppId<Doc[F]>
+      ? X extends Doc[F]
+        ? never
+        : true
+      : never
+    : never
+  : never;
+
+/** setNull clears every row one way: null where every member takes null, else missing where every member is optional. */
+type CanClear<Doc, F> = [Refuses<Doc, F, null>] extends [never]
+  ? true
+  : [Refuses<Doc, F, undefined>] extends [never]
+    ? true
+    : false;
+
+type TableRules<Doc> = {
+  [F in FieldsOf<Doc> as RuleKind<ValueOf<Doc, F>> extends "none" ? never : F]: RuleKind<
+    ValueOf<Doc, F>
+  > extends "other"
+    ? RuleSpec<"noAction">
+    : CanClear<Doc, F> extends true
       ? RuleSpec
       : RuleSpec<Exclude<OnDelete, "setNull">>;
-  };
+};
+
+/**
+ * One rule for every field that holds an app table's id. Leaving one out is a
+ * type error, so a port can't forget an ON DELETE. `setNull` is only allowed
+ * on fields that can be null or missing. A field that holds ids the component
+ * can't find by index (an array of ids, a union of different tables or types,
+ * ids nested in an object or record) only takes `"noAction"`.
+ */
+export type CascadeRules<DM extends GenericDataModel> = {
+  [T in TableNamesInDataModel<DM> as [keyof TableRules<DocumentByName<DM, T>>] extends [never]
+    ? never
+    : T]: TableRules<DocumentByName<DM, T>>;
 };
 
 export type DataModelOf<S> =
@@ -93,7 +133,7 @@ export type Plan = {
 
 type FieldInfo =
   | { kind: "id"; table: string; clear: "null" | "unset" | null }
-  | { kind: "unsupported"; why: string }
+  | { kind: "noActionOnly"; tables: string[]; why: string }
   | null;
 
 function flattenUnion(members: any[]): any[] {
@@ -105,34 +145,69 @@ function flattenUnion(members: any[]): any[] {
   return out;
 }
 
-function fieldInfo(validator: any): FieldInfo {
-  const optional = validator.isOptional === "optional";
-  if (validator.kind === "id") {
-    return { kind: "id", table: validator.tableName, clear: optional ? "unset" : null };
-  }
-  if (validator.kind === "union") {
-    const members = flattenUnion(validator.members);
-    const ids = members.filter((m) => m.kind === "id");
-    if (ids.length === 0) return null;
-    const tables = new Set(ids.map((m) => m.tableName));
-    const others = members.filter((m) => m.kind !== "id");
-    if (tables.size > 1 || others.some((m) => m.kind !== "null")) {
-      return { kind: "unsupported", why: "it's a union of different types" };
+const isAppTable = (table: string) => !table.startsWith("_");
+
+/**
+ * The tables of every id a validator lets a value hold, at any depth.
+ * `v.any()` hides what it holds, and so does a union with a `v.any()` member:
+ * TypeScript sees `any` there too, so the rule type and this agree.
+ */
+function listHeldTables(validator: any): string[] {
+  switch (validator.kind) {
+    case "id":
+      return [validator.tableName];
+    case "union": {
+      const members = flattenUnion(validator.members);
+      return members.some((m) => m.kind === "any") ? [] : members.flatMap(listHeldTables);
     }
-    const hasNull = others.length > 0;
+    case "array":
+      return listHeldTables(validator.element);
+    case "record":
+      return [...listHeldTables(validator.key), ...listHeldTables(validator.value)];
+    case "object":
+      return Object.values(validator.fields).flatMap(listHeldTables);
+    default:
+      return [];
+  }
+}
+
+const holdsAppId = (validator: any) => listHeldTables(validator).some(isAppTable);
+
+/**
+ * The rule one field is owed, from its validator in each member of its table
+ * that has it (one for `defineTable({...})`, several for a union of objects).
+ */
+function fieldInfo(validators: any[]): FieldInfo {
+  const members = validators.map((validator) => ({
+    validator,
+    parts: flattenUnion([validator]),
+  }));
+  const parts = members.flatMap((m) => m.parts);
+  if (parts.some((p) => p.kind === "any")) return null;
+  const tables = [...new Set(parts.flatMap(listHeldTables))];
+  if (!tables.some(isAppTable)) return null;
+  if (tables.length === 1 && parts.every((p) => p.kind === "id" || p.kind === "null")) {
+    const holders = members.filter((m) => m.parts.some((p) => p.kind === "id"));
     return {
       kind: "id",
-      table: ids[0].tableName,
-      clear: hasNull ? "null" : optional ? "unset" : null,
+      table: tables[0],
+      clear: holders.every((m) => m.parts.some((p) => p.kind === "null"))
+        ? "null"
+        : holders.every((m) => m.validator.isOptional === "optional")
+          ? "unset"
+          : null,
     };
   }
-  if (validator.kind === "array" && validator.element.kind === "id") {
-    return {
-      kind: "unsupported",
-      why: "it's an array of ids, and Convex can't index arrays. Use a join table with one v.id field per side instead",
-    };
-  }
-  return null;
+  const holders = validators.filter(holdsAppId);
+  return {
+    kind: "noActionOnly",
+    tables: tables.filter(isAppTable),
+    why: holders.every((h) => h.kind === "array" && h.element.kind === "id")
+      ? "it's an array of ids, and Convex can't index arrays"
+      : holders.some((h) => flattenUnion([h]).some((p) => p.kind !== "id" && holdsAppId(p)))
+        ? "its ids are nested inside an object, array or record, where no index can find them"
+        : "it's a union of different types, so no single table's delete owns it",
+  };
 }
 
 const ORDER = { restrict: 0, setNull: 1, cascade: 2 } as const;
@@ -150,33 +225,38 @@ export function resolvePlan(
   const problems: string[] = [];
 
   for (const [table, def] of Object.entries(schema.tables) as [string, any][]) {
-    const fields: Record<string, any> =
-      def.validator.kind === "object" ? def.validator.fields : {};
+    // A table's rows are one object, or a union of objects: a field's
+    // validators are the ones each member gives it. Rows that are `v.any()`
+    // are opaque. Rows with no named fields (`v.record`) have nothing to hang
+    // a rule on, so they can't hold ids.
+    const members = flattenUnion([def.validator]);
+    const fields = new Map<string, any[]>();
+    if (members.every((m) => m.kind === "object")) {
+      for (const member of members) {
+        for (const [field, validator] of Object.entries(member.fields)) {
+          fields.set(field, [...(fields.get(field) ?? []), validator]);
+        }
+      }
+    } else if (holdsAppId(def.validator)) {
+      problems.push(
+        `"${table}" holds ids, but its rows aren't all objects with named fields (it's defined with v.record, alone or in a union), so there's no field to put an ON DELETE rule on. Define it with defineTable({ ... }) or a v.union of v.object(...)s.`,
+      );
+    }
     const tableRules = (Object.hasOwn(rules, table) ? rules[table] : undefined) ?? {};
-    for (const [field, validator] of Object.entries(fields)) {
-      const info = fieldInfo(validator);
+    for (const [field, validators] of fields) {
+      const info = fieldInfo(validators);
       const spec = Object.hasOwn(tableRules, field) ? tableRules[field] : undefined;
-      if (info === null || (info.kind === "id" && info.table.startsWith("_"))) {
+      if (info === null) {
         if (spec !== undefined) {
           problems.push(`${table}.${field} isn't a v.id field of an app table, so remove its rule.`);
         }
         continue;
       }
-      if (info.kind === "unsupported") {
-        if (spec !== undefined) {
-          problems.push(`${table}.${field} can't have an ON DELETE rule: ${info.why}.`);
-        }
-        continue;
-      }
-      if (!Object.hasOwn(schema.tables, info.table)) {
+      const targets = info.kind === "id" ? [info.table] : info.tables;
+      const missing = targets.find((target) => !Object.hasOwn(schema.tables, target));
+      if (missing !== undefined) {
         problems.push(
-          `${table}.${field} references v.id("${info.table}"), but "${info.table}" isn't a table in the schema.`,
-        );
-        continue;
-      }
-      if (spec === undefined) {
-        problems.push(
-          `${table}.${field} (v.id("${info.table}")) has no ON DELETE rule. Add ${table}: { ${field}: "cascade" | "setNull" | "restrict" | "noAction" } to defineCascade.`,
+          `${table}.${field} references v.id("${missing}"), but "${missing}" isn't a table in the schema.`,
         );
         continue;
       }
@@ -186,6 +266,25 @@ export function resolvePlan(
           : spec && typeof spec === "object"
             ? spec
             : { action: spec };
+      if (info.kind === "noActionOnly") {
+        const ids = info.tables.map((t) => `"${t}"`).join(" and ");
+        if (spec === undefined) {
+          problems.push(
+            `${table}.${field} holds ${ids} ids but has no ON DELETE rule, and the only rule it can have is "noAction": ${info.why}, so nothing can find or clear those ids when their row is deleted. Add ${table}: { ${field}: "noAction" } to defineCascade to say you'll clean them up yourself, or use a join table with one v.id field per side.`,
+          );
+        } else if (s.action !== "noAction") {
+          problems.push(
+            `${table}.${field} can only be "noAction": ${info.why}. Use a join table with one v.id field per side to cascade, setNull or restrict instead.`,
+          );
+        }
+        continue;
+      }
+      if (spec === undefined) {
+        problems.push(
+          `${table}.${field} (v.id("${info.table}")) has no ON DELETE rule. Add ${table}: { ${field}: "cascade" | "setNull" | "restrict" | "noAction" } to defineCascade.`,
+        );
+        continue;
+      }
       if (s.action === "noAction") continue;
       if (typeof s.action !== "string" || !Object.hasOwn(ORDER, s.action)) {
         problems.push(
@@ -196,7 +295,7 @@ export function resolvePlan(
       const action = s.action as Exclude<OnDelete, "noAction">;
       if (action === "setNull" && info.clear === null) {
         problems.push(
-          `${table}.${field} uses setNull, but the field can't be null or missing. Make it v.optional(v.id("${info.table}")) or v.union(v.id("${info.table}"), v.null()), or pick another action.`,
+          `${table}.${field} uses setNull, but the field can't be null or missing${members.length > 1 ? " the same way in every member of the union that has it" : ""}. Make it v.optional(v.id("${info.table}")) or v.union(v.id("${info.table}"), v.null()), or pick another action.`,
         );
         continue;
       }
@@ -234,7 +333,7 @@ export function resolvePlan(
       });
     }
     for (const field of Object.keys(tableRules)) {
-      if (!Object.hasOwn(fields, field)) {
+      if (!fields.has(field)) {
         problems.push(`${table}.${field} has a rule but isn't a field of ${table}.`);
       }
     }

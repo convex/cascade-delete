@@ -1,4 +1,5 @@
 import type { GenericDataModel, GenericDatabaseWriter } from "convex/server";
+import { ConvexError } from "convex/values";
 import type { Plan, Relation } from "./rules.js";
 
 /**
@@ -18,7 +19,15 @@ const guardedMeta = new WeakMap<
  * when `triggers.wrapDB` wraps outside `cascade.wrapDB`.
  */
 const CASCADE_AUTHORIZE = Symbol.for("@convex-dev/cascade-delete/authorizeDelete");
-const DIRECT_DELETE_ERROR = Symbol.for("@convex-dev/cascade-delete/directDeleteError");
+/**
+ * Where `cascade.step` listens, for the length of one synchronous
+ * `db.normalizeId` call, for the guards beneath a `db` whose wrapper passed on
+ * only `{ db }` and so dropped `CASCADE_AUTHORIZE`. On `globalThis` so two
+ * copies of this module agree.
+ */
+const STEP_LISTENING = Symbol.for("@convex-dev/cascade-delete/stepListening");
+const CONVEX_ERROR = Symbol.for("ConvexError");
+const DIRECT_DELETE = "directDelete";
 
 type AuthorizeDelete = (
   table: string,
@@ -26,43 +35,56 @@ type AuthorizeDelete = (
   fn: () => Promise<void>,
 ) => Promise<void>;
 
+const realm = globalThis as { [STEP_LISTENING]?: AuthorizeDelete[] };
+
 export type ProtectedRelationSummary = {
   child: string;
   field: string;
   action: Relation["action"];
 };
 
+type DirectDeleteData = {
+  kind: typeof DIRECT_DELETE;
+  table: string;
+  relations: ProtectedRelationSummary[];
+};
+
 /**
- * Thrown when app code (or a trigger handler) calls `ctx.db.delete(...)`
- * directly on a table that has active ON DELETE rules (`cascade`, `setNull`,
- * or `restrict`).
+ * Thrown when app code (or a trigger handler) deletes a row directly, with
+ * `ctx.db.delete(...)` or `ctx.db.table(...).delete(...)`, in a table that has
+ * active ON DELETE rules (`cascade`, `setNull`, or `restrict`).
+ *
+ * A `ConvexError`, so its `table` and `relations` survive `ctx.runMutation`
+ * and reach the client; check for it with `isDirectDeleteError`.
  */
-export class DirectDeleteError extends Error {
-  readonly [DIRECT_DELETE_ERROR] = true;
+export class DirectDeleteError extends ConvexError<DirectDeleteData> {
   readonly table: string;
   readonly relations: ReadonlyArray<ProtectedRelationSummary>;
 
   constructor(table: string, relations: ReadonlyArray<Relation>) {
-    const summary = relations.map((r) => `${r.child}.${r.field}: ${r.action}`).join(", ");
-    super(
-      `Cannot call ctx.db.delete() directly on "${table}" because it has ON DELETE rules (${summary}). Use cascade.delete(ctx, "${table}", id) instead.`,
-    );
+    const summary = relations.map(({ child, field, action }) => ({ child, field, action }));
+    super({ kind: DIRECT_DELETE, table, relations: summary });
     this.name = "DirectDeleteError";
+    this.message = `Cannot call ctx.db.delete() directly on "${table}" because it has ON DELETE rules (${summary
+      .map((r) => `${r.child}.${r.field}: ${r.action}`)
+      .join(", ")}). Use cascade.delete(ctx, "${table}", id) instead.`;
     this.table = table;
-    this.relations = relations.map((r) => ({
-      child: r.child,
-      field: r.field,
-      action: r.action,
-    }));
+    this.relations = summary;
   }
 }
 
-/** True if `e` was thrown by `cascade.wrapDB` blocking a direct `ctx.db.delete()`. */
+/**
+ * True if `e` was thrown by `cascade.wrapDB` blocking a direct delete: in the
+ * mutation that made it, in a caller of `ctx.runMutation`, or on the client.
+ * Past the first of those Convex hands over a plain `ConvexError`, so this
+ * also puts `table` and `relations` back on it.
+ */
 export function isDirectDeleteError(e: unknown): e is DirectDeleteError {
-  return (
-    e instanceof DirectDeleteError ||
-    (typeof e === "object" && e !== null && (e as any)[DIRECT_DELETE_ERROR] === true)
-  );
+  if (typeof e !== "object" || e === null || !(CONVEX_ERROR in e)) return false;
+  const data = (e as { data?: Partial<DirectDeleteData> | null }).data;
+  if (typeof data !== "object" || data === null || data.kind !== DIRECT_DELETE) return false;
+  if (!("table" in e)) Object.assign(e, { table: data.table, relations: data.relations });
+  return true;
 }
 
 function findProtectedTable(
@@ -77,8 +99,28 @@ function findProtectedTable(
 }
 
 /**
- * Wraps `ctx.db` so direct `ctx.db.delete(...)` calls on any table with active
- * ON DELETE rules throw a `DirectDeleteError` pointing to `cascade.delete(...)`.
+ * A view of `target` with `overrides` in place of its own properties, whether
+ * they are read directly or copied from a property descriptor.
+ */
+function override<T extends object>(target: T, overrides: Record<string, unknown>): T {
+  const read = (prop: string | symbol) => {
+    if (Object.hasOwn(overrides, prop)) return overrides[prop as string];
+    const value = Reflect.get(target, prop, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
+  return new Proxy(target, {
+    get: (_target, prop) => read(prop),
+    getOwnPropertyDescriptor(_target, prop) {
+      const own = Reflect.getOwnPropertyDescriptor(target, prop);
+      return own && "value" in own ? { ...own, value: read(prop) } : own;
+    },
+  });
+}
+
+/**
+ * Wraps `ctx.db` so deleting a row directly, with `ctx.db.delete(...)` or
+ * `ctx.db.table(...).delete(...)`, in any table with active ON DELETE rules
+ * throws a `DirectDeleteError` pointing to `cascade.delete(...)`.
  *
  * Leaf tables (and tables referenced only via `"noAction"`) still allow normal
  * `ctx.db.delete(...)`.
@@ -129,38 +171,38 @@ export function wrapDBWithGuard<
     ? (table, id, fn) => authorizeSelf(table, id, () => innerAuthorize(table, id, fn))
     : authorizeSelf;
 
-  const guardedDelete: GenericDatabaseWriter<any>["delete"] = (async (
-    ...args: any[]
-  ) => {
-    const [arg0, arg1] = args;
-    const table =
-      arg1 !== undefined
-        ? typeof arg0 === "string"
-          ? arg0
-          : undefined
-        : typeof arg0 === "string"
-          ? findProtectedTable(base, plan, arg0)
-          : undefined;
-    const id = arg1 !== undefined ? arg1 : arg0;
+  /** Throws unless `table` is unprotected or this is the step's own delete, which empties the slot. */
+  const checkDelete = (table: unknown, id: unknown) => {
+    const rels = plan.into.get(table as string);
+    if (!rels || rels.length === 0) return;
+    if (activeKey !== `${table}\0${String(id)}`) throw new DirectDeleteError(table as string, rels);
+    activeKey = null;
+  };
 
-    const rels = table !== undefined ? plan.into.get(table) : undefined;
-    if (rels && rels.length > 0) {
-      const key = `${table}\0${String(id)}`;
-      if (activeKey === key) {
-        activeKey = null;
-      } else {
-        throw new DirectDeleteError(table!, rels);
-      }
-    }
-    await (base.delete as any)(...args);
-  }) as GenericDatabaseWriter<any>["delete"];
-
-  const guardedDb = new Proxy(base, {
-    get(target, prop) {
-      if (prop === "delete") return guardedDelete;
-      const value = Reflect.get(target, prop, target);
-      return typeof value === "function" ? value.bind(target) : value;
+  const guardedDb = override(base, {
+    delete: async (...args: any[]) => {
+      const [arg0, arg1] = args;
+      if (arg1 !== undefined) checkDelete(arg0, arg1);
+      else if (typeof arg0 === "string") checkDelete(findProtectedTable(base, plan, arg0), arg0);
+      await (base.delete as any)(...args);
     },
+    // A step that found no authorization on its ctx is listening: answer it.
+    normalizeId: (...args: any[]) => {
+      realm[STEP_LISTENING]?.push(authorizeSelf);
+      return (base.normalizeId as any)(...args);
+    },
+    // `db.table(name)` writes straight to the table, so its delete is guarded too.
+    ...(typeof (base as any).table === "function" && {
+      table: (name: unknown) => {
+        const tableWriter = (base as any).table(name);
+        return override(tableWriter, {
+          delete: async (id: unknown) => {
+            checkDelete(name, id);
+            await tableWriter.delete(id);
+          },
+        });
+      },
+    }),
   });
   guardedMeta.set(guardedDb, { base, plan, innerAuthorize });
 
@@ -172,11 +214,34 @@ export function wrapDBWithGuard<
 }
 
 /**
+ * The guards beneath `db`, outermost first. Each one answers the single
+ * `normalizeId` call made here; nothing else can, because the call is
+ * synchronous and the step stops listening before it returns.
+ */
+function listGuardsBeneath(
+  db: GenericDatabaseWriter<any>,
+  table: string,
+  id: string,
+): AuthorizeDelete[] {
+  const guards: AuthorizeDelete[] = (realm[STEP_LISTENING] = []);
+  try {
+    db.normalizeId(table, id);
+  } catch {
+    // A wrapper that can't answer `normalizeId` hides whatever it wraps.
+  } finally {
+    realm[STEP_LISTENING] = undefined;
+  }
+  return guards;
+}
+
+/**
  * Returns the `db` writer for `cascade.step`:
  * - If `triggers.wrapDB` (or any custom Proxy/class wrapper) wraps outside
  *   `cascade.wrapDB` (recommended), authorizes each single `(table, id)`
  *   delete made by `cascade.step` while keeping outer wrappers active and
- *   keeping trigger handlers guarded.
+ *   keeping trigger handlers guarded. That works whether the wrapper passed on
+ *   the whole `ctx` or only `{ db }`; in the second case the guards are found
+ *   through `db.normalizeId`, which the wrapper has to forward.
  * - If `cascade.wrapDB` wraps outside `triggers.wrapDB` (or alone), unwraps
  *   the outer guard (while preserving any inner authorization if sandwiched)
  *   so triggers still run.
@@ -184,27 +249,33 @@ export function wrapDBWithGuard<
 export function stepDBFor<DM extends GenericDataModel>(ctx: {
   db: GenericDatabaseWriter<DM>;
 }): GenericDatabaseWriter<DM> {
-  const db = ctx.db;
   // eslint-disable-next-line @convex-dev/explicit-table-ids -- WeakMap.get, not ctx.db.get
-  const meta = guardedMeta.get(db);
-  const targetDb = (meta ? meta.base : db) as GenericDatabaseWriter<DM>;
-  const authorize = meta
+  const meta = guardedMeta.get(ctx.db);
+  const db = (meta ? meta.base : ctx.db) as GenericDatabaseWriter<DM>;
+  const onCtx = meta
     ? meta.innerAuthorize
     : ((ctx as any)[CASCADE_AUTHORIZE] as AuthorizeDelete | undefined);
-  if (authorize) {
-    return new Proxy(targetDb, {
-      get(target, prop) {
-        if (prop === "delete") {
-          return async (...args: any[]) => {
-            await authorize(String(args[0]), String(args[1]), () =>
-              (target.delete as any)(...args),
-            );
-          };
+  let guards: AuthorizeDelete[] | undefined = onCtx && [onCtx];
+  return override(db, {
+    delete: async (...args: any[]) => {
+      const [table, id] = args;
+      if (!guards && typeof table === "string" && typeof id === "string") {
+        guards = listGuardsBeneath(db, table, id);
+      }
+      const authorized = (guards ?? []).reduceRight<() => Promise<void>>(
+        (run, authorize) => () => authorize(String(table), String(id), run),
+        () => (db.delete as any)(...args),
+      );
+      try {
+        await authorized();
+      } catch (e) {
+        if (guards?.length === 0 && isDirectDeleteError(e) && e.table === table) {
+          throw new Error(
+            `cascade.delete can't delete from "${table}": cascade.wrapDB guards this ctx.db, but a wrapper around it passed on only { db } and answers db.normalizeId itself, so the cascade step can't reach the guard and the guard refused the step's own delete. Fix the wrapper: pass on the whole ctx that cascade.wrapDB returned, as in customCtx((ctx) => yourWrapper(cascade.wrapDB(ctx))), or have its normalizeId call the normalizeId of the db it wraps.`,
+          );
         }
-        const value = Reflect.get(target, prop, target);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-  }
-  return targetDb;
+        throw e;
+      }
+    },
+  });
 }
