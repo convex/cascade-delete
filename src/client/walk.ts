@@ -8,7 +8,9 @@ export type StackEntry = { frame: Frame; frameId?: string };
 /**
  * What one step may spend. `bytes` is the document data it may read: Convex
  * fails a transaction that reads more than 16 MiB, and no retry fixes that.
- * A row read to be written is counted twice, since it is read again first.
+ * Convex counts a row every time it is read, and a patch or delete reads its
+ * row too, so a row read to be written counts three times: the query, the
+ * re-read before the write, and the write.
  */
 export type Budget = { writes: number; reads: number; ranges: number; bytes: number };
 
@@ -129,11 +131,12 @@ export async function walk(
    * Rows to write to, up to `want` of them and no more than the read and byte
    * budgets have room for, so big rows end a step early instead of failing
    * it. Every row returned is written by this step, so none is read by two
-   * steps. Each is paid for twice up front: `current` reads it again.
+   * steps. Each is paid for three times up front: this read, the one in
+   * `current`, and the one Convex does to patch or delete it.
    */
   const take = (q: any, want: number) => {
     const limit = Math.min(want, Math.max(1, budget.reads - reads));
-    return stream(q, 2, (docs) => docs.length >= limit || bytes >= budget.bytes);
+    return stream(q, 3, (docs) => docs.length >= limit || bytes >= budget.bytes);
   };
   /**
    * `doc` as it is now, if it still exists and still points at `via`. Rows
@@ -278,8 +281,10 @@ export async function walk(
     if (!f.root) {
       const doc = await db.get(f.table as any, f.id as any);
       reads++;
-      if (doc) bytes += getDocumentSize(doc);
-      if (doc && pointsAt(doc, f.via)) await deleted(f.table, f.id);
+      const mine = doc && pointsAt(doc, f.via);
+      // The delete reads the row once more.
+      if (doc) bytes += (mine ? 2 : 1) * getDocumentSize(doc);
+      if (mine) await deleted(f.table, f.id);
     }
     popTop();
   }

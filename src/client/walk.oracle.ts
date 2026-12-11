@@ -619,8 +619,9 @@ function createDriverDb(initial: DbSnapshot, options: DriverOptions = {}) {
   let byteBudget = UNLIMITED_BYTES;
   let rowsPastByteBudget = 0;
   let triggerDeletes = 0;
-  // Every byte a step has read, by query or by id, and every row any query
-  // has returned over the whole run.
+  // Every byte a step has read the way Convex counts them (a row a query
+  // returns, a read by id, and the row each patch or delete reads first), and
+  // every row any query has returned over the whole run.
   let stepBytes = 0;
   let queryRows = 0;
   const returned = <T extends Record<string, any>>(row: T): T => {
@@ -760,6 +761,8 @@ function createDriverDb(initial: DbSnapshot, options: DriverOptions = {}) {
     async patch(table: string, id: string, value: Record<string, any>) {
       const cur = store.get(table)?.get(id);
       if (!cur) throw new Error(`patch missing ${table}:${id}`);
+      // Convex reads the row to patch it, and counts that read.
+      stepBytes += getDocumentSize(cur);
       const next = { ...cur };
       for (const [k, val] of Object.entries(value)) {
         if (val === undefined) delete next[k];
@@ -772,6 +775,8 @@ function createDriverDb(initial: DbSnapshot, options: DriverOptions = {}) {
     async delete(table: string, id: string) {
       const cur = store.get(table)?.get(id);
       if (!cur) throw new Error(`delete missing ${table}:${id}`);
+      // Convex reads the row to delete it, and counts that read.
+      stepBytes += getDocumentSize(cur);
       store.get(table)!.delete(id);
       writeCount++;
       const isRoot = markingRoot;
@@ -894,7 +899,7 @@ type RunSummary = {
   concurrentlyDropped: number;
   /** Rows a query returned after the step's byte budget was already spent. */
   rowsPastByteBudget: number;
-  /** The most any step read, by query or by id, beyond re-checking the rows it had saved. */
+  /** The most any step read, as Convex counts it, beyond re-checking the rows it had saved. */
   maxWorkBytes: number;
   largestRowBytes: number;
   /** Rows returned by queries over the whole run. */
@@ -2785,7 +2790,7 @@ oracleProperty({
   owns: ["src/client/walk.ts"],
   law: {
     statement:
-      "For every lock-free delete and every byte budget of at least 1, once the rows a step's queries have returned add up to the budget, no query returns that step another row; everything a step reads beyond re-checking its saved rows, re-reads before writing included, stays within the budget plus two rows; a sweep of a table nothing points at deletes every row it reads, so no row is read by two steps; and the delete still finishes with the same final database as with an unlimited budget.",
+      "For every lock-free delete and every byte budget of at least 1, once the rows a step's queries have returned add up to the budget, no query returns that step another row; everything a step reads beyond re-checking its saved rows, counted as Convex counts it (each row a query returns, each read by id, and the row every patch or delete reads first), stays within the budget plus three reads of one row; a sweep of a table nothing points at deletes every row it reads, so no row is read by two steps; and the delete still finishes with the same final database as with an unlimited budget.",
     authority:
       "README.md:5 (a parent of any size); DESIGN.md:128-129 (about 4 MiB read per step); Decision by Mike Cann (GitHub mikecann), 2026-12-10: large documents must not make a parent impossible to delete",
     limits:
@@ -2794,7 +2799,7 @@ oracleProperty({
   histories: {
     arbitrary: fc.record({
       base: cleanHistoryArb,
-      budgetBytes: fc.integer({ min: 1, max: 700 }),
+      budgetBytes: fc.integer({ min: 1, max: 2000 }),
     }),
     states: ["byte-budget-ends-a-step-early"],
     runs: 60,
@@ -2832,6 +2837,23 @@ oracleProperty({
             budgetWrites: 32,
           }),
           budgetBytes: 600,
+        }),
+      },
+      {
+        name: "twelve-notes-under-one-folder-with-room-for-about-seven",
+        enters: ["byte-budget-ends-a-step-early"],
+        build: (): ByteHistory => ({
+          base: withBase({
+            notes: Array.from({ length: 12 }, (_, i) => ({
+              folderIdx: 0,
+              authorIdx: -1,
+              backupIdx: -1,
+              auditIdx: -1,
+              tag: i % 7,
+            })),
+            budgetWrites: 32,
+          }),
+          budgetBytes: 2000,
         }),
       },
       {
@@ -2903,7 +2925,7 @@ oracleProperty({
       rowsPastByteBudget: tight.rowsPastByteBudget,
       workBytesOverBound: Math.max(
         0,
-        tight.maxWorkBytes - (plan.budget.bytes + 2 * tight.largestRowBytes),
+        tight.maxWorkBytes - (plan.budget.bytes + 3 * tight.largestRowBytes),
       ),
       // In a sweep of notes, which nothing points at, every row a query
       // returns is deleted: more rows read than deleted means some were read twice.
@@ -2939,7 +2961,7 @@ oracleProperty({
             "L8-byte-budget",
             out.workBytesOverBound,
             0,
-            "a step read more than its byte budget plus two rows, beyond re-checking its saved rows",
+            "a step read more than its byte budget plus three reads of a row, beyond re-checking its saved rows",
           )
         : undefined) ??
       differs(

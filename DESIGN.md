@@ -136,10 +136,11 @@ the app's trigger-wrapped `ctx.db`.
    skipped and count toward the byte budget.
 3. Work the top frame while the budget lasts. The defaults are 128 writes,
    about 4 MiB read and about 2k range reads, and the write budget shrinks on
-   failure. Rows are read one at a time and their size is counted, twice
-   for a row about to be written since it is read again first, so a step stops
-   reading once it is past the byte budget (it can run over by two reads of
-   one document). A step never reads rows to write that it has no budget left
+   failure. Rows are read one at a time and their size is counted the
+   way Convex counts it: once per read, and a patch or delete reads its row
+   too. So a row about to be written counts three times (the query, the
+   re-read before the write, the write), and a step stops reading once it is
+   past the byte budget (it can run over by three reads of one document). A step never reads rows to write that it has no budget left
    to write, so no row is read by two steps. For each relation pointing at the frame's table:
    - `restrict`: read up to two rows. A hit that isn't the row itself stops the
      job as blocked.
@@ -254,7 +255,9 @@ every level and a blocked job leaves children pointing at nothing).
    `noAction` a deliberate choice) are the guard; watch what agents actually
    write.
 2. **Budget blindness.** A step counts the bytes of the documents it reads
-   itself, but it can't measure a trigger's reads or writes, so pacing still
+   itself, but it can't measure a trigger's reads or writes (convex-helpers
+   Triggers reads the row once more for a delete and twice for a patch, which
+   the 4 MiB budget leaves room for), so pacing still
    relies on Workpool catching failures and shrinking the batch size. Heavy triggers will waste a few failed steps before the size
    settles.
 3. **Raw `ctx.db.delete` still skips everything.** Until the v0.2 guard or lint

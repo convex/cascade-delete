@@ -46,11 +46,15 @@ export { DirectDeleteError, isDirectDeleteError, type ProtectedRelationSummary }
 
 /**
  * Document data one step may read. Convex fails a transaction at 16 MiB, and
- * the first step shares that with whatever the caller's mutation has read. A
- * row about to be written counts twice, because it is read again just before
- * the write. A step stops at the first row that takes it past this, so it can
- * run over by two reads of one document (2 MiB at most). Re-checking the rows
- * saved by earlier steps is never skipped, and comes out of the same budget.
+ * the first step shares that with whatever the caller's mutation has read.
+ * Convex counts a document each time it is read, and patching or deleting one
+ * reads it too, so a row about to be written counts three times: the query,
+ * the re-read just before the write, and the write. A step stops at the first
+ * row that takes it past this, so it can run over by three reads of one
+ * document (3 MiB at most). Re-checking the rows saved by earlier steps is
+ * never skipped, and comes out of the same budget. What the app's triggers
+ * and wrappers read is not seen here: convex-helpers Triggers reads the row
+ * once more for a delete and twice for a patch.
  */
 const STEP_BYTES = 4 << 20;
 
