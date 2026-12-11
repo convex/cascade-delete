@@ -143,41 +143,48 @@ function isNullish(node: any): boolean {
 
 /**
  * Every value the variable `identifier` names is given, anywhere in the file: a
- * `let` can be assigned again after it is declared, so its initializer alone
- * says little. A parameter is followed too, and is never `complete`, since the
- * caller's value is out of sight. `null` and `undefined` are left out. Null
- * when the name is something else (an import, a destructured name).
+ * `let` can be assigned again after it is declared, and a `var` declared again,
+ * so one initializer alone says little. A parameter is followed too, and is
+ * never `complete`, since the caller's value is out of sight. `null` and
+ * `undefined` are left out. Null when no declaration of the name can be read
+ * (an import, a function, a destructured name).
  */
 function findAssignedValues(
   identifier: any,
   sourceCode: any,
 ): AssignedValues | null {
   const variable = findVariable(identifier, sourceCode);
-  const definition = variable?.defs?.length === 1 ? variable.defs[0] : null;
-  if (!definition) return null;
-  const name = definition.name;
-  const declarator =
-    definition.type === "Variable" && definition.node?.id === name
-      ? definition.node
-      : null;
+  const definitions: any[] = variable?.defs ?? [];
+  // `var name = value`, once or several times over.
+  const declarators = definitions
+    .filter((each) => each.type === "Variable" && each.node?.id === each.name)
+    .map((each) => each.node);
   // `name`, or `name = fallback`, straight in a function's parameter list.
-  const parameters: any[] =
-    definition.type === "Parameter" ? (definition.node?.params ?? []) : [];
-  const parameter = parameters.find(
-    (each) =>
-      each === name ||
-      (each.type === "AssignmentPattern" && each.left === name),
+  const parameters = definitions.flatMap((each) =>
+    each.type === "Parameter"
+      ? (each.node?.params ?? []).filter(
+          (parameter: any) =>
+            parameter === each.name ||
+            (parameter.type === "AssignmentPattern" &&
+              parameter.left === each.name),
+        )
+      : [],
   );
-  if (!declarator && !parameter) return null;
+  if (declarators.length === 0 && parameters.length === 0) return null;
 
-  const assigned: AssignedValues = { values: [], complete: !parameter };
+  const assigned: AssignedValues = {
+    values: [],
+    // A declaration of another kind (destructured, a function) gives it a value this cannot read.
+    complete:
+      parameters.length === 0 && declarators.length === definitions.length,
+  };
   for (const reference of variable.references ?? []) {
     if (!reference.isWrite?.()) continue;
     const target = reference.identifier;
     const parent = target?.parent;
     let value: any = null;
-    if (parent === declarator) value = declarator.init;
-    else if (parent === parameter) value = parameter.right;
+    if (declarators.includes(parent)) value = parent.init;
+    else if (parameters.includes(parent)) value = parent.right;
     else if (
       parent?.type === "AssignmentExpression" &&
       parent.operator === "=" &&
@@ -536,7 +543,14 @@ function findTargetTables(
 ): Set<string> | null {
   const { types } = sources;
   const [first, second] = call.arguments;
-  const nameArguments = receiver.tableArguments ?? (second ? [first] : null);
+  // A table writer's delete takes the id alone. With two arguments on a
+  // variable that is only sometimes a table writer, this is the database's
+  // delete(table, id): on a table writer the call would throw, not delete.
+  const scoped =
+    second && receiver.tableArguments?.includes(null)
+      ? null
+      : receiver.tableArguments;
+  const nameArguments = scoped ?? (second ? [first] : null);
   try {
     if (nameArguments) {
       const names = readNamedTables(nameArguments, sources);
@@ -546,7 +560,7 @@ function findTargetTables(
 
     const { checker, tsNodeMap } = types;
     const callNode = tsNodeMap.get(call);
-    const idArgument = receiver.tableArguments ? first : (second ?? first);
+    const idArgument = scoped ? first : (second ?? first);
     const idNames = readIdTableNames(
       findType(idArgument, types),
       callNode,
@@ -800,7 +814,8 @@ export const noDirectDelete = {
         } else if (discovery.status !== "ok" || !targets) {
           reportUnverifiable(
             node,
-            receiver.tableArguments?.includes(null)
+            node.arguments.length === 1 &&
+              receiver.tableArguments?.includes(null)
               ? 'the table writer is given more than one value, and not every one is a db.table("name") call'
               : types
                 ? "its table and id types do not narrow to specific tables"
