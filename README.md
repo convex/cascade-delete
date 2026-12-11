@@ -45,9 +45,9 @@ export const step = rules.step(internalMutation);
 export const cascade = rules.client(internal.cascade.step);
 ```
 
-- Every `v.id` field in your schema needs a rule. A missing one is a type
-  error, and a startup error that tells you what to add. Use `"noAction"` to
-  leave a reference alone.
+- Every field that holds an id of one of your tables needs a rule. A missing
+  one is a type error, and a startup error that tells you what to add. Use
+  `"noAction"` to leave a reference alone.
 - Each rule that acts needs an index starting with its field, such as
   `.index("by_workspaceId", ["workspaceId"])`. The startup error prints the
   line to add.
@@ -56,8 +56,17 @@ export const cascade = rules.client(internal.cascade.step);
 - Build `step` with the same `internalMutation` the rest of your app uses. If
   you use convex-helpers `Triggers`, that's the wrapped one, so aggregates and
   counts stay right for every document the cascade deletes.
-- Arrays of ids aren't supported, since Convex can't index arrays. Use a join
-  table.
+- A field that holds ids any other way than one `v.id` (an array of ids, a
+  union of different tables or types, ids nested in an object, array or
+  record) only takes `"noAction"`. Convex can't index into those, so the
+  component can't find or clear them: declare `"noAction"` and clean them up
+  yourself, or use a join table. A missing rule, or any other action, is a
+  type error and a startup error.
+- Tables defined with `defineTable(v.union(v.object(...), ...))` work the same
+  way: a field needs a rule if any member holds an id in it, and `setNull`
+  needs every member that has the id to take `null`, or every one of them to
+  be optional.
+- Ids inside `v.any()` can't be seen, so they get no rule and no error.
 
 ## Delete
 
@@ -120,9 +129,9 @@ the ESLint rule:
 ### Runtime guard (`cascade.wrapDB`)
 
 Wrap your custom `mutation` / `internalMutation` builders with `cascade.wrapDB`.
-Direct `ctx.db.delete(...)` calls on any table with active ON DELETE rules throw
-a `DirectDeleteError` pointing to `cascade.delete(...)`, while leaf tables still
-work normally.
+Direct `ctx.db.delete(...)` and `ctx.db.table(name).delete(id)` calls on any
+table with active ON DELETE rules throw a `DirectDeleteError` pointing to
+`cascade.delete(...)`, while leaf tables still work normally.
 
 ```ts
 // convex/functions.ts
@@ -149,6 +158,24 @@ export const internalMutation = customMutation(
 When using `convex-helpers` `Triggers`, keep `triggers` in its own
 `convex/triggers.ts` file so `cascade.ts` and `functions.ts` don't form an
 import cycle (see `example/convex/`).
+
+`cascade.delete` also works when a wrapper passes on only `db`, as the
+row-level-security pattern does:
+
+```ts
+customCtx((ctx) => ({ db: wrapDatabaseWriter(ctx, cascade.wrapDB(ctx).db, rules) }));
+```
+
+The cascade step finds the guard through `db.normalizeId`, which convex-helpers'
+wrappers pass down. A wrapper of your own that passes on only `db` has to do the
+same (or pass on the whole `ctx` that `cascade.wrapDB` returned); if it doesn't,
+`cascade.delete` throws an error that says so.
+
+`DirectDeleteError` is a `ConvexError`. `isDirectDeleteError(err)` recognizes it
+in the mutation that threw it, in a mutation that caught it from
+`ctx.runMutation` (or from `cascade.delete`, when a trigger made the direct
+delete), and on the client, and `err.table` and `err.relations` say what was
+protected.
 
 ### ESLint rule (`@convex-dev/cascade-delete/eslint`)
 

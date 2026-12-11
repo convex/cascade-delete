@@ -16,7 +16,7 @@ export default app;
 
 ## 2. Declare ON DELETE rules (`convex/cascade.ts`)
 
-Every `v.id(...)` field in `schema.ts` MUST have a rule (use `"noAction"` to opt out explicitly). Missing rules fail typecheck and module load.
+Every field in `schema.ts` that holds an id of an app table MUST have a rule (use `"noAction"` to opt out explicitly). Missing rules fail typecheck and module load. Tables defined with `defineTable(v.union(v.object(...), ...))` follow the same rules, field by field.
 
 Every rule except `"noAction"` requires an index on the child table whose **first field** is that foreign-key field (e.g. `.index("by_workspaceId", ["workspaceId"])`).
 
@@ -24,7 +24,7 @@ Every rule except `"noAction"` requires an index on the child table whose **firs
 - `"setNull"` — only on `v.optional(v.id(...))` (unsets field) or `v.union(v.id(...), v.null())` (patches to `null`).
 - `"restrict"` — block deletion if any child exists. If a `restrict` target can be reached underneath a `cascade`, you must opt in explicitly with `{ action: "restrict", allowPartialBlock: true }` because a large background cascade can stop in `state: "blocked"`.
 - `"noAction"` — leave references untouched (no index needed).
-- Arrays of IDs (`v.array(v.id(...))`) cannot be indexed in Convex; replace with a join table.
+- A field that holds ids any other way than one `v.id` (`v.array(v.id(...))`, a union of different tables or types, ids nested in an object, array or record) accepts ONLY `"noAction"`, and still needs it declared. Convex cannot index into those, so nothing finds or clears them: clean them up yourself, or replace the field with a join table.
 
 ### Setup WITHOUT `convex-helpers` `Triggers`
 
@@ -123,7 +123,8 @@ Import `mutation` and `internalMutation` from `./functions` everywhere else in `
 
 - Always delete protected parent tables with `await cascade.delete(ctx, "workspaces", id)`.
 - Leaf tables (and tables referenced only with `"noAction"`) can still use `ctx.db.delete(...)` normally.
-- `cascade.wrapDB` throws `DirectDeleteError` at runtime if code accidentally calls `ctx.db.delete(...)` on a protected parent table.
+- `cascade.wrapDB` throws `DirectDeleteError` at runtime if code accidentally calls `ctx.db.delete(...)` or `ctx.db.table(name).delete(id)` on a protected parent table. It is a `ConvexError`: `isDirectDeleteError(err)` is true in the mutation, after `ctx.runMutation`, and on the client.
+- If a wrapper passes on only `db` (e.g. row-level security: `customCtx((ctx) => ({ db: wrapDatabaseWriter(ctx, cascade.wrapDB(ctx).db, rules) }))`), `cascade.delete` still works as long as the wrapper's `db.normalizeId` calls the one it wraps (convex-helpers' wrappers do).
 - Also enable the ESLint rule in `eslint.config.js` to catch bypasses before runtime:
 
 ```js

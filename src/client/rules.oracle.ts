@@ -427,6 +427,8 @@ type ExpectedRelation = {
 type ExpectedProblem = {
   kind: string;
   fragments: string[];
+  /** What the problem's own line of the error says, and doesn't. */
+  line?: { anchor: string; has: string[]; lacks: string[] };
 };
 
 type ExpectedPlanResult =
@@ -674,6 +676,15 @@ function modelResolvePlan(plan: ResolvedRulesPlan): ExpectedPlanResult {
           `${table.name}.${f.name}`,
           "uses setNull",
         );
+        // In a union table the members may each be clearable, but not the
+        // same way, so the error has to say it's about every member. In an
+        // object table there are no members to talk about.
+        const isUnionTable = table.members.length > 1;
+        problems[problems.length - 1].line = {
+          anchor: `${table.name}.${f.name} uses setNull`,
+          has: isUnionTable ? ["every member"] : [],
+          lacks: isUnionTable ? [] : ["member"],
+        };
         continue;
       }
 
@@ -1606,7 +1617,7 @@ oracleProperty({
   owns: ["src/client/rules.ts"],
   law: {
     statement:
-      "For every setNull rule, resolvePlan accepts iff the field is optional (clear: 'unset') or accepts null via union (clear: 'null', taking precedence over optional); non-nullable fields throw. On a table defined as a union of objects, every member that holds the id must accept null (clear: 'null'), or else every one must be optional (clear: 'unset'); members that disagree throw.",
+      "For every setNull rule, resolvePlan accepts iff the field is optional (clear: 'unset') or accepts null via union (clear: 'null', taking precedence over optional); non-nullable fields throw. On a table defined as a union of objects, every member that holds the id must accept null (clear: 'null'), or else every one must be optional (clear: 'unset'); members that disagree throw, with an error that says every member has to clear the same way (an object table's error doesn't talk about members).",
     authority:
       "README.md 'Rules'; DESIGN.md 'Checks when the module loads'; Decision by Mike Cann (GitHub mikecann), 2026-12-10: union tables get the same validation as object tables, and a case that cannot be handled soundly is a startup error",
     limits:
@@ -1849,6 +1860,24 @@ oracleProperty({
     }
     if (expected.ok) {
       return differs("setNull", "L2-setnull-nullability", out.into, expected.into) ?? pass;
+    }
+    const lines = String(out.message ?? "").split("\n");
+    for (const prob of expected.problems) {
+      if (!prob.line) continue;
+      const { anchor, has, lacks } = prob.line;
+      const line = lines.find((l) => l.includes(anchor));
+      const wrong =
+        line === undefined
+          ? `no line says "${anchor}"`
+          : (has.find((frag) => !line.includes(frag)) ?? lacks.find((frag) => line.includes(frag)));
+      if (wrong !== undefined) {
+        return violation(
+          "setNull",
+          `the setNull error for ${prob.kind} is wrong about "${wrong}"`,
+          "L2-setnull-nullability",
+          { actual: line, expected: prob.line },
+        );
+      }
     }
     return pass;
   },

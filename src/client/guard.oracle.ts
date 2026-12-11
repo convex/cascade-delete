@@ -667,7 +667,7 @@ oracleProperty({
   owns: ["src/client/guard.ts"],
   law: {
     statement:
-      "For every plan, wrapper stack and route to a delete (1-arg or 2-arg ctx.db.delete, ctx.db.table(name).delete(id), or a delete function copied off the writer by property descriptor or spread), deleting a row of a table with active ON DELETE rules through a guarded db throws DirectDeleteError (naming the table and relations) without deleting from the underlying DB; isDirectDeleteError is true for that error in the mutation, after it crosses ctx.runMutation and on the client, with table and relations readable; leaf tables, empty-relation tables, and non-delete properties/methods of the writer and its table writers pass through unchanged.",
+      "For every plan, wrapper stack and route to a delete (1-arg or 2-arg ctx.db.delete, ctx.db.table(name).delete(id), or a delete function copied off the writer by property descriptor or spread), deleting a row of a table with active ON DELETE rules through a guarded db throws DirectDeleteError (its message names the table, lists the rules that protect it and points to cascade.delete) without deleting from the underlying DB; isDirectDeleteError is true for that error in the mutation, after it crosses ctx.runMutation and on the client, with table and relations readable; leaf tables, empty-relation tables, and non-delete properties/methods of the writer and its table writers pass through unchanged.",
     authority:
       "README.md 'Runtime guard (cascade.wrapDB)'; DESIGN.md 'Direct-delete guard'; Decision by Mike Cann (GitHub mikecann), 2026-12-10: every way of deleting a row of a protected table through a guarded db throws DirectDeleteError, including db.table(name).delete(id); Decision by Mike Cann (GitHub mikecann), 2026-12-10: isDirectDeleteError must be true for the guard's error wherever a user can catch it (inside the mutation, after it crosses ctx.runMutation, and on the client), keeping err.table / err.relations readable",
     limits:
@@ -829,10 +829,15 @@ oracleProperty({
       name: err?.name,
       table: err?.table,
       relations: err?.relations,
+      // The message names the table, lists the rules that protect it, and
+      // points to cascade.delete.
       hasCascadeHint:
         typeof err?.message === "string" &&
         err.message.includes(`cascade.delete(ctx, "${err?.table}", id)`) &&
-        err.message.includes(`Cannot call ctx.db.delete() directly on "${err?.table}"`),
+        err.message.includes(`Cannot call ctx.db.delete() directly on "${err?.table}"`) &&
+        Array.isArray(err?.relations) &&
+        err.relations.length > 0 &&
+        err.relations.every((r: any) => err.message.includes(`${r.child}.${r.field}: ${r.action}`)),
       farSide: observeFarSide(err),
     });
 
@@ -958,6 +963,7 @@ oracleProperty({
       sameDataNotAnError: safeCheck({ data: errInst.data }),
       otherConvexError: safeCheck(new ConvexError({ kind: "restricted", table: "users" })),
       stringConvexError: safeCheck(new ConvexError("users")),
+      nullConvexError: safeCheck(new ConvexError(null)),
       plainErr: safeCheck(new Error(errInst.message)),
       nullVal: safeCheck(null),
       primVal: safeCheck("DirectDeleteError"),
@@ -979,6 +985,7 @@ oracleProperty({
         sameDataNotAnError: false,
         otherConvexError: false,
         stringConvexError: false,
+        nullConvexError: false,
         plainErr: false,
         nullVal: false,
         primVal: false,

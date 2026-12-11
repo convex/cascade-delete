@@ -82,8 +82,8 @@ export class DirectDeleteError extends ConvexError<DirectDeleteData> {
 export function isDirectDeleteError(e: unknown): e is DirectDeleteError {
   if (typeof e !== "object" || e === null || !(CONVEX_ERROR in e)) return false;
   const data = (e as { data?: Partial<DirectDeleteData> | null }).data;
-  if (typeof data !== "object" || data === null || data.kind !== DIRECT_DELETE) return false;
-  if (!("table" in e)) Object.assign(e, { table: data.table, relations: data.relations });
+  if (data?.kind !== DIRECT_DELETE) return false;
+  Object.assign(e, { table: data.table, relations: data.relations });
   return true;
 }
 
@@ -255,21 +255,18 @@ export function stepDBFor<DM extends GenericDataModel>(ctx: {
   const onCtx = meta
     ? meta.innerAuthorize
     : ((ctx as any)[CASCADE_AUTHORIZE] as AuthorizeDelete | undefined);
-  let guards: AuthorizeDelete[] | undefined = onCtx && [onCtx];
   return override(db, {
     delete: async (...args: any[]) => {
       const [table, id] = args;
-      if (!guards && typeof table === "string" && typeof id === "string") {
-        guards = listGuardsBeneath(db, table, id);
-      }
-      const authorized = (guards ?? []).reduceRight<() => Promise<void>>(
+      const guards = onCtx ? [onCtx] : listGuardsBeneath(db, table, id);
+      const authorized = guards.reduceRight<() => Promise<void>>(
         (run, authorize) => () => authorize(String(table), String(id), run),
         () => (db.delete as any)(...args),
       );
       try {
         await authorized();
       } catch (e) {
-        if (guards?.length === 0 && isDirectDeleteError(e) && e.table === table) {
+        if (guards.length === 0 && isDirectDeleteError(e) && e.table === table) {
           throw new Error(
             `cascade.delete can't delete from "${table}": cascade.wrapDB guards this ctx.db, but a wrapper around it passed on only { db } and answers db.normalizeId itself, so the cascade step can't reach the guard and the guard refused the step's own delete. Fix the wrapper: pass on the whole ctx that cascade.wrapDB returned, as in customCtx((ctx) => yourWrapper(cascade.wrapDB(ctx))), or have its normalizeId call the normalizeId of the db it wraps.`,
           );
