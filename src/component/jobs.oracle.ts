@@ -8,7 +8,7 @@
  * ```ts
  * start(dedupKey) → jobId (state: "running", gen: 0, batchSize: 256)
  * start(same dedupKey while running|blocked|failed) → same jobId (no duplicate)
- * start(same dedupKey, a range with other bounds) → that range queued on top
+ * start(same dedupKey, a range with other bounds) → that range queued under the stack
  * list({ state: "done" }) → latest started first
  * cleanup({ maxDeletes: 0 }) → still deletes one row
  * hasRow(jobId, "folders:abc") → true while that row is saved in the job's stack
@@ -31,8 +31,10 @@
  * `cancel` and `retry` increment `gen` so stale `load`/`commit`/`onStepComplete`
  * calls are ignored or rejected, `start` joins any active (`running | blocked |
  * failed`) job for the same `dedupKey` without dropping the caller's work (its
- * frames go on top of the stack, except a range the job already has queued,
- * and what its inline step deleted is added to the job's progress; Decision by
+ * frames are queued under the job's stack, to run after what the job already
+ * has, so a root the job is half-way through is finished first; a range the
+ * job already has queued is skipped, whatever type its bounds are; and what
+ * its inline step deleted is added to the job's progress; Decision by
  * Mike Cann, GitHub mikecann, 2026-12-10: fix every real finding of the Agatha
  * report), `hasRow` says whether a row is saved in that job's own stack (the
  * walker asks it about rows below the frames it loaded, so a cycle longer than
@@ -353,6 +355,8 @@ type J1Op =
       altRange?: boolean;
       /** The caller's inline step deleted nothing before handing over. */
       noWork?: boolean;
+      /** The sweep's bound is an int64, not a float. */
+      int64Bound?: boolean;
     }
   | { kind: "active"; key: "k0" | "k1" }
   /** Is this row saved in the job's stack: its root, the child its start queued, or a row it never had. */
@@ -385,6 +389,7 @@ const j1OpArb: fc.Arbitrary<J1Op> = fc.oneof(
       withMeta: fc.boolean(),
       altRange: fc.boolean(),
       noWork: fc.boolean(),
+      int64Bound: fc.boolean(),
     },
     { requiredKeys: ["kind", "key", "asRange", "withMeta"] },
   ),
@@ -488,11 +493,19 @@ function frameRowKey(f: Frame): string | undefined {
   return f.kind === "row" ? `${f.table}:${f.id}` : undefined;
 }
 
+/** A range's bounds as text, telling a float from an int64 of the same value. */
+function boundsOf(ops: ReadonlyArray<{ op: string; field: string; value?: unknown }>): string {
+  return ops
+    .map((o) => `${o.op} ${o.field} ${typeof o.value === "bigint" ? `int64:${o.value}` : JSON.stringify(o.value)}`)
+    .join(" & ");
+}
+
 type StartOp = Extract<J1Op, { kind: "start" }>;
 
 /** What a `start` op asks for: its target, the frames it hands over, and the work its inline step did. */
 function startRequest(op: StartOp) {
-  const ops = [{ op: "lt" as const, field: "ts", value: op.altRange ? 20 : 10 }];
+  const bound = op.altRange ? 20 : 10;
+  const ops = [{ op: "lt" as const, field: "ts", value: op.int64Bound ? BigInt(bound) : bound }];
   const target: Target = op.asRange
     ? { kind: "range", table: "events", index: "by_ts", ops }
     : { kind: "row", table: "workspaces", id: op.key };
@@ -555,19 +568,22 @@ function modelJ1(h: J1History) {
       const { target, frames: initFrames, counts } = startRequest(op);
       const existing = findActive(op.key);
       if (existing) {
-        // Joining never drops the caller's work: its frames go on top of the
-        // stack, except a range the job already has queued, and what its
-        // inline step deleted is added to the job's progress.
+        // Joining never drops the caller's work: its frames are queued under
+        // the job's stack, to run once what the job already has is finished,
+        // except a range the job already has queued; and what its inline step
+        // deleted is added to the job's progress.
         slots[op.key === "k0" ? 0 : 1] = existing;
         const sameRange = (f: Frame) =>
           f.kind === "range" &&
           existing.frames.some(
-            (ef) =>
-              ef.frame.kind === "range" && JSON.stringify(ef.frame.ops) === JSON.stringify(f.ops),
+            (ef) => ef.frame.kind === "range" && boundsOf(ef.frame.ops) === boundsOf(f.ops),
           );
-        let nextSeq = existing.frames.reduce((m, f) => Math.max(m, f.seq + 1), 0);
-        for (const f of initFrames) {
-          if (sameRange(f)) continue;
+        const queued = initFrames.filter((f) => !sameRange(f));
+        const bottom = existing.frames.length
+          ? Math.min(...existing.frames.map((f) => f.seq))
+          : 0;
+        let nextSeq = bottom - queued.length;
+        for (const f of queued) {
           existing.frames.push({
             frameId: `mf:${++seqId}`,
             seq: nextSeq++,
@@ -861,7 +877,7 @@ oracleProperty({
   owns: ["src/component/jobsCore.ts"],
   law: {
     statement:
-      "For every sequence of job lifecycle operations, state transitions obey transitions, cancel and retry increment gen so stale load/commit/onStepComplete calls are ignored or rejected, hasRow says whether a row is saved in that job's own stack, start joins any active (running|blocked|failed) job for the same dedupKey without dropping the caller's work (its frames go on top of the stack except a range already queued, and its counts are added to the job's progress), error is cleared on done/blocked/canceled/retry, and a Workpool canceled callback on a running job transitions it to retryable failed.",
+      "For every sequence of job lifecycle operations, state transitions obey transitions, cancel and retry increment gen so stale load/commit/onStepComplete calls are ignored or rejected, hasRow says whether a row is saved in that job's own stack, start joins any active (running|blocked|failed) job for the same dedupKey without dropping the caller's work (its frames are queued under the job's stack, to run after what the job already has, except a range already queued, whatever type its bounds are; and its counts are added to the job's progress), error is cleared on done/blocked/canceled/retry, and a Workpool canceled callback on a running job transitions it to retryable failed.",
     authority:
       "DESIGN.md:127-210; Decision by Mike Cann (GitHub mikecann), 2026-12-09: clear stale errors on blocked/canceled and transition Workpool-canceled steps to retryable failed; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here findings 2 and 5 (a joining caller's queued work and a sweep with other bounds must not be dropped)",
     limits: "Workpool enqueue is observed at the ctx.runMutation boundary.",
@@ -873,6 +889,7 @@ oracleProperty({
       "join-queues-a-different-range",
       "join-skips-a-range-already-queued",
       "join-keeps-the-callers-counts",
+      "join-with-an-int64-bound",
       "load-beside-a-later-jobs-frames",
       "saved-row-found",
       "another-jobs-saved-row-not-found",
@@ -933,6 +950,24 @@ oracleProperty({
             { kind: "load", slot: 1, genDelta: 0, maxFrames: 4 },
             // Exactly as many frames as asked for: nothing more below.
             { kind: "load", slot: 0, genDelta: 0, maxFrames: 2 },
+          ],
+        }),
+      },
+      {
+        name: "sweeps-with-int64-bounds-join-and-are-told-apart-from-floats",
+        enters: [
+          "dedup-joined",
+          "join-with-an-int64-bound",
+          "join-queues-a-different-range",
+          "join-skips-a-range-already-queued",
+        ],
+        build: (): J1History => ({
+          ops: [
+            { kind: "start", key: "k0", asRange: true, withMeta: false, int64Bound: true },
+            { kind: "start", key: "k0", asRange: true, withMeta: false, int64Bound: true },
+            { kind: "start", key: "k0", asRange: true, withMeta: false },
+            { kind: "start", key: "k0", asRange: true, withMeta: false, int64Bound: true, altRange: true },
+            { kind: "load", slot: 0, genDelta: 0, maxFrames: 4 },
           ],
         }),
       },
@@ -1057,6 +1092,7 @@ oracleProperty({
             if (grew && op.asRange) observe("reach", "join-queues-a-different-range");
             if (!grew && op.asRange) observe("reach", "join-skips-a-range-already-queued");
             if (!op.noWork) observe("reach", "join-keeps-the-callers-counts");
+            if (op.asRange && op.int64Bound) observe("reach", "join-with-an-int64-bound");
             const progress = env.tables.progress.find((p) => p.jobId === jobId);
             outputs.push({
               kind: "start",

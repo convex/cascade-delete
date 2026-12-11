@@ -1,4 +1,5 @@
 import { Workpool } from "@convex-dev/workpool";
+import { convexToJson, type Value } from "convex/values";
 import type { MutationCtx, QueryCtx } from "./_generated/server.js";
 import { components, internal } from "./_generated/api.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
@@ -24,14 +25,20 @@ function rowKeyOf(frame: Frame): string | undefined {
   return frame.kind === "row" ? `${frame.table}:${frame.id}` : undefined;
 }
 
-/** Identifies a sweep's range within a job, so the same range isn't queued twice. */
+/**
+ * Identifies a sweep's range within a job, so the same range isn't queued
+ * twice. Bounds go through Convex's own encoding, which tells an int64 from a
+ * float and can write bytes.
+ */
 function rangeKeyOf(frame: Frame): string | undefined {
-  return frame.kind === "range" ? `range:${JSON.stringify(frame.ops)}` : undefined;
+  return frame.kind === "range"
+    ? `range:${JSON.stringify(convexToJson(frame.ops as Value))}`
+    : undefined;
 }
 
-async function pushFrames(ctx: MutationCtx, jobId: Id<"jobs">, frames: Frame[]) {
-  const top = await topFrame(ctx, jobId);
-  let seq = top ? top.seq + 1 : 0;
+/** Saves `frames` from `firstSeq` up, in order. */
+async function saveFrames(ctx: MutationCtx, jobId: Id<"jobs">, frames: Frame[], firstSeq: number) {
+  let seq = firstSeq;
   for (const frame of frames) {
     await ctx.db.insert("frames", {
       jobId,
@@ -40,6 +47,25 @@ async function pushFrames(ctx: MutationCtx, jobId: Id<"jobs">, frames: Frame[]) 
       rowKey: rowKeyOf(frame) ?? rangeKeyOf(frame),
     });
   }
+}
+
+/** Puts `frames` on top of a job's stack: the next work a step does. */
+async function pushFrames(ctx: MutationCtx, jobId: Id<"jobs">, frames: Frame[]) {
+  const top = await topFrame(ctx, jobId);
+  await saveFrames(ctx, jobId, frames, top ? top.seq + 1 : 0);
+}
+
+/**
+ * Puts `frames` under a job's stack, to run once everything it already has is
+ * finished. A joining delete goes here so the root the job is half-way through
+ * is cleared before anything of the newcomer's can stop the job.
+ */
+async function queueFramesUnder(ctx: MutationCtx, jobId: Id<"jobs">, frames: Frame[]) {
+  const bottom = await ctx.db
+    .query("frames")
+    .withIndex("by_job_seq", (q) => q.eq("jobId", jobId))
+    .first();
+  await saveFrames(ctx, jobId, frames, (bottom?.seq ?? 0) - frames.length);
 }
 
 async function activeJob(ctx: QueryCtx, dedupKey: string) {
@@ -125,8 +151,8 @@ export async function startHandler(
 ) {
   const existing = await activeJob(ctx, args.dedupKey);
   if (existing) {
-    // Joining never drops work: the caller's frames go on top of the job's
-    // stack, except a range the job is already going to sweep.
+    // Joining never drops work: the caller's frames are queued under the
+    // job's stack, except a range the job is already going to sweep.
     const fresh: Frame[] = [];
     for (const frame of args.frames) {
       const key = rangeKeyOf(frame);
@@ -138,7 +164,7 @@ export async function startHandler(
           .first());
       if (!queued) fresh.push(frame);
     }
-    await pushFrames(ctx, existing._id, fresh);
+    await queueFramesUnder(ctx, existing._id, fresh);
     if (args.counts.deleted > 0 || args.counts.nulled > 0) {
       const p = await progressOf(ctx, existing._id);
       await ctx.db.patch("progress", p._id, { ...addCounts(p, args.counts), steps: p.steps + 1 });
