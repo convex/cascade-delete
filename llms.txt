@@ -25,6 +25,7 @@ Every rule except `"noAction"` requires an index on the child table whose **firs
 - `"restrict"` — block deletion if any child exists. If a `restrict` target can be reached underneath a `cascade`, you must opt in explicitly with `{ action: "restrict", allowPartialBlock: true }` because a large background cascade can stop in `state: "blocked"`.
 - `"noAction"` — leave references untouched (no index needed).
 - A field that holds ids any other way than one `v.id` (`v.array(v.id(...))`, a union of different tables or types, ids nested in an object, array or record) accepts ONLY `"noAction"`, and still needs it declared. Convex cannot index into those, so nothing finds or clears them: clean them up yourself, or replace the field with a join table.
+- A `v.id` written beside a `v.any()` (`v.union(v.id("users"), v.any())`, or a union table where one member gives the field a `v.id` and another `v.any()`) is the same: ONLY `"noAction"`, and module load fails without it. TypeScript sees `any` there, so typecheck does NOT catch the missing rule; the startup error names the table and field. A plain `v.any()` with no `v.id` beside it takes no rule.
 
 ### Setup WITHOUT `convex-helpers` `Triggers`
 
@@ -123,7 +124,7 @@ Import `mutation` and `internalMutation` from `./functions` everywhere else in `
 
 - Always delete protected parent tables with `await cascade.delete(ctx, "workspaces", id)`.
 - Leaf tables (and tables referenced only with `"noAction"`) can still use `ctx.db.delete(...)` normally.
-- `cascade.wrapDB` throws `DirectDeleteError` at runtime if code accidentally calls `ctx.db.delete(...)` or `ctx.db.table(name).delete(id)` on a protected parent table. It is a `ConvexError`: `isDirectDeleteError(err)` is true in the mutation and after `ctx.runMutation`; its data (`{ kind: "directDelete", table, relations }`) reaches clients, where browser code should check `error.data?.kind === "directDelete"` instead of importing the server entry. The guard is a safety net against mistakes, not a security boundary.
+- `cascade.wrapDB` throws `DirectDeleteError` at runtime if code accidentally calls `ctx.db.delete(...)` or `ctx.db.table(name).delete(id)` on a protected parent table. It is a `ConvexError`: `isDirectDeleteError(err)` is true in the mutation and after `ctx.runMutation`. Its message (function logs) names the table and rules, and `err.table` / `err.relations` exist only on the `DirectDeleteError` instance in the function that threw it (`err instanceof DirectDeleteError`). The only data that leaves the function or reaches clients is the opaque tag `{ kind: "@convex-dev/cascade-delete:directDelete" }`; browser code should check `error.data?.kind` against that string instead of importing the server entry, and has nothing to show the user (it is a server bug). The guard is a safety net against mistakes, not a security boundary.
 - If a wrapper passes on only `db` (e.g. row-level security: `customCtx((ctx) => ({ db: wrapDatabaseWriter(ctx, cascade.wrapDB(ctx).db, rules) }))`), `cascade.delete` still works as long as the wrapper's `db.normalizeId` calls the one it wraps (convex-helpers' wrappers do).
 - Also enable the ESLint rule in `eslint.config.js` to catch bypasses before runtime:
 

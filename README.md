@@ -66,10 +66,14 @@ export const cascade = rules.client(internal.cascade.step);
   way: a field needs a rule if any member holds an id in it, and `setNull`
   needs every member that has the id to take `null`, or every one of them to
   be optional.
-- Ids inside `v.any()` can't be seen, so they get no rule and no error. The
-  same goes for a plain `v.id` field of a union table when another member of
-  the union declares that field, or the whole row, as `v.any()`: the field's
-  type is then `any`, and no rule is asked for.
+- A `v.id` written beside a `v.any()` is still an id the field holds, so it
+  only takes `"noAction"` too: `v.union(v.id("users"), v.any())`, an array of
+  those, or a union table where one member gives the field a `v.id` and another
+  gives it `v.any()`. A missing rule is a startup error that names the table
+  and the field. TypeScript sees `any` there, so the type accepts the
+  `"noAction"` but can't ask for it: only the startup error does.
+- Ids stored in a `v.any()` with no `v.id` written beside it can't be seen, so
+  they get no rule and no error.
 
 ## Delete
 
@@ -264,21 +268,34 @@ same (or pass on the whole `ctx` that `cascade.wrapDB` returned); if it doesn't,
 `DirectDeleteError` is a `ConvexError`. `isDirectDeleteError(err)` recognizes it
 in the mutation that threw it and in a mutation that caught it from
 `ctx.runMutation` (or from `cascade.delete`, when a trigger made the direct
-delete), and `err.table` and `err.relations` say what was protected.
+delete).
 
-Because it is a `ConvexError`, its data reaches your clients too, in production
-as well: `{ kind: "directDelete", table, relations }`, where `relations` lists
-the child table, field and action of each rule on that table. If those names
-shouldn't leave your backend, catch the error in the mutation and throw your
-own. `isDirectDeleteError` is exported from `@convex-dev/cascade-delete`, the
-entry your Convex functions import, which also pulls in the server code. In
-browser code, check the data instead:
+A direct delete is a bug in your code, so the error tells you about it and
+tells your users nothing. Its message names the table, lists the rules that
+protect it and says what to call instead, and shows up in your function logs.
+In the function that made the direct delete, the error is a `DirectDeleteError`
+(`err instanceof DirectDeleteError`), with `err.table` and `err.relations`.
+What leaves the function is only the `ConvexError` data, which is one fixed
+tag with no table, field or action names in it:
+
+```ts
+{ kind: "@convex-dev/cascade-delete:directDelete" }
+```
+
+So a client in production gets a `ConvexError` with that data and Convex's
+usual redacted `Server Error` message (on a dev deployment the message is
+shown, as for any error). A mutation that catches the error from
+`ctx.runMutation` gets the tag too, not `table` or `relations`.
+
+`isDirectDeleteError` is exported from `@convex-dev/cascade-delete`, the entry
+your Convex functions import, which also pulls in the server code. In browser
+code, check the data instead:
 
 ```ts
 import { ConvexError } from "convex/values";
 
-if (error instanceof ConvexError && error.data?.kind === "directDelete") {
-  // error.data.table, error.data.relations
+if (error instanceof ConvexError && error.data?.kind === "@convex-dev/cascade-delete:directDelete") {
+  // A bug on the server: there is nothing here to show the user.
 }
 ```
 
@@ -288,6 +305,12 @@ accident. Code in the same deployment that sets out to get past it can: a
 mutation built without `cascade.wrapDB`, a writer method taken from the
 prototype and called with `.call`, or the guard's own handles (the symbol it
 puts on `ctx`, and the slot the cascade step listens on).
+
+A trigger that calls `cascade.wrapDB(ctx)` again and deletes a protected row
+through that gets a `DirectDeleteError` like any other direct delete. The one
+exception is the very row `cascade.delete` is deleting at that moment: there
+the error says a wrapper is hiding the guard, because the cascade step can't
+tell the two apart.
 
 ### ESLint rule (`@convex-dev/cascade-delete/eslint`)
 
