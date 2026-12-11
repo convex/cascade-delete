@@ -237,6 +237,8 @@ describe("finding the Convex functions directory", () => {
   test("a sibling Convex app that does not install cascade-delete has no rules, so its deletes pass", () => {
     const root = createProject({
       "package.json": "{}",
+      // Installed, as it is in a real project: what the blog's config installs is followed.
+      ...createComponentPackage("@convex-dev/workpool", "workpool"),
       "apps/shop/package.json": "{}",
       "apps/shop/convex/convex.config.ts": `
         import { defineApp } from "convex/server";
@@ -262,12 +264,11 @@ describe("finding the Convex functions directory", () => {
     expect(lintCode(root, "apps/blog/convex/posts.ts", PROTECTED_DELETE)).toEqual([]);
     expect(lintCode(root, "apps/blog/convex/posts.ts", LEAF_DELETE)).toEqual([]);
 
-    // Without a convex.config.ts, or with one that does not parse, nothing says the app has no rules.
+    // Without a convex.config.ts the app cannot install any component, so it has no rules either.
     fs.rmSync(path.join(root, "apps/blog/convex/convex.config.ts"));
     vi.useFakeTimers({ now: Date.now() + 5_000 });
-    expect(listMessageIds(lintCode(root, "apps/blog/convex/posts.ts", LEAF_DELETE))).toEqual([
-      "discovery-incomplete",
-    ]);
+    expect(lintCode(root, "apps/blog/convex/posts.ts", LEAF_DELETE)).toEqual([]);
+    // With one that does not parse, nothing says the app has no rules.
     fs.writeFileSync(
       path.join(root, "apps/blog/convex/convex.config.ts"),
       `import { defineApp } from "convex/server";\nexport default defineApp(;\n`,
@@ -802,6 +803,8 @@ describe("finding the file that calls defineCascade", () => {
   test("fails closed when no defineCascade call exists, and `tables: []` opts out", () => {
     const root = createProject({
       "package.json": "{}",
+      // The component is installed, so rules are expected and none is found.
+      "convex/convex.config.ts": AUTH_APP["convex/convex.config.ts"],
       "convex/schema.ts": SCHEMA,
       "convex/users.ts": `export const a = 1;\n`,
     });
@@ -2213,7 +2216,7 @@ describe("rules changed where the reader used not to look", () => {
       `R.myRules.users.workspaceId = "cascade";`,
       `R["myRules"].users = { workspaceId: "cascade" };`,
       `tighten(R);`,
-      `const { myRules: mine } = R;\nmine.users.workspaceId = "cascade";`,
+      `const { myRules: mine } = R; mine.users.workspaceId = "cascade";`,
     ]) {
       const changed = createProject(files(statement));
       const result = discoverProtectedTablesDetailed(path.join(changed, "convex/a.ts"), {
