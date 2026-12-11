@@ -27,8 +27,8 @@ const CASCADE_GUARDS = Symbol.for("@convex-dev/cascade-delete/guards");
  * module agree.
  */
 const STEP_LISTENING = Symbol.for("@convex-dev/cascade-delete/stepListening");
-/** On a `DirectDeleteError`, while it is still in the mutation that threw it: the guard that refused. */
-const REFUSED_BY = Symbol.for("@convex-dev/cascade-delete/refusedBy");
+/** The guard that refused, for each `DirectDeleteError` still in the mutation that threw it. */
+const refusers = new WeakMap<object, AuthorizeDelete>();
 const CONVEX_ERROR = Symbol.for("ConvexError");
 const DIRECT_DELETE = "directDelete";
 
@@ -174,9 +174,9 @@ export function wrapDBWithGuard<
     const rels = plan.into.get(table as string);
     if (!rels || rels.length === 0) return;
     if (activeKey !== `${table}\0${String(id)}`) {
-      throw Object.assign(new DirectDeleteError(table as string, rels), {
-        [REFUSED_BY]: authorizeSelf,
-      });
+      const refused = new DirectDeleteError(table as string, rels);
+      refusers.set(refused, authorizeSelf);
+      throw refused;
     }
     activeKey = null;
   };
@@ -269,7 +269,7 @@ export function stepDBFor<DM extends GenericDataModel>(ctx: {
       } catch (e: any) {
         // Refused by a guard the step couldn't authorize: a wrapper hides it.
         // (A guard the step did authorize refuses only a trigger's delete.)
-        const refusedBy: AuthorizeDelete | undefined = e?.[REFUSED_BY];
+        const refusedBy = refusers.get(e);
         if (refusedBy && !guards.has(refusedBy) && e.table === table) {
           throw new Error(
             `cascade.delete can't delete from "${table}": cascade.wrapDB guards this ctx.db, but a wrapper around it passed on only { db } and answers db.normalizeId itself, so the cascade step can't reach the guard and the guard refused the step's own delete. Fix the wrapper: pass on the whole ctx that cascade.wrapDB returned, as in customCtx((ctx) => yourWrapper(cascade.wrapDB(ctx))), or have its normalizeId call the normalizeId of the db it wraps.`,

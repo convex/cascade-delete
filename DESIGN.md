@@ -292,13 +292,14 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   `triggers.wrapDB(cascade.wrapDB(ctx))` guards both app mutations AND deletes
   inside trigger handlers: `cascade.step` uses a per-guard single-use
   authorization token (consumed before triggers drain), so triggers still run
-  and remain guarded even during a cascade step. The step gets the guard's
-  authorizer from the `ctx` that `cascade.wrapDB` returned; when a wrapper
-  passed on only `{ db }` (row-level security), it asks for it with one
-  synchronous `db.normalizeId` call that each guard beneath answers, so no
-  shared state outlives the call and one mutation can't authorize another's
-  delete. A wrapper that passes on only `db` and doesn't forward `normalizeId`
-  gets a configuration error from the step. `DirectDeleteError` is a
+  and remain guarded even during a cascade step. The step authorizes the
+  guards named on the `ctx` that `cascade.wrapDB` returned, plus the ones a
+  wrapper hid by passing on only `{ db }` (row-level security): before each
+  delete it makes one synchronous `db.normalizeId` call that every guard
+  beneath answers, so no shared state outlives the call and one mutation can't
+  authorize another's delete. A wrapper that passes on only `db` and doesn't
+  forward `normalizeId` hides its guard; when that guard refuses the step's
+  delete, the step throws a configuration error that says so. `DirectDeleteError` is a
   `ConvexError`, so `isDirectDeleteError` still recognizes it after
   `ctx.runMutation` and on the client.
   `example/convex/` now uses real `convex-helpers` `Triggers` (`triggers.ts` →
