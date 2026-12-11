@@ -1027,11 +1027,62 @@ describe("a delete mutation that does not return a delete result", () => {
     },
   );
 
+  test("returning a bigint, which JSON can't write, still settles as the error that says what it returned", async () => {
+    convex.mutations.set("delete", async () => 10n);
+    const hook = renderDelete();
+    const outcome = await hook.remove();
+    expect(outcome.status).toBe("error");
+    expect(outcome.error).toMatch(/must return the result of cascade\.delete.*but it returned 10n\. The delete may have run\./);
+    expect(hook.result.current).toMatchObject({ state: "error", error: outcome.error });
+  });
+
+  test("returning a document with a bigint field does too", async () => {
+    convex.mutations.set("delete", async () => ({ _id: "ws-1", size: 10n }));
+    const hook = renderDelete();
+    const outcome = await hook.remove();
+    expect(outcome.error).toMatch(/must return the result of cascade\.delete.*but it returned \{"_id":"ws-1","size":"10n"\}\./);
+  });
+
   test("a result whose counts were left out still shows the delete as done", async () => {
     deleteResults.push({ status: "done" });
     const hook = renderDelete();
     expect(await hook.remove()).toEqual({ status: "done", deleted: 0, nulled: 0, byTable: {} });
     expect(hook.result.current).toMatchObject({ state: "done", deleted: 0, byTable: {} });
+  });
+});
+
+describe("arguments that are not Convex values", () => {
+  /** What `onClick={del.remove}` passes: an event that leads back to itself through its target. */
+  function makeClickEvent() {
+    const target: any = { nodeName: "BUTTON", fiber: { type: "button" } };
+    target.fiber.stateNode = target;
+    const event: any = { type: "click", target, currentTarget: target };
+    event.nativeEvent = { type: "click", target, reactEvent: event };
+    return event;
+  }
+
+  test("remove() given an event that contains itself never rejects, click after click", async () => {
+    const refused = () => new Error("[object Object] is not a supported Convex type");
+    deleteResults.push(refused(), refused(), refused());
+    const hook = renderDelete();
+    for (let click = 1; click <= 3; click++) {
+      const outcome = await hook.remove(makeClickEvent());
+      expect(outcome).toEqual({ status: "error", error: "[object Object] is not a supported Convex type" });
+      expect(hook.result.current).toMatchObject({ state: "error", canRetry: true });
+    }
+    expect(deleteCalls).toHaveLength(3);
+  });
+
+  test("remove() given a value whose fields can't be read never rejects either", async () => {
+    const makeArgs = () => ({
+      get id(): string {
+        throw new Error("test: can't read id");
+      },
+    });
+    deleteResults.push(new Error("refused"), new Error("refused"));
+    const hook = renderDelete();
+    expect(await hook.remove(makeArgs())).toEqual({ status: "error", error: "refused" });
+    expect(await hook.remove(makeArgs())).toEqual({ status: "error", error: "refused" });
   });
 });
 

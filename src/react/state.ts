@@ -171,6 +171,26 @@ const jobStateFor: Record<DeleteResult["status"], State> = {
 };
 
 /**
+ * Writes out a value for an error message, as JSON where it can. It never
+ * throws, whatever it is given: a bigint (a value Convex returns, which JSON
+ * can't write) reads as `10n`, or `"10n"` inside a document, and a value that
+ * can't be written out at all (one that contains itself, say) is named by its
+ * type.
+ */
+function describeValue(value: unknown): string {
+  try {
+    if (typeof value === "bigint") return `${value}n`;
+    const written = JSON.stringify(value, (_key, item: unknown) =>
+      typeof item === "bigint" ? `${item}n` : item,
+    );
+    // `undefined`, a function and a symbol have no JSON.
+    return written ?? String(value);
+  } catch {
+    return value === null || typeof value !== "object" ? `a ${typeof value}` : "an object that can't be written out";
+  }
+}
+
+/**
  * Checks what the app's delete mutation returned. Throws if it is not a delete
  * result (a mutation that forgot to return `cascade.delete(...)`'s result
  * returns `null`), because the hook then can't tell what the delete did.
@@ -181,7 +201,7 @@ export function parseDeleteResult(value: unknown): DeleteResult {
   if (typeof result.status !== "string" || !Object.hasOwn(jobStateFor, result.status)) {
     throw new Error(
       "useCascadeDelete: `api.delete` must return the result of cascade.delete or cascade.deleteRange, " +
-        `but it returned ${JSON.stringify(value) ?? String(value)}. The delete may have run.`,
+        `but it returned ${describeValue(value)}. The delete may have run.`,
     );
   }
   return {
@@ -197,21 +217,50 @@ export function parseDeleteResult(value: unknown): DeleteResult {
  * True if two `remove` calls were given the same arguments, compared by value:
  * key order does not matter, and a field set to `undefined` is the same as a
  * field left out (Convex drops it).
+ *
+ * It answers for any value and never throws, because `remove` never rejects
+ * and what it is given need not be arguments at all (`onClick={del.remove}`
+ * passes a click event, which leads back to itself). Values that contain
+ * themselves are the same if they read the same however far you follow them,
+ * and a value that can't be read is not the same as anything.
  */
 export function isSameArgs(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-  if (a instanceof ArrayBuffer || b instanceof ArrayBuffer) {
-    if (!(a instanceof ArrayBuffer && b instanceof ArrayBuffer)) return false;
-    const [x, y] = [new Uint8Array(a), new Uint8Array(b)];
-    return x.length === y.length && x.every((byte, i) => byte === y[i]);
+  try {
+    return hasSameValue(a, b);
+  } catch {
+    return false;
   }
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!(Array.isArray(a) && Array.isArray(b))) return false;
-    return a.length === b.length && a.every((item, i) => isSameArgs(item, b[i]));
+}
+
+function hasSameValue(a: unknown, b: unknown): boolean {
+  // The pairs still to compare are kept in a list, not on the call stack, so
+  // a value nested very deep can't run out of stack.
+  const pairs: Array<[unknown, unknown]> = [[a, b]];
+  // The pairs of objects already taken up. Meeting one again means the values
+  // lead back to themselves: nothing new to compare there.
+  const met = new WeakMap<object, WeakSet<object>>();
+  for (let pair = pairs.pop(); pair !== undefined; pair = pairs.pop()) {
+    const [x, y] = pair;
+    if (Object.is(x, y)) continue;
+    if (typeof x !== "object" || typeof y !== "object" || x === null || y === null) return false;
+    const metWithX = met.get(x) ?? new WeakSet<object>();
+    if (metWithX.has(y)) continue;
+    met.set(x, metWithX.add(y));
+    if (x instanceof ArrayBuffer || y instanceof ArrayBuffer) {
+      if (!(x instanceof ArrayBuffer && y instanceof ArrayBuffer)) return false;
+      const [bytes, others] = [new Uint8Array(x), new Uint8Array(y)];
+      if (bytes.length !== others.length || !bytes.every((byte, i) => byte === others[i])) return false;
+    } else if (Array.isArray(x) || Array.isArray(y)) {
+      if (!(Array.isArray(x) && Array.isArray(y)) || x.length !== y.length) return false;
+      for (const [i, item] of x.entries()) pairs.push([item, y[i]]);
+    } else {
+      const [fields, others] = [x as Record<string, unknown>, y as Record<string, unknown>];
+      for (const key of new Set([...Object.keys(fields), ...Object.keys(others)])) {
+        pairs.push([fields[key], others[key]]);
+      }
+    }
   }
-  const [x, y] = [a as Record<string, unknown>, b as Record<string, unknown>];
-  return [...new Set([...Object.keys(x), ...Object.keys(y)])].every((key) => isSameArgs(x[key], y[key]));
+  return true;
 }
 
 function settle(outcome: CascadeRemoveOutcome): Settled {
