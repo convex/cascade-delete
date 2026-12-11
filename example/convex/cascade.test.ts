@@ -343,6 +343,9 @@ describe("failures", () => {
     const failed = await t.query(api.workspaces.deleteStatus, { id: a.workspaceId });
     expect(failed?.state).toBe("failed");
     expect(failed?.error).toContain("trigger failed");
+    // Asking again says the job has failed, not that it is running.
+    const again = await t.mutation(api.workspaces.remove, { id: a.workspaceId });
+    expect(again).toMatchObject({ status: "failed", jobId: r.jobId, deleted: 0 });
     // Everything before the bad row was still deleted, in smaller batches.
     expect((await counts(t)).messages).toBe(1);
 
@@ -689,7 +692,7 @@ describe("deleteRange (TTL)", () => {
     expect((await counts(t)).events).toBe(7);
   });
 
-  test("a sweep started by a trigger on the same index doesn't drop the outer one", async () => {
+  test("a job for the same index that appears during the first step takes that step's work too", async () => {
     const t = initConvexTest();
     vi.setSystemTime(new Date("2026-11-24T00:00:00Z"));
     const day = 24 * 60 * 60 * 1000;
@@ -744,11 +747,15 @@ describe("deleteRange (TTL)", () => {
         .withIndex("by_workspaceId", (q) => q.eq("workspaceId", a.workspaceId))
         .collect(),
     );
+    // More than one step's worth, so the saved range is replayed from storage.
     await t.run(async (ctx) => {
-      for (let i = 0; i < 2; i++) await ctx.db.insert("messages", { body: "anon", channelId: channel._id });
+      for (let i = 0; i < 300; i++) await ctx.db.insert("messages", { body: "anon", channelId: channel._id });
     });
     const r = await t.mutation(internal.events.purgeUnauthored, {});
-    expect(r).toMatchObject({ status: "done", deleted: 2 });
+    expect(r.status).toBe("running");
+    await settle(t);
+    const job = await t.query(components.cascadeDelete.jobs.status, { jobId: r.jobId! });
+    expect(job).toMatchObject({ state: "done", deleted: 300 });
     expect(await counts(t)).toMatchObject({ messages: 3, reactions: 3 });
   });
 });

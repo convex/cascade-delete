@@ -619,9 +619,15 @@ function createDriverDb(initial: DbSnapshot, options: DriverOptions = {}) {
   let byteBudget = UNLIMITED_BYTES;
   let rowsPastByteBudget = 0;
   let triggerDeletes = 0;
+  // Every byte a step has read, by query or by id, and every row any query
+  // has returned over the whole run.
+  let stepBytes = 0;
+  let queryRows = 0;
   const returned = <T extends Record<string, any>>(row: T): T => {
     if (queryBytes >= byteBudget) rowsPastByteBudget++;
     queryBytes += getDocumentSize(row);
+    stepBytes += getDocumentSize(row);
+    queryRows++;
     readCount++;
     return row;
   };
@@ -709,7 +715,25 @@ function createDriverDb(initial: DbSnapshot, options: DriverOptions = {}) {
       readCount = 0;
       rangeCount = 0;
       queryBytes = 0;
+      stepBytes = 0;
       byteBudget = stepByteBudget;
+    },
+    getStepBytes() {
+      return stepBytes;
+    },
+    getQueryRows() {
+      return queryRows;
+    },
+    /** Size of a row as it is now, without counting as a read. 0 if it is gone. */
+    sizeOf(table: string, id: string) {
+      const row = store.get(table)?.get(id);
+      return row ? getDocumentSize(row) : 0;
+    },
+    largestRowBytes() {
+      return Math.max(
+        0,
+        ...[...store.values()].flatMap((rows) => [...rows.values()].map((r) => getDocumentSize(r))),
+      );
     },
     getRowsPastByteBudget() {
       return rowsPastByteBudget;
@@ -730,6 +754,7 @@ function createDriverDb(initial: DbSnapshot, options: DriverOptions = {}) {
       if (rootIds.has(id)) rootGetCount++;
       readCount++;
       const row = store.get(table)?.get(id);
+      if (row) stepBytes += getDocumentSize(row);
       return row ? { ...row } : null;
     },
     async patch(table: string, id: string, value: Record<string, any>) {
@@ -857,6 +882,8 @@ type RunSummary = {
   totalDeleted: number;
   byTable: Record<string, number>;
   firstStepWrites: number;
+  /** Rows queries returned in the first step. */
+  firstStepQueryRows: number;
   firstStepReads: number;
   maxWritesInStep: number;
   maxRangesInStep: number;
@@ -867,6 +894,11 @@ type RunSummary = {
   concurrentlyDropped: number;
   /** Rows a query returned after the step's byte budget was already spent. */
   rowsPastByteBudget: number;
+  /** The most any step read, by query or by id, beyond re-checking the rows it had saved. */
+  maxWorkBytes: number;
+  largestRowBytes: number;
+  /** Rows returned by queries over the whole run. */
+  queryRows: number;
   triggerDeletes: number;
   /** The app's move between steps, if one happened: the row, and the database right after. */
   moved: {
@@ -905,6 +937,8 @@ async function executeCascade(
   } = {},
 ): Promise<RunSummary> {
   const db = createDriverDb(plan.initial, { siblingTrigger: opts.siblingTrigger });
+  const largestRowBytes = db.largestRowBytes();
+  let maxWorkBytes = 0;
   let moved: RunSummary["moved"] = null;
   let fullStack: StackEntry[] = [];
   let frameSeq = 1;
@@ -924,6 +958,7 @@ async function executeCascade(
         totalDeleted: 0,
         byTable: {},
         firstStepWrites: 0,
+        firstStepQueryRows: 0,
         firstStepReads: 0,
         maxWritesInStep: 0,
         maxRangesInStep: 0,
@@ -933,6 +968,9 @@ async function executeCascade(
         rootGetCount: 0,
         concurrentlyDropped: 0,
         rowsPastByteBudget: 0,
+        maxWorkBytes: 0,
+        largestRowBytes: 0,
+        queryRows: 0,
         triggerDeletes: 0,
         moved: null,
         postOrderViolations: [],
@@ -965,6 +1003,7 @@ async function executeCascade(
   let steps = 0;
   let noProgress = 0;
   let firstStepWrites = 0;
+  let firstStepQueryRows = 0;
   let firstStepReads = 0;
   let maxWritesInStep = 0;
   let maxRangesInStep = 0;
@@ -1013,10 +1052,10 @@ async function executeCascade(
           queuedAbove++;
         }
         moved = { id: target.frame.id, queuedAbove, snapshot: db.snapshot(), joinedSweep: false };
-        // A second delete joining the job: a sweep of every note, queued on
-        // top of what the first delete had saved.
+        // A second delete joining the job: a sweep of every note, queued
+        // under what the first delete had saved.
         if (opts.move.joinSweep) {
-          fullStack.push({
+          fullStack.unshift({
             frame: {
               kind: "range",
               table: "notes",
@@ -1033,6 +1072,12 @@ async function executeCascade(
     const hasMoreBelow = fullStack.length > maxFrames;
     const loaded = fullStack.slice(-maxFrames).map((e) => ({ ...e }));
     db.resetStepCounters(budget.bytes);
+    // What re-checking the saved rows costs this step, whatever the budget.
+    const recheckBytes = loaded.reduce(
+      (sum, e) =>
+        e.frame.kind === "row" && !e.frame.root ? sum + db.sizeOf(e.frame.table, e.frame.id) : sum,
+      0,
+    );
     // What the component answers: is this row saved anywhere in the job's stack?
     const isQueued = async (table: string, id: string) =>
       fullStack.some((e) => e.frame.kind === "row" && e.frame.table === table && e.frame.id === id);
@@ -1040,8 +1085,10 @@ async function executeCascade(
     const writes = db.getWriteCount();
     const reads = db.getReadCount();
     const ranges = db.getRangeCount();
+    maxWorkBytes = Math.max(maxWorkBytes, db.getStepBytes() - recheckBytes);
     if (steps === 1) {
       firstStepWrites = writes;
+      firstStepQueryRows = db.getQueryRows();
       firstStepReads = reads;
     }
     if (writes > maxWritesInStep) maxWritesInStep = writes;
@@ -1157,6 +1204,7 @@ async function executeCascade(
       totalDeleted,
       byTable,
       firstStepWrites,
+      firstStepQueryRows,
       firstStepReads,
       maxWritesInStep,
       maxRangesInStep,
@@ -1166,6 +1214,9 @@ async function executeCascade(
       rootGetCount: db.getRootGetCount(),
       concurrentlyDropped,
       rowsPastByteBudget: db.getRowsPastByteBudget(),
+      maxWorkBytes,
+      largestRowBytes,
+      queryRows: db.getQueryRows(),
       triggerDeletes: db.getTriggerDeletes(),
       moved,
       postOrderViolations,
@@ -1946,8 +1997,9 @@ oracleProperty({
   owns: ["src/client/walk.ts"],
   law: {
     statement:
-      "For every step with write budget W >= 1, read budget >= 2, and range budget R >= 1 + directRestrictRelations (at least 2 on this schema), walk performs at most W writes, pushes at most min(16, W) new frames (0 for leaf range deletes), stops before starting another relation once ranges reach R, stops mid-range-loop once reads reach budget.reads after at least one write, and emits only valid string popped IDs and boolean frame.root flags.",
-    authority: "DESIGN.md:128-141, 253-261; src/client/index.ts:budgetFor",
+      "For every step with write budget W >= 1, read budget >= 2, and range budget R >= 1 + directRestrictRelations (at least 2 on this schema), walk performs at most W writes, pushes at most min(16, W) new frames (0 for leaf range deletes), stops before starting another relation once ranges reach R, reads no more rows for a sweep of a leaf table than the read budget has left and deletes every row it read, and emits only valid string popped IDs and boolean frame.root flags.",
+    authority:
+      "DESIGN.md:128-141, 253-261; src/client/index.ts:budgetFor; Decision by Mike Cann (GitHub mikecann), 2026-12-10 (fix everything real): a sweep keeps to its read budget by reading fewer rows, where it used to read past the budget and then delete only one",
     limits:
       "Assumes budget.ranges >= 1 + directRestrictRelations (a non-leaf range root always checks its restrict relations before deleting). Job-level error clearing on done is verified in example/convex/cascade.test.ts.",
   },
@@ -1990,7 +2042,7 @@ oracleProperty({
         },
       },
       {
-        name: "leaf-range-stops-after-first-write-when-reads-hit-budget",
+        name: "leaf-range-reads-only-what-the-read-budget-allows",
         enters: ["leaf-range-hits-read-budget"],
         build: (): WalkHistory => ({
           folders: [{ ws: 1, parentIdx: -1, tag: 1 }],
@@ -2221,6 +2273,7 @@ oracleProperty({
     observe("bounds", {
       steps: res.steps,
       firstStepWrites: res.firstStepWrites,
+      firstStepQueryRows: res.firstStepQueryRows,
       maxWritesInStep: res.maxWritesInStep,
       maxRangesInStep: res.maxRangesInStep,
       maxPushedInStep: res.maxPushedInStep,
@@ -2279,12 +2332,20 @@ oracleProperty({
         { actual: out.tightReadStepReads, expected: 1 },
       );
     }
-    if (expected.expectReadCutoff && out.firstStepWrites !== 1) {
+    if (expected.expectReadCutoff && out.firstStepWrites !== plan.budget.reads) {
       return violation(
         "bounds",
-        `leaf range hitting read budget should delete 1 doc in step 1, deleted ${out.firstStepWrites}`,
+        `leaf range hitting read budget should read and delete ${plan.budget.reads} docs in step 1, deleted ${out.firstStepWrites}`,
         "L5-step-bounds",
-        { actual: out.firstStepWrites, expected: 1 },
+        { actual: out.firstStepWrites, expected: plan.budget.reads },
+      );
+    }
+    if (expected.expectReadCutoff && out.firstStepQueryRows !== plan.budget.reads) {
+      return violation(
+        "bounds",
+        `leaf range hitting read budget should read ${plan.budget.reads} docs in step 1, read ${out.firstStepQueryRows}`,
+        "L5-step-bounds",
+        { actual: out.firstStepQueryRows, expected: plan.budget.reads },
       );
     }
     if (expected.expectSingleBatchLeaf && out.firstStepWrites !== expected.matchedLeafNotes) {
@@ -2390,7 +2451,7 @@ oracleProperty({
   owns: ["src/client/walk.ts"],
   law: {
     statement:
-      "For every lock-free delete that spans several steps, and every saved row the app re-points at a surviving parent between two steps, the delete finishes exactly as a fresh delete would from the database as it stood after the move: the moved row, and every row still reachable only through it, survive. A second delete that joined the job at that moment, queued above the moved row, still does all of its own work.",
+      "For every lock-free delete that spans several steps, and every saved row the app re-points at a surviving parent between two steps, the delete finishes exactly as a fresh delete would from the database as it stood after the move: the moved row, and every row still reachable only through it, survive. A second delete that joined the job at that moment, queued under the job's stack, still does all of its own work.",
     authority:
       "Decision by Mike Cann (GitHub mikecann), 2026-12-10: a row moved to a live parent during a background delete is not deleted, and neither is anything queued under it",
     limits:
@@ -2409,7 +2470,7 @@ oracleProperty({
     states: [
       "moved-row",
       "moved-row-with-queued-descendants",
-      "moved-row-under-a-joined-sweep-with-work",
+      "moved-row-above-a-joined-sweep-with-work",
     ],
     runs: 60,
     fixedSeeds: [606],
@@ -2434,7 +2495,7 @@ oracleProperty({
       },
       {
         name: "folder-moved-while-a-sweep-of-its-notes-joins-the-job",
-        enters: ["moved-row", "moved-row-under-a-joined-sweep-with-work"],
+        enters: ["moved-row", "moved-row-above-a-joined-sweep-with-work"],
         build: (): MoveHistory => ({
           base: withBase({
             folders: [
@@ -2499,7 +2560,7 @@ oracleProperty({
           alreadyDeleted: idsMissing(plan.initial, res.moved.snapshot),
         }).finalSnapshot.notes.length > 0
       ) {
-        observe("reach", "moved-row-under-a-joined-sweep-with-work");
+        observe("reach", "moved-row-above-a-joined-sweep-with-work");
       }
       observe("result", {
         threw: null,
@@ -2724,11 +2785,11 @@ oracleProperty({
   owns: ["src/client/walk.ts"],
   law: {
     statement:
-      "For every lock-free delete and every byte budget of at least 1, once the rows a step's queries have returned add up to the budget, no query returns that step another row; and the delete still finishes with the same final database as with an unlimited budget.",
+      "For every lock-free delete and every byte budget of at least 1, once the rows a step's queries have returned add up to the budget, no query returns that step another row; everything a step reads beyond re-checking its saved rows, re-reads before writing included, stays within the budget plus two rows; a sweep of a table nothing points at deletes every row it reads, so no row is read by two steps; and the delete still finishes with the same final database as with an unlimited budget.",
     authority:
       "README.md:5 (a parent of any size); DESIGN.md:128-129 (about 4 MiB read per step); Decision by Mike Cann (GitHub mikecann), 2026-12-10: large documents must not make a parent impossible to delete",
     limits:
-      "Rows already on the path of a cycle are read past whatever the budget, so the bound is checked on graphs without folder cycles. Re-reading a saved or already-read row by id is not a query and is not bounded here.",
+      "Rows already on the path of a cycle are read past whatever the budget, so the bounds are checked on graphs without folder cycles. Re-checking the rows a step had saved is outside the budget: it costs one read of each, every step. The read and range budgets are set high here, so only bytes cut a step short.",
   },
   histories: {
     arbitrary: fc.record({
@@ -2754,6 +2815,43 @@ oracleProperty({
             budgetWrites: 32,
           }),
           budgetBytes: 150,
+        }),
+      },
+      {
+        name: "twelve-notes-under-one-folder-with-room-for-about-three",
+        enters: ["byte-budget-ends-a-step-early"],
+        build: (): ByteHistory => ({
+          base: withBase({
+            notes: Array.from({ length: 12 }, (_, i) => ({
+              folderIdx: 0,
+              authorIdx: -1,
+              backupIdx: -1,
+              auditIdx: -1,
+              tag: i % 7,
+            })),
+            budgetWrites: 32,
+          }),
+          budgetBytes: 600,
+        }),
+      },
+      {
+        name: "sweep-of-twelve-notes-with-room-for-about-three",
+        enters: ["byte-budget-ends-a-step-early"],
+        build: (): ByteHistory => ({
+          base: withBase({
+            notes: Array.from({ length: 12 }, (_, i) => ({
+              folderIdx: 0,
+              authorIdx: -1,
+              backupIdx: -1,
+              auditIdx: -1,
+              tag: i % 7,
+            })),
+            mode: "deleteRangeNotes",
+            rangeOp: "gte",
+            rangeBound: 0,
+            budgetWrites: 32,
+          }),
+          budgetBytes: 600,
         }),
       },
       {
@@ -2783,7 +2881,7 @@ oracleProperty({
   },
   resolve: (h: ByteHistory) => {
     const plan = resolveHistory({ ...h.base, dropMidWalk: false });
-    return { ...plan, budget: { ...plan.budget, bytes: h.budgetBytes } };
+    return { ...plan, budget: { ...plan.budget, reads: 8000, ranges: 1000, bytes: h.budgetBytes } };
   },
   model: (plan) => ({
     ...modelCleanDelete(plan),
@@ -2803,6 +2901,14 @@ oracleProperty({
     observe("result", {
       state: tight.state,
       rowsPastByteBudget: tight.rowsPastByteBudget,
+      workBytesOverBound: Math.max(
+        0,
+        tight.maxWorkBytes - (plan.budget.bytes + 2 * tight.largestRowBytes),
+      ),
+      // In a sweep of notes, which nothing points at, every row a query
+      // returns is deleted: more rows read than deleted means some were read twice.
+      sweepRowsReadAgain:
+        plan.mode === "deleteRangeNotes" ? tight.queryRows - tight.totalDeleted : 0,
       finalSnapshot: tight.finalSnapshot,
     });
   },
@@ -2827,6 +2933,22 @@ oracleProperty({
             "a query returned rows after the step had read its byte budget",
           )
         : undefined) ??
+      (expected.acyclic
+        ? differs(
+            "result",
+            "L8-byte-budget",
+            out.workBytesOverBound,
+            0,
+            "a step read more than its byte budget plus two rows, beyond re-checking its saved rows",
+          )
+        : undefined) ??
+      differs(
+        "result",
+        "L8-byte-budget",
+        out.sweepRowsReadAgain,
+        0,
+        "a sweep read rows it did not delete, so a later step read them again",
+      ) ??
       pass
     );
   },

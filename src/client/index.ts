@@ -47,8 +47,10 @@ export { DirectDeleteError, isDirectDeleteError, type ProtectedRelationSummary }
 /**
  * Document data one step may read. Convex fails a transaction at 16 MiB, and
  * the first step shares that with whatever the caller's mutation has read. A
- * step stops at the first row that takes it past this, so it can run over by
- * one document (1 MiB at most).
+ * row about to be written counts twice, because it is read again just before
+ * the write. A step stops at the first row that takes it past this, so it can
+ * run over by two reads of one document (2 MiB at most). Re-checking the rows
+ * saved by earlier steps is never skipped, and comes out of the same budget.
  */
 const STEP_BYTES = 4 << 20;
 

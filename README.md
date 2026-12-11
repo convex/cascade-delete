@@ -100,6 +100,18 @@ each write:
 - A document whose own `restrict` field points at itself doesn't block its
   own delete.
 
+The edges of that, which [DESIGN.md](./DESIGN.md) covers in full:
+
+- Only the 64 deepest levels a delete is working through are checked for
+  moves in each batch. In a tree deeper than that, some of what was far under
+  a moved document can be gone before the move is noticed.
+- `deleteRange` checks a matched document still exists before deleting it,
+  not that it still matches. A trigger that edits one out of the range in the
+  same batch doesn't save it.
+- A path of very large documents (each close to 1 MiB, dozens deep) can use
+  the whole 4 MiB re-checking itself, which slows the delete to a document a
+  batch.
+
 Progress, from your own query (so you do your own auth checks):
 
 ```ts
@@ -323,9 +335,10 @@ export const purgeOld = internalMutation({
 ```
 
 Each matched document is deleted with its rules applied. One job runs per
-table and index. If one is still going, the call joins it: its bounds are added
-to that job, and it returns the job's id and state without deleting anything
-itself. So an hourly cron with a moving cutoff never loses the newer cutoff.
+table and index. If one is still going, the call joins it: its bounds are
+queued behind the work that job already has, and it returns the job's id and
+state without deleting anything itself. A job that is `blocked` or `failed`
+still takes them, and `cascade.cancel` drops them with the rest. So an hourly cron with a moving cutoff never loses the newer cutoff.
 The bounds can be anything the index takes, including
 `q.eq("authorId", undefined)` for an unset optional field.
 

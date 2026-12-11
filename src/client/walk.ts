@@ -8,6 +8,7 @@ export type StackEntry = { frame: Frame; frameId?: string };
 /**
  * What one step may spend. `bytes` is the document data it may read: Convex
  * fails a transaction that reads more than 16 MiB, and no retry fixes that.
+ * A row read to be written is counted twice, since it is read again first.
  */
 export type Budget = { writes: number; reads: number; ranges: number; bytes: number };
 
@@ -54,10 +55,12 @@ export function recordOps(build: (q: any) => unknown): RangeOp[] {
  * rows of a range are always the work that's left.
  *
  * Nothing saved or read earlier is trusted when it's time to write. A row on
- * the stack from an earlier step is dropped, with everything queued under it,
- * unless it still points at the row that condemned it. A row read before
- * another write in this step is read again first, because that write's
- * triggers may have deleted or re-pointed it.
+ * the stack from an earlier step is dropped, with everything above it, unless
+ * it still points at the row that condemned it. A row read before another
+ * write in this step is read again first, because that write's triggers may
+ * have deleted or re-pointed it. A row matched by a range is only checked to
+ * still exist: one that a trigger moved out of the range in this same step is
+ * deleted anyway.
  */
 export async function walk(
   db: GenericDatabaseWriter<any>,
@@ -103,32 +106,42 @@ export async function walk(
     }
   };
   const popTop = () => drop(stack.length - 1, stack.length);
-  /** Reads rows one at a time until `enough` says so, or there are no more. */
-  const stream = async (q: any, enough: (docs: any[]) => boolean | Promise<boolean>) => {
+  /**
+   * Reads rows one at a time until `enough` says so, or there are no more.
+   * Each row costs `timesRead` times its size.
+   */
+  const stream = async (
+    q: any,
+    timesRead: number,
+    enough: (docs: any[]) => boolean | Promise<boolean>,
+  ) => {
     ranges++;
     const docs: any[] = [];
     for await (const doc of q) {
       docs.push(doc);
       reads++;
-      bytes += getDocumentSize(doc);
+      bytes += timesRead * getDocumentSize(doc);
       if (await enough(docs)) break;
     }
     return docs;
   };
   /**
-   * Up to `want` rows, fewer once the byte budget is spent: big rows end a
-   * step early instead of failing it.
+   * Rows to write to, up to `want` of them and no more than the read and byte
+   * budgets have room for, so big rows end a step early instead of failing
+   * it. Every row returned is written by this step, so none is read by two
+   * steps. Each is paid for twice up front: `current` reads it again.
    */
-  const take = (q: any, want: number) =>
-    stream(q, (docs) => docs.length >= want || bytes >= budget.bytes);
+  const take = (q: any, want: number) => {
+    const limit = Math.min(want, Math.max(1, budget.reads - reads));
+    return stream(q, 2, (docs) => docs.length >= limit || bytes >= budget.bytes);
+  };
   /**
-   * `doc` as it is now, if it still exists and still points at `parent`.
-   * Rows read before another write in this step are read again: that write's
+   * `doc` as it is now, if it still exists and still points at `via`. Rows
+   * read before another write in this step are read again: that write's
    * triggers may have deleted or moved them.
    */
   const current = async (table: string, doc: any, readAt: number, via?: Via) => {
     const now = writes === readAt ? doc : await db.get(table as any, doc._id);
-    if (now && now !== doc) bytes += getDocumentSize(now);
     return now && pointsAt(now, via) ? now : null;
   };
   const deleted = async (table: string, id: string) => {
@@ -145,7 +158,9 @@ export async function walk(
     (plan.into.get(table) ?? []).filter((r) => r.action === "restrict");
   const hold = async (rel: Relation, table: string, id: string) => {
     ranges++;
-    const blockedBy = await findHold(db, rel, table, id);
+    const blockedBy = await findHold(db, rel, table, id, (doc) => {
+      bytes += getDocumentSize(doc);
+    });
     if (blockedBy) reads++;
     return blockedBy;
   };
@@ -158,10 +173,11 @@ export async function walk(
   };
 
   // A saved row is still ours to delete only while it points at the row that
-  // condemned it. If the app moved it since the last step, forget it and the
-  // descendants queued above it, up to the next root. Every saved row is
-  // checked whatever the budget says, because skipping one is never safe; the
-  // bytes still count, so the rest of the step reads less.
+  // condemned it. If the app moved it since the last step, forget it and
+  // everything above it: those are its descendants, since a delete that joins
+  // a job is queued under the stack. Every saved row is checked whatever the
+  // budget says, because skipping one is never safe; the bytes still count,
+  // so the rest of the step reads less.
   for (let i = 0; i < stack.length; i++) {
     const f = stack[i].frame;
     if (f.kind !== "row" || f.root) continue;
@@ -170,9 +186,7 @@ export async function walk(
     // A row that is gone stays: an overlapping delete took it, and what was
     // under it is still ours to clear.
     if (!doc || pointsAt(doc, f.via)) continue;
-    let end = i + 1;
-    while (end < stack.length && isDescendant(stack[end].frame)) end++;
-    drop(i--, end);
+    drop(i, stack.length);
   }
 
   outer: while (stack.length > 0 && !spent()) {
@@ -193,9 +207,10 @@ export async function walk(
         continue;
       }
       for (const doc of docs) {
+        // Only the restrict checks can run out here: `take` kept to the rest.
         if (
           (writes > 0 || popped.length > 0) &&
-          (spent() || ranges + restrictRels(f.table).length > budget.ranges)
+          ranges + restrictRels(f.table).length > budget.ranges
         ) {
           break;
         }
@@ -246,7 +261,7 @@ export async function walk(
       // Rows already on the path (a cycle) count as cleared: read past them,
       // whatever the byte budget, to the first row that isn't.
       let next: any;
-      await stream(children(rel.child, rel.index, rel.field, f.id), async (docs) => {
+      await stream(children(rel.child, rel.index, rel.field, f.id), 1, async (docs) => {
         const doc = docs[docs.length - 1];
         if (await onPath(rel.child, doc._id)) return false;
         next = doc;
@@ -278,11 +293,6 @@ function pointsAt(doc: any, via?: Via) {
   return !via || doc[via.field] === via.id;
 }
 
-/** A frame that only exists because of the row frame below it. */
-function isDescendant(frame: Frame) {
-  return frame.kind === "row" && !frame.root;
-}
-
 /**
  * The row that `rel`, a restrict relation into `table`, holds against
  * deleting `id`. A row's reference to itself is no blocker: it goes with it.
@@ -292,11 +302,13 @@ async function findHold(
   rel: Relation,
   table: string,
   id: string,
+  onRead: (doc: any) => void,
 ): Promise<BlockedBy | undefined> {
   const hits = await db
     .query(rel.child)
     .withIndex(rel.index, (q: any) => q.eq(rel.field, id))
     .take(2);
+  hits.forEach(onRead);
   const hit = hits.find((h) => h._id !== id);
   return hit && { table: rel.child, id: hit._id, field: rel.field, parentTable: table, parentId: id };
 }
@@ -310,7 +322,7 @@ export async function rootBlocker(
 ): Promise<BlockedBy | undefined> {
   for (const rel of plan.into.get(table) ?? []) {
     if (rel.action !== "restrict") continue;
-    const blockedBy = await findHold(db, rel, table, id);
+    const blockedBy = await findHold(db, rel, table, id, () => {});
     if (blockedBy) return blockedBy;
   }
   return undefined;

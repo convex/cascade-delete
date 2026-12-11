@@ -129,14 +129,18 @@ the app's trigger-wrapped `ctx.db`.
    `gen` doesn't match.
 2. Re-read every saved row. A row frame remembers the reference that condemned
    it (`via`: field and parent id). If the row no longer points there, the app
-   moved it since the last step: drop its frame and the frames queued above it,
-   up to the next root. A row that is gone keeps its frame, so what was under it
-   is still cleared.
+   moved it since the last step: drop its frame and every frame above it. Those
+   are its descendants, because a delete that joins a job is queued under the
+   stack, never between a row and its children. A row that is gone keeps its
+   frame, so what was under it is still cleared. These re-reads are never
+   skipped and count toward the byte budget.
 3. Work the top frame while the budget lasts. The defaults are 128 writes,
    about 4 MiB read and about 2k range reads, and the write budget shrinks on
-   failure. Rows are read one at a time and their size is counted, so a step
-   stops reading once it is past the byte budget (it can run over by one
-   document). For each relation pointing at the frame's table:
+   failure. Rows are read one at a time and their size is counted, twice
+   for a row about to be written since it is read again first, so a step stops
+   reading once it is past the byte budget (it can run over by two reads of
+   one document). A step never reads rows to write that it has no budget left
+   to write, so no row is read by two steps. For each relation pointing at the frame's table:
    - `restrict`: read up to two rows. A hit that isn't the row itself stops the
      job as blocked.
    - `setNull`: read up to `n` rows and patch.
@@ -188,14 +192,23 @@ is created and enqueued in the caller's transaction.
   "no progress".
 - **Overlapping deletes:** a second delete of the same root, or a sweep of the
   same table and index, joins the existing job: it does no inline work, its
-  frames go on top of the job's stack, and it is told the job's real state
-  (`running`, `blocked` or `failed`). The same happens when a job for the key
+  frames are queued under the job's stack, so the work in progress finishes
+  first, and it is told the job's real state (`running`, `blocked` or
+  `failed`). A stopped job still takes joins, so a cron keeps adding ranges to
+  a job that stays `blocked`; `resume` runs them and `cancel` drops them. The same happens when a job for the key
   appears during the caller's inline step (a trigger started one): the frames
   and counts of that step are added to the job. Nested roots both run and both
   tolerate rows that have already gone.
 - **Rows moved mid-delete:** see step 2. Only frames in the loaded window are
   checked, so a moved ancestor more than 64 frames down is noticed when the
   stack shrinks back to it; what was queued above it has been deleted by then.
+  A row matched by a range is only checked to still exist: a trigger that
+  moves one out of the range's bounds in the same step doesn't save it.
+- **Paths of very large rows:** step 2 re-reads every loaded row frame
+  whatever the budget. Once those reads pass the byte budget, the step does
+  one unit of work and stops, so the delete crawls. If the loaded frames
+  together pass Convex's 16 MiB read limit (64 rows of 300 KB would), the
+  step fails every time and the job ends `failed`.
 - **Triggers:** they fire on every write because the step uses the app's
   builder. A trigger that does `(await ctx.db.get(parentId))!` will break
   whenever a parent goes before its children. The docs will say to guard it.
