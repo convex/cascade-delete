@@ -190,12 +190,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           frames: Array<{
             frame:
               | {
-                id: string;
-                kind: "row";
-                root: boolean;
-                table: string;
-                via?: { field: string; id: string };
-              }
+                  id: string;
+                  kind: "row";
+                  root: boolean;
+                  table: string;
+                  via?: { field: string; id: string };
+                }
               | {
                   index: string;
                   kind: "range";
