@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { Linter } from "eslint";
 import tseslint from "typescript-eslint";
 import cascadePlugin, {
@@ -850,6 +850,94 @@ describe("no-direct-delete: db.table(name).delete(id) through variables", () => 
       [25, "unverifiable-delete"],
     ]);
   });
+
+  test("a writer held in a `let` is read from every value it is given, not only the first", () => {
+    const messages = lintUntyped(`
+      export async function remove(ctx, id, cond, pick) {
+        let writer = ctx.db.table("reactions");
+        if (cond) writer = ctx.db.table("workspaces");
+        await writer.delete(id);                           // line 5: it can be workspaces
+        let leaf = ctx.db.table("reactions");
+        leaf = ctx.db.table("comments");
+        await leaf.delete(id);
+        let mixed = ctx.db.table("reactions");
+        mixed = pick();
+        await mixed.delete(id);                            // line 11: one value cannot be read
+        let late;
+        late = ctx.db.table("users");
+        await late.delete(id);                             // line 14
+        let store = ctx.cache;
+        store = ctx.db;
+        await store.delete("workspaces", id);              // line 17
+        let looped = ctx.db.table("reactions");
+        for (looped of pick()) await looped.delete(id);    // line 19: set by the loop
+        let other = ctx.cache.table("workspaces");
+        other = ctx.cache.table("users");
+        await other.delete(id);
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [5, "no-direct-delete"],
+      [11, "unverifiable-delete"],
+      [14, "no-direct-delete"],
+      [17, "no-direct-delete"],
+      [19, "unverifiable-delete"],
+    ]);
+    expect(messages[0].message).toContain('"workspaces"');
+    expect(messages[1].message).toContain("given more than one value");
+  });
+
+  test("with types, a reassigned table writer is not read as the table it started with", () => {
+    const messages = lintTyped(`
+      import type { BaseTableWriter, GenericDatabaseWriterWithTable } from "convex/server";
+      import type { DataModel } from "./_generated/dataModel";
+      export async function remove(
+        db: GenericDatabaseWriterWithTable<DataModel>,
+        loose: any,
+        id: any,
+        cond: boolean,
+      ) {
+        let writer: BaseTableWriter<DataModel, "reactions"> | BaseTableWriter<DataModel, "workspaces"> =
+          db.table("reactions");
+        if (cond) writer = db.table("workspaces");
+        await writer.delete(id);                           // line 13
+        let untyped: any = loose.db.table("reactions");
+        if (cond) untyped = loose.db.table("workspaces");
+        await untyped.delete(id);                          // line 16
+        let leaf: any = loose.db.table("reactions");
+        leaf = loose.db.table("reactions");
+        await leaf.delete(id);
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [13, "no-direct-delete"],
+      [16, "no-direct-delete"],
+    ]);
+    expect(messages.every((m) => m.message.includes('"workspaces"'))).toBe(true);
+  });
+
+  test("with types, a table writer that may be undefined, or one of several, is read part by part", () => {
+    const messages = lintTyped(`
+      import type { BaseTableWriter } from "convex/server";
+      import type { DataModel } from "./_generated/dataModel";
+      export async function remove(
+        leaf: BaseTableWriter<DataModel, "reactions"> | undefined,
+        parent: BaseTableWriter<DataModel, "workspaces"> | null,
+        either: BaseTableWriter<DataModel, "reactions"> | BaseTableWriter<DataModel, "users">,
+        id: any,
+      ) {
+        await leaf?.delete(id);
+        await parent?.delete(id);                          // line 11
+        await either.delete(id);                           // line 12
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [11, "no-direct-delete"],
+      [12, "no-direct-delete"],
+    ]);
+    expect(messages[0].message).toContain('"workspaces"');
+    expect(messages[1].message).toContain('"users"');
+  });
 });
 
 describe("no-direct-delete: which files are checked", () => {
@@ -919,5 +1007,70 @@ describe("no-direct-delete: which files are checked", () => {
       ...(cascadePlugin.recommended({ tables: ["workspaces"] }) as any),
     ];
     expect(linter.verify(protectedDelete, standard as any, "backend/fns/workspaces.ts")).toEqual([]);
+  });
+
+  test("the preset's default globs follow convex.json and an explicit schemaFile", () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "cascade-eslint-preset-"));
+    fs.writeFileSync(path.join(root, "convex.json"), JSON.stringify({ functions: "backend/fns/" }));
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
+    try {
+      const linter = new Linter({ configType: "flat", cwd: root });
+      const report = (preset: unknown, file: string) =>
+        listReports(
+          linter.verify(
+            protectedDelete,
+            [
+              { files: [SOURCE_GLOB], languageOptions: { parser: tseslint.parser } },
+              ...(preset as any[]),
+            ] as any,
+            path.join(root, file),
+          ),
+        );
+
+      // The folder convex.json names is checked without a `files` option.
+      const preset = cascadePlugin.recommended({ tables: ["workspaces"] });
+      expect(report(preset, "backend/fns/workspaces.ts")).toEqual([[3, "no-direct-delete"]]);
+      expect(report(preset, "backend/fns/admin/wipe.mjs")).toEqual([[3, "no-direct-delete"]]);
+      expect(report(preset, "backend/fns/_generated/server.js")).toEqual([]);
+      expect(report(preset, "backend/fns/workspaces.test.ts")).toEqual([]);
+      // A `convex/` folder is still checked, and other folders still are not.
+      expect(report(preset, "convex/workspaces.ts")).toEqual([[3, "no-direct-delete"]]);
+      expect(report(preset, "backend/other/workspaces.ts")).toEqual([]);
+      // `configs.recommended` has the same globs.
+      const plain = cascadePlugin.configs.recommended as any[];
+      expect(plain[0].files).toEqual((preset as any[])[0].files);
+      expect(plain[0].files).toContain("backend/fns/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}");
+
+      // The folder of an explicit schemaFile is checked too.
+      const withSchema = cascadePlugin.recommended({
+        tables: ["workspaces"],
+        schemaFile: "./server/db/schema.ts",
+      });
+      expect(report(withSchema, "server/db/workspaces.ts")).toEqual([[3, "no-direct-delete"]]);
+      expect(report(withSchema, "backend/fns/workspaces.ts")).toEqual([[3, "no-direct-delete"]]);
+      expect(report(withSchema, "server/other.ts")).toEqual([]);
+
+      // `files` replaces all of it.
+      const custom = cascadePlugin.recommended({
+        tables: ["workspaces"],
+        schemaFile: "server/db/schema.ts",
+        files: ["api/**/*.ts"],
+      });
+      expect(report(custom, "api/workspaces.ts")).toEqual([[3, "no-direct-delete"]]);
+      expect(report(custom, "backend/fns/workspaces.ts")).toEqual([]);
+      expect(report(custom, "server/db/workspaces.ts")).toEqual([]);
+
+      // A convex.json that names no folder, a folder outside the project, or
+      // nothing readable leaves the default alone.
+      for (const content of ["{}", JSON.stringify({ functions: "../elsewhere" }), "{ not json"]) {
+        fs.writeFileSync(path.join(root, "convex.json"), content);
+        expect((cascadePlugin.configs.recommended as any[])[0].files, content).toEqual([
+          "**/convex/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}",
+        ]);
+      }
+    } finally {
+      cwd.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

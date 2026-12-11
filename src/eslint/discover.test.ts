@@ -1673,3 +1673,627 @@ describe("syntax errors", () => {
   });
 });
 
+
+/** A published component: `<name>/convex.config` -> `dist/component/convex.config.js`. */
+function createComponentPackage(name: string, componentName: string): Record<string, string> {
+  const dir = `node_modules/${name}`;
+  const entry = { default: "./dist/component/convex.config.js" };
+  return {
+    [`${dir}/package.json`]: JSON.stringify({
+      name,
+      type: "module",
+      exports: { "./convex.config": entry, "./convex.config.js": entry },
+    }),
+    [`${dir}/dist/component/convex.config.js`]: `import { defineComponent } from "convex/server";\nconst component = defineComponent("${componentName}");\nexport default component;\n`,
+  };
+}
+
+const ONE_ARGUMENT_DELETE = `
+export async function remove(ctx: any, id: any) {
+  await ctx.db.delete(id);
+}
+`;
+
+describe("deciding that a project does not install the component", () => {
+  const createApp = (config: string, extra: Record<string, string> = {}) =>
+    createProject({
+      "package.json": "{}",
+      ...createComponentPackage("@convex-dev/workpool", "workpool"),
+      ...createComponentPackage("@convex-dev/cascade-delete", "cascadeDelete"),
+      "convex/convex.config.ts": `import { defineApp } from "convex/server";\n${config}\n`,
+      "convex/schema.ts": SCHEMA,
+      "convex/posts.ts": `export const a = 1;\n`,
+      ...extra,
+    });
+  const lintApp = (root: string) => listMessageIds(lintCode(root, "convex/posts.ts", LEAF_DELETE));
+
+  test("a convex.config.ts whose installs are all read, and none is this package, has no rules", () => {
+    const withoutIt: Record<string, [string, Record<string, string>?]> = {
+      "no component at all": [`export default defineApp();`],
+      "another package": [
+        `import workpool from "@convex-dev/workpool/convex.config";
+         const app = defineApp();
+         app.use(workpool);
+         export default app;`,
+      ],
+      "another package, twice and with options": [
+        `import workpool from "@convex-dev/workpool/convex.config.js";
+         const app = defineApp();
+         app.use(workpool, { name: "emails" });
+         if (process.env.SMS) app.use(workpool, { name: "sms" });
+         export default app;`,
+      ],
+      "a local component": [
+        `import counters from "./counters/convex.config";
+         const app = defineApp();
+         app.use(counters);
+         export default app;`,
+        {
+          "convex/counters/convex.config.ts": `import { defineComponent } from "convex/server";\nexport default defineComponent("counters");\n`,
+        },
+      ],
+    };
+    for (const [label, [config, extra]] of Object.entries(withoutIt)) {
+      expect(lintApp(createApp(config, extra)), label).toEqual([]);
+    }
+  });
+
+  test("a convex.config.ts that could install it in a way the rule cannot read fails closed", () => {
+    const unreadable: Record<string, [string, Record<string, string>?]> = {
+      "the app is handed to a helper": [
+        `import { setup } from "./components";
+         const app = defineApp();
+         setup(app);
+         export default app;`,
+        {
+          "convex/components.ts": `import cascadeDelete from "@convex-dev/cascade-delete/convex.config";\nexport function setup(app: any) { app.use(cascadeDelete); }\n`,
+        },
+      ],
+      "the app goes by a second name": [
+        `import installed from "@/vendor/installed";
+         const app = defineApp();
+         const same = app;
+         same.use(installed);
+         export default app;`,
+      ],
+      "the method is picked by a string": [
+        `import installed from "@/vendor/installed";
+         const app = defineApp();
+         app["use"](installed);
+         export default app;`,
+      ],
+      "the app is not a const": [
+        `import workpool from "@convex-dev/workpool/convex.config";
+         let app = defineApp();
+         app.use(workpool);
+         export default app;`,
+      ],
+      "the component is spread in": [
+        `import workpool from "@convex-dev/workpool/convex.config";
+         const app = defineApp();
+         app.use(...[workpool]);
+         export default app;`,
+      ],
+      "the component is built by a call": [
+        `import { pick } from "./components";
+         const app = defineApp();
+         app.use(pick());
+         export default app;`,
+      ],
+      "the import is a tsconfig path alias": [
+        `import installed from "@/vendor/installed/convex.config";
+         const app = defineApp();
+         app.use(installed);
+         export default app;`,
+      ],
+      "the package is not installed": [
+        `import mystery from "@acme/mystery/convex.config";
+         const app = defineApp();
+         app.use(mystery);
+         export default app;`,
+      ],
+      "a local file re-exports this package's component": [
+        `import installed from "./vendor";
+         const app = defineApp();
+         app.use(installed);
+         export default app;`,
+        {
+          "convex/vendor.ts": `import installed from "@convex-dev/cascade-delete/convex.config";\nexport default installed;\n`,
+        },
+      ],
+      "another package re-exports this package's component": [
+        `import kit from "@acme/kit/convex.config";
+         const app = defineApp();
+         app.use(kit);
+         export default app;`,
+        {
+          ...createComponentPackage("@acme/kit", "unused"),
+          "node_modules/@acme/kit/dist/component/convex.config.js": `export { default } from "@convex-dev/cascade-delete/convex.config";\n`,
+        },
+      ],
+      "a copy of the component kept in the project": [
+        `import installed from "./vendored/convex.config";
+         const app = defineApp();
+         app.use(installed);
+         export default app;`,
+        {
+          "convex/vendored/convex.config.ts": `import { defineComponent } from "convex/server";\nexport default defineComponent("cascadeDelete");\n`,
+        },
+      ],
+      "there is no default export": [
+        `import workpool from "@convex-dev/workpool/convex.config";
+         export const app = defineApp();
+         app.use(workpool);`,
+      ],
+    };
+    for (const [label, [config, extra]] of Object.entries(unreadable)) {
+      expect(lintApp(createApp(config, extra)), label).toEqual(["discovery-incomplete"]);
+    }
+  });
+});
+
+describe("a functions directory with no convex.config.ts", () => {
+  test("cannot install the component, so its deletes pass without { tables: [] }", () => {
+    const conventional = createProject({
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/users.ts": `export const a = 1;\n`,
+    });
+    for (const code of [LEAF_DELETE, PROTECTED_DELETE, ONE_ARGUMENT_DELETE]) {
+      expect(lintCode(conventional, "convex/workspaces.ts", code)).toEqual([]);
+      expect(lintCode(conventional, "convex/admin/wipe.ts", code)).toEqual([]);
+    }
+
+    // No schema, but generated code: convex.json names the folder.
+    const generated = createProject({
+      "package.json": "{}",
+      "convex.json": JSON.stringify({ functions: "backend" }),
+      "backend/_generated/server.js": `export const mutation = () => {};\n`,
+      "backend/users.ts": `export const a = 1;\n`,
+    });
+    expect(lintCode(generated, "backend/users.ts", ONE_ARGUMENT_DELETE)).toEqual([]);
+  });
+
+  test("is still checked when it has rules, or when options point the rule at some", () => {
+    // A defineCascade(...) call is read as always.
+    const withRules = createProject({
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/lib/cascade.ts": CASCADE.replace("./schema", "../schema"),
+    });
+    expectRuleWorks(withRules, "convex/workspaces.ts");
+
+    // defineCascade that is named but never called in a way the rule can read.
+    const wrapped = createProject({
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/cascade.ts": `
+        import * as lib from "@convex-dev/cascade-delete";
+        const define = lib["defineCascade"];
+        export const rules = define(components.cascadeDelete, schema, { users: { workspaceId: "cascade" } });
+      `,
+    });
+    expect(listMessageIds(lintCode(wrapped, "convex/workspaces.ts", LEAF_DELETE))).toEqual([
+      "discovery-incomplete",
+    ]);
+
+    // An unreadable file may hold the call.
+    const broken = createProject({
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/cascade.ts": `export const rules = defineCascade(components.cascadeDelete, schema, {;\n`,
+    });
+    expect(listMessageIds(lintCode(broken, "convex/workspaces.ts", LEAF_DELETE))).toEqual([
+      "discovery-incomplete",
+    ]);
+
+    // schemaFile or cascadeFile says the project has rules to find.
+    const configured = createProject({
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/users.ts": `export const a = 1;\n`,
+      "shared/cascade.ts": CASCADE,
+    });
+    expect(
+      listMessageIds(
+        lintCode(configured, "convex/workspaces.ts", LEAF_DELETE, {
+          schemaFile: "convex/schema.ts",
+        }),
+      ),
+    ).toEqual(["discovery-incomplete"]);
+    expectRuleWorks(configured, "convex/workspaces.ts", { cascadeFile: "shared/cascade.ts" });
+  });
+
+  test("is not taken for one when a schema.ts is all that marks the folder", () => {
+    // Shared helpers with a file called schema.ts, in a repository whose Convex
+    // app (which may well have rules) is somewhere the search does not reach.
+    const files = {
+      "repo/.git/HEAD": "ref: refs/heads/main\n",
+      "repo/packages/helpers/src/schema.ts": `export const shape = {};\n`,
+      "repo/packages/helpers/src/remove.ts": `export const a = 1;\n`,
+    };
+    const guessed = createProject(files);
+    expect(
+      listMessageIds(
+        lintCode(path.join(guessed, "repo"), "packages/helpers/src/remove.ts", LEAF_DELETE),
+      ),
+    ).toEqual(["discovery-incomplete"]);
+
+    // Generated code next to it does mark a functions directory.
+    const real = createProject({
+      ...files,
+      "repo/packages/helpers/src/_generated/server.js": `export const mutation = () => {};\n`,
+    });
+    expect(
+      lintCode(path.join(real, "repo"), "packages/helpers/src/remove.ts", LEAF_DELETE),
+    ).toEqual([]);
+
+    // A folder that is no functions directory at all is reported as before.
+    const none = createProject({
+      "repo/.git/HEAD": "ref: refs/heads/main\n",
+      "repo/package.json": "{}",
+      "repo/src/remove.ts": `export const a = 1;\n`,
+    });
+    expect(
+      listMessageIds(lintCode(path.join(none, "repo"), "src/remove.ts", LEAF_DELETE)),
+    ).toEqual(["discovery-incomplete"]);
+  });
+});
+
+describe("options and components", () => {
+  const WIDGETS = {
+    "package.json": "{}",
+    "convex/convex.config.ts": `
+      import { defineApp } from "convex/server";
+      import cascadeDelete from "@convex-dev/cascade-delete/convex.config";
+      import widgets from "./widgets/convex.config";
+      const app = defineApp();
+      app.use(cascadeDelete);
+      app.use(widgets);
+      export default app;
+    `,
+    "convex/schema.ts": SCHEMA,
+    "convex/cascade.ts": CASCADE,
+    "convex/widgets/convex.config.ts": `
+      import { defineComponent } from "convex/server";
+      import cascadeDelete from "@convex-dev/cascade-delete/convex.config";
+      const component = defineComponent("widgets");
+      component.use(cascadeDelete);
+      export default component;
+    `,
+    // The component keeps its schema in a subfolder, where it is not found unaided.
+    "convex/widgets/db/schema.ts": `
+      export default defineSchema({
+        widgets: defineTable({ name: v.string() }),
+        parts: defineTable({ widgetId: v.id("widgets") }),
+      });
+    `,
+    "convex/widgets/cascade.ts": `
+      export const rules = defineCascade(components.cascadeDelete, schema, {
+        parts: { widgetId: "cascade" },
+      });
+    `,
+  };
+  const deleteFrom = (table: string) =>
+    `export async function remove(ctx: any, id: any) {\n  await ctx.db.delete("${table}", id);\n}\n`;
+
+  test("in a component inside the app, the message names a way out that works there", () => {
+    const root = createProject(WIDGETS);
+    for (const options of [
+      undefined,
+      { tables: [] },
+      { tables: ["workspaces"] },
+      { schemaFile: "convex/schema.ts" },
+    ]) {
+      const label = JSON.stringify(options);
+      const messages = lintCode(root, "convex/widgets/parts.ts", deleteFrom("parts"), options);
+      expect(listMessageIds(messages), label).toEqual(["discovery-incomplete"]);
+      // The app's options are not used here, so the message must not offer them.
+      expect(messages[0].message, label).not.toContain("tables: []");
+      expect(messages[0].message, label).toContain("convex/widgets");
+      expect(messages[0].message, label).toContain('"off"');
+      expect(messages[0].message, label).toContain("schemaFile");
+    }
+    // The app's own files keep the usual advice.
+    fs.rmSync(path.join(root, "convex/cascade.ts"));
+    vi.useFakeTimers({ now: Date.now() + 5_000 });
+    const inApp = lintCode(root, "convex/workspaces.ts", LEAF_DELETE);
+    expect(listMessageIds(inApp)).toEqual(["discovery-incomplete"]);
+    expect(inApp[0].message).toContain("tables: []");
+  });
+
+  test("options that point into a component describe that component", () => {
+    const root = createProject(WIDGETS);
+    for (const options of [
+      { schemaFile: "convex/widgets/db/schema.ts", cascadeFile: "convex/widgets/cascade.ts" },
+      { tables: ["widgets"], schemaFile: "convex/widgets/db/schema.ts" },
+    ]) {
+      const label = JSON.stringify(options);
+      const lint = (table: string) =>
+        listMessageIds(lintCode(root, "convex/widgets/parts.ts", deleteFrom(table), options));
+      expect(lint("widgets"), label).toEqual(["no-direct-delete"]);
+      expect(lint("parts"), label).toEqual([]);
+      // "workspaces" is the app's table, and means nothing in the component.
+      expect(lint("workspaces"), label).toEqual([]);
+    }
+  });
+
+  test("with only cascadeFile set, outside the functions directory, the schema is found from the linted file", () => {
+    const monorepo = createProject({
+      "package.json": "{}",
+      "apps/web/package.json": "{}",
+      "apps/web/convex/schema.ts": SCHEMA,
+      "packages/shared/cascade.ts": CASCADE,
+    });
+    expectRuleWorks(monorepo, "apps/web/convex/workspaces.ts", {
+      cascadeFile: "packages/shared/cascade.ts",
+    });
+
+    const custom = createProject({
+      "backend/convex.config.ts": `export default defineApp();\n`,
+      "backend/schema.ts": SCHEMA,
+      "shared/cascade.ts": CASCADE,
+    });
+    expectRuleWorks(custom, "backend/workspaces.ts", { cascadeFile: "shared/cascade.ts" });
+
+    // Nothing above either file: the message names both places it looked from.
+    const nowhere = createProject({
+      "repo/.git/HEAD": "ref: refs/heads/main\n",
+      "repo/shared/cascade.ts": CASCADE,
+      "repo/src/remove.ts": `export const a = 1;\n`,
+    });
+    const messages = lintCode(path.join(nowhere, "repo"), "src/remove.ts", LEAF_DELETE, {
+      cascadeFile: "shared/cascade.ts",
+    });
+    expect(listMessageIds(messages)).toEqual(["discovery-incomplete"]);
+    expect(messages[0].message).toContain("shared/cascade.ts");
+    expect(messages[0].message).toContain("src/remove.ts");
+  });
+});
+
+describe("schemas the runtime accepts", () => {
+  const withEvents = (events: string, before = "") => `
+    import { defineSchema, defineTable } from "convex/server";
+    import { v } from "convex/values";
+    ${before}
+    export default defineSchema({
+      workspaces: defineTable({ name: v.string() }),
+      users: defineTable({ workspaceId: v.id("workspaces") }),
+      events: ${events},
+    });
+  `;
+  const rulesFor = (events: string) => `
+    export const rules = defineCascade(components.cascadeDelete, schema, {
+      users: { workspaceId: "noAction" },
+      events: ${events},
+    });
+  `;
+
+  test("a table defined as a union of objects has the fields of every member", () => {
+    const union = withEvents(`defineTable(
+      v.union(
+        v.object({ kind: v.literal("joined"), userId: v.id("users") }),
+        v.object({ kind: v.literal("left"), userId: v.id("users"), workspaceId: v.id("workspaces") }),
+      ),
+    ).index("by_userId", ["userId"])`);
+    expect(
+      analyzeProtectedTables(union, rulesFor(`{ userId: "cascade", workspaceId: "noAction" }`)),
+    ).toEqual({ status: "ok", tables: new Set(["users"]), reasons: [] });
+    // A field that only one member has.
+    expect(
+      analyzeProtectedTables(union, rulesFor(`{ userId: "noAction", workspaceId: "cascade" }`)),
+    ).toEqual({ status: "ok", tables: new Set(["workspaces"]), reasons: [] });
+
+    // Members held in consts, a union inside the union, and a nullable id in one member.
+    const nested = withEvents(
+      `defineTable(v.union(joined, v.union(left, v.object({ kind: v.literal("gone"), userId: v.null() }))))`,
+      `const joined = v.object({ kind: v.literal("joined"), userId: v.id("users") });
+       const left = v.object({ kind: v.literal("left"), userId: v.union(v.id("users"), v.null()) });`,
+    );
+    expect(analyzeProtectedTables(nested, rulesFor(`{ userId: "setNull" }`))).toEqual({
+      status: "ok",
+      tables: new Set(["users"]),
+      reasons: [],
+    });
+  });
+
+  test("a union table's field that differs between members is read as the runtime reads it", () => {
+    // Two tables' ids across the members: not one table's id, as in resolvePlan.
+    const twoTables = withEvents(`defineTable(
+      v.union(
+        v.object({ ownerId: v.id("users") }),
+        v.object({ ownerId: v.id("workspaces") }),
+      ),
+    )`);
+    const mixed = analyzeProtectedTables(twoTables, rulesFor(`{ ownerId: "cascade" }`));
+    expect(mixed.status).toBe("incomplete");
+    expect(mixed.reasons.join("\n")).toContain("not a v.id(...) of exactly one table");
+
+    // A member that cannot be read leaves the field unknown, never quietly skipped.
+    const opaque = withEvents(`defineTable(v.union(v.object({ ownerId: v.id("users") }), makeMember()))`);
+    const unread = analyzeProtectedTables(opaque, rulesFor(`{ ownerId: "cascade" }`));
+    expect(unread.status).toBe("incomplete");
+    expect(unread.reasons.join("\n")).toContain('table "events"');
+    // A table nobody has a rule on is not read at all.
+    expect(analyzeProtectedTables(opaque, rulesFor(`{}`)).status).toBe("ok");
+  });
+
+  test("nullable(...) from convex-helpers/validators is read as an id or null", () => {
+    const schema = (imports: string, field: string) =>
+      withEvents(`defineTable({ userId: ${field} })`, imports);
+    const rules = rulesFor(`{ userId: "setNull" }`);
+    const readable: Record<string, [string, string]> = {
+      "the helper": [`import { nullable } from "convex-helpers/validators";`, `nullable(v.id("users"))`],
+      "the helper under another name": [
+        `import { nullable as orNull } from "convex-helpers/validators";`,
+        `orNull(v.id("users"))`,
+      ],
+      "the helper around optional": [
+        `import { nullable } from "convex-helpers/validators";`,
+        `v.optional(nullable(v.id("users")))`,
+      ],
+      "the helper from the namespace": [
+        `import * as helpers from "convex-helpers/validators";`,
+        `helpers.nullable(v.id("users"))`,
+      ],
+    };
+    for (const [label, [imports, field]] of Object.entries(readable)) {
+      expect(analyzeProtectedTables(schema(imports, field), rules), label).toEqual({
+        status: "ok",
+        tables: new Set(["users"]),
+        reasons: [],
+      });
+    }
+
+    // A function that only shares the name is not the helper.
+    const lookalikes: Record<string, [string, string]> = {
+      "a local function": [`const nullable = (validator: any) => validator;`, `nullable(v.id("users"))`],
+      "an import from somewhere else": [`import { nullable } from "./validators";`, `nullable(v.id("users"))`],
+      "another helper of the package": [
+        `import { literals } from "convex-helpers/validators";`,
+        `literals(v.id("users"))`,
+      ],
+      "no import at all": [``, `nullable(v.id("users"))`],
+    };
+    for (const [label, [imports, field]] of Object.entries(lookalikes)) {
+      const analysis = analyzeProtectedTables(schema(imports, field), rules);
+      expect(analysis.status, label).toBe("incomplete");
+      expect(analysis.reasons.join("\n"), label).toContain("events.userId");
+    }
+  });
+});
+
+describe("rules changed where the reader used not to look", () => {
+  const leaveAll = `{ users: { workspaceId: "noAction" }, reactions: { userId: "noAction" } }`;
+
+  test("a copy made with Object.assign shares the inner objects, so a write through it counts", () => {
+    const changed: Record<string, string> = {
+      "a nested property of the copy is assigned": `const copy = Object.assign({}, myRules);\ncopy.users.workspaceId = "cascade";`,
+      "the copy is made from several objects": `const copy = Object.assign({}, {}, myRules);\ncopy.users.workspaceId = "cascade";`,
+      "the copy is handed to other code": `tighten(Object.assign({}, myRules));`,
+      "it is copied onto an object that exists already": `Object.assign(shared, myRules);`,
+    };
+    for (const [label, statement] of Object.entries(changed)) {
+      const analysis = analyzeProtectedTables(
+        SCHEMA,
+        `
+        const myRules = ${leaveAll};
+        ${statement}
+        export const rules = defineCascade(components.cascadeDelete, schema, myRules);`,
+      );
+      expect(analysis.status, label).toBe("incomplete");
+      expect(analysis.reasons.join("\n"), label).toContain('"myRules"');
+    }
+
+    // A copy that is only read changes nothing.
+    expect(
+      analyzeProtectedTables(
+        SCHEMA,
+        `
+        const myRules = ${leaveAll};
+        const copy = Object.assign({}, myRules);
+        console.log(copy.users.workspaceId);
+        export const rules = defineCascade(components.cascadeDelete, schema, myRules);`,
+      ),
+    ).toEqual({ status: "ok", tables: new Set(), reasons: [] });
+  });
+
+  test("an object reached through a namespace import that the importing file writes to is not read as final", () => {
+    const files = (statement: string) => ({
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/ruleSet.ts": `export const myRules = ${leaveAll};\n`,
+      "convex/cascade.ts": `
+        import * as R from "./ruleSet";
+        ${statement}
+        export const rules = defineCascade(components.cascadeDelete, schema, R.myRules);
+      `,
+    });
+    for (const statement of [
+      `R.myRules.users.workspaceId = "cascade";`,
+      `R["myRules"].users = { workspaceId: "cascade" };`,
+      `tighten(R);`,
+      `const { myRules: mine } = R;\nmine.users.workspaceId = "cascade";`,
+    ]) {
+      const changed = createProject(files(statement));
+      const result = discoverProtectedTablesDetailed(path.join(changed, "convex/a.ts"), {
+        cwd: changed,
+      });
+      expect(result.status, statement).toBe("incomplete");
+      expect(result.reasons.join("\n"), statement).toContain('"R" is');
+      expect(result.reasons.join("\n"), statement).toContain("convex/cascade.ts:3");
+    }
+
+    const untouched = createProject(files(`console.log(R.myRules.users);`));
+    expect(
+      discoverProtectedTablesDetailed(path.join(untouched, "convex/a.ts"), { cwd: untouched }),
+    ).toEqual({ status: "ok", tables: new Set(), reasons: [] });
+  });
+
+  test("a type-only export in a barrel file does not hide the value of the same name", () => {
+    const root = createProject({
+      "package.json": "{}",
+      "convex/tables/index.ts": `
+        export type { sharedTables } from "./types";
+        export { type Shape, type sharedRules } from "./types";
+        export * from "./shared";
+      `,
+      "convex/tables/types.ts": `
+        export type sharedTables = Record<string, unknown>;
+        export type sharedRules = Record<string, unknown>;
+        export type Shape = unknown;
+      `,
+      "convex/tables/shared.ts": `
+        import { defineTable } from "convex/server";
+        import { v } from "convex/values";
+        export const sharedTables = {
+          users: defineTable({ workspaceId: v.id("workspaces") }),
+        };
+        export const sharedRules = { users: { workspaceId: "cascade" } };
+      `,
+      "convex/schema.ts": `
+        import { defineSchema, defineTable } from "convex/server";
+        import { v } from "convex/values";
+        import { sharedTables } from "./tables";
+        export default defineSchema({
+          workspaces: defineTable({ name: v.string() }),
+          ...sharedTables,
+        });
+      `,
+      "convex/cascade.ts": `
+        import { sharedRules } from "./tables";
+        export const rules = defineCascade(components.cascadeDelete, schema, sharedRules);
+      `,
+    });
+    expect(
+      discoverProtectedTablesDetailed(path.join(root, "convex/a.ts"), { cwd: root }),
+    ).toEqual({ status: "ok", tables: new Set(["workspaces"]), reasons: [] });
+  });
+});
+
+describe("folders that cannot be read", () => {
+  test.skipIf(process.getuid?.() === 0)(
+    "a subfolder without permission is named, and the tables already found are kept",
+    () => {
+      const root = createProject({
+        "package.json": "{}",
+        "convex/schema.ts": SCHEMA,
+        "convex/locked/more.ts": `export const a = 1;\n`,
+        "convex/rules.ts": CASCADE,
+      });
+      fs.chmodSync(path.join(root, "convex/locked"), 0o000);
+      try {
+        const result = discoverProtectedTablesDetailed(path.join(root, "convex/workspaces.ts"), {
+          cwd: root,
+        });
+        expect(result.status).toBe("incomplete");
+        expect([...result.tables]).toEqual(["workspaces"]);
+        expect(result.reasons).toHaveLength(1);
+        expect(result.reasons[0]).toContain("convex/locked");
+        expect(result.reasons[0]).toContain("EACCES");
+      } finally {
+        fs.chmodSync(path.join(root, "convex/locked"), 0o755);
+      }
+    },
+  );
+});
