@@ -1726,6 +1726,24 @@ describe("deciding that a project does not install the component", () => {
          if (process.env.SMS) app.use(workpool, { name: "sms" });
          export default app;`,
       ],
+      "a default export checked with satisfies": [
+        `import workpool from "@convex-dev/workpool/convex.config";
+         const app = defineApp();
+         app.use(workpool);
+         export default app satisfies AppDefinition;`,
+      ],
+      "a default export in parentheses": [
+        `import workpool from "@convex-dev/workpool/convex.config";
+         const app = defineApp();
+         app.use(workpool);
+         export default (app);`,
+      ],
+      "a default export with a cast": [
+        `import workpool from "@convex-dev/workpool/convex.config";
+         const app = defineApp();
+         app.use(workpool);
+         export default (app as AppDefinition)!;`,
+      ],
       "a local component": [
         `import counters from "./counters/convex.config";
          const app = defineApp();
@@ -1758,6 +1776,12 @@ describe("deciding that a project does not install the component", () => {
          const same = app;
          same.use(installed);
          export default app;`,
+      ],
+      "the app is cast where it is handed on": [
+        `import { setup } from "./components";
+         const app = defineApp();
+         setup(app as any);
+         export default app as any;`,
       ],
       "the method is picked by a string": [
         `import installed from "@/vendor/installed";
@@ -1868,6 +1892,39 @@ describe("a functions directory with no convex.config.ts", () => {
       "backend/users.ts": `export const a = 1;\n`,
     });
     expect(lintCode(generated, "backend/users.ts", ONE_ARGUMENT_DELETE)).toEqual([]);
+  });
+
+  test("is found by its generated code alone, next to a package.json", () => {
+    // A second app with no schema.ts and no convex.config.ts, both optional in Convex.
+    const simple = {
+      "apps/simple/package.json": "{}",
+      "apps/simple/convex/_generated/server.js": `export const mutation = () => {};\n`,
+      "apps/simple/convex/tasks.ts": `export const a = 1;\n`,
+    };
+    const alone = createProject({ "package.json": "{}", ...simple });
+    for (const code of [LEAF_DELETE, PROTECTED_DELETE, ONE_ARGUMENT_DELETE]) {
+      expect(lintCode(alone, "apps/simple/convex/tasks.ts", code)).toEqual([]);
+    }
+
+    // It is not judged by the rules of the app at the repository root.
+    const besideRoot = createProject({
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/cascade.ts": CASCADE,
+      ...simple,
+    });
+    expect(lintCode(besideRoot, "apps/simple/convex/tasks.ts", PROTECTED_DELETE)).toEqual([]);
+    expectRuleWorks(besideRoot, "convex/workspaces.ts");
+
+    // A convex/ folder with neither generated code nor a schema marks nothing.
+    const bare = createProject({
+      "repo/.git/HEAD": "ref: refs/heads/main\n",
+      "repo/package.json": "{}",
+      "repo/convex/tasks.ts": `export const a = 1;\n`,
+    });
+    expect(
+      listMessageIds(lintCode(path.join(bare, "repo"), "convex/tasks.ts", LEAF_DELETE)),
+    ).toEqual(["discovery-incomplete"]);
   });
 
   test("is still checked when it has rules, or when options point the rule at some", () => {
@@ -2009,6 +2066,7 @@ describe("options and components", () => {
       expect(messages[0].message, label).toContain("convex/widgets");
       expect(messages[0].message, label).toContain('"off"');
       expect(messages[0].message, label).toContain("schemaFile");
+      expect(messages[0].message, label).toContain('"tables" on its own cannot');
     }
     // The app's own files keep the usual advice.
     fs.rmSync(path.join(root, "convex/cascade.ts"));
@@ -2051,6 +2109,28 @@ describe("options and components", () => {
       "shared/cascade.ts": CASCADE,
     });
     expectRuleWorks(custom, "backend/workspaces.ts", { cascadeFile: "shared/cascade.ts" });
+
+    // A file that happens to be called schema.ts beside the rules file is not the app's schema.
+    const lookalike = createProject({
+      "package.json": "{}",
+      "apps/web/convex/convex.config.ts": AUTH_APP["convex/convex.config.ts"],
+      "apps/web/convex/schema.ts": SCHEMA,
+      "packages/shared/schema.ts": `export const userShape = { name: "string" };\n`,
+      "packages/shared/cascade.ts": CASCADE,
+    });
+    expectRuleWorks(lookalike, "apps/web/convex/workspaces.ts", {
+      cascadeFile: "packages/shared/cascade.ts",
+    });
+    // With no functions directory above the linted file, the one guessed from the rules file is used.
+    const guessedOnly = createProject({
+      "repo/.git/HEAD": "ref: refs/heads/main\n",
+      "repo/backend/schema.ts": SCHEMA,
+      "repo/backend/lib/cascade.ts": CASCADE,
+      "repo/src/remove.ts": `export const a = 1;\n`,
+    });
+    expectRuleWorks(path.join(guessedOnly, "repo"), "src/remove.ts", {
+      cascadeFile: "backend/lib/cascade.ts",
+    });
 
     // Nothing above either file: the message names both places it looked from.
     const nowhere = createProject({

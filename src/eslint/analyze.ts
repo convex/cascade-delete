@@ -1310,8 +1310,9 @@ export function readInstalls(
       !isValueReference(reference, config)
     )
       continue;
+    // The default export itself, whatever wraps it (`export default app satisfies X`).
+    if (reference === app) continue;
     const parent = reference.parent;
-    if (compiler.isExportAssignment(parent)) continue;
     // `app.use(component)` and nothing else: any other use may install one unseen.
     const call =
       compiler.isPropertyAccessExpression(parent) &&

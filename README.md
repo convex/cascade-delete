@@ -424,9 +424,11 @@ component:
 That covers a second Convex app in the same repository, and a component folder
 inside your functions directory. Such a component is always judged by its own
 `convex.config.ts`, never by the `tables`, `schemaFile` or `cascadeFile` you set
-for the app around it. To give it options of its own, point `schemaFile` or
-`cascadeFile` at its files in a config block for that folder, or switch the
-rule off there:
+for the app around it. When the rule can't read such a component's rules there
+are two ways out: point `schemaFile` or `cascadeFile` at the component's own
+files in a config block for that folder, or switch the rule off there. `tables`
+is not one of them. On its own it is ignored inside a component, because the
+rule can't tell a `tables` you scoped to the component from the app's.
 
 ```js
 {
