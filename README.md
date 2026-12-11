@@ -111,6 +111,39 @@ const progress = useCascadeProgress(api.workspaces.deleteStatus, { id: workspace
 const { jobs, running, blocked, failed } = useCascadeJobs(api.workspaces.listJobs, {});
 ```
 
+`useCascadeDelete` follows one delete at a time. `del.state` says exactly where
+it stands:
+
+| `state` | Meaning |
+| --- | --- |
+| `idle`, `submitting` | Nothing asked yet; `remove` is in flight. |
+| `done`, `skipped` | Finished in the call; there was nothing to delete. |
+| `restricted` | A restrict rule stopped it in the first transaction. Nothing was deleted and there is no job. `blockedBy` names the row in the way. |
+| `error` | Your delete mutation threw. Nothing was deleted. |
+| `running`, `blocked`, `failed`, `canceled`, `done` | A background job (`jobId`) owns the delete; this is its state, live from your status query. |
+| `missing` | The job's record can't be seen (your status query answered `null`). Finished jobs are cleaned up after a week, so it has most likely finished, but the hook didn't see how. |
+
+Flags and counts come with it: `isActive` (`submitting` or `running`),
+`isBlocked` (`restricted` or a `blocked` job), `isFailed` (`error` or a `failed`
+job), `isDone`, `deleted`, `nulled`, `byTable`, `blockedBy`, `error`.
+
+- `del.remove(args)` resolves with what happened and never rejects: your
+  mutation's result, `{ status: "restricted", blockedBy }`, or
+  `{ status: "error", error }`. While one call is in flight another one runs
+  nothing and resolves `{ status: "busy" }`: use one hook for each thing you
+  delete at the same time.
+- `del.retry()` works whenever `canRetry` is true. It resumes a `blocked` or
+  `failed` job; after `restricted` or `error` there is no job, so it runs the
+  last `remove` again. `del.cancel()` stops a job, whenever `canCancel` is
+  true. Both reject when there is nothing to act on.
+- A job the hook saw finish stays `done` (or `canceled`) with its last counts
+  after its record is cleaned up. A job is never shown as `running` once its
+  record is gone.
+- `del.reset()` forgets a settled delete (a job carries on in the background).
+
+`useCascadeProgress` and `useCascadeJobs` report what their query says now.
+Pass `"skip"` and they are `isSkipped`, not `isLoading`.
+
 ## Guard against raw `ctx.db.delete`
 
 To make sure app code (or an agent) never accidentally bypasses your rules with

@@ -169,9 +169,13 @@ export const removeWorkspace = mutation({
   - `await cascade.list(ctx, { state?, limit? })`
   - `await cascade.cancel(ctx, jobId)` / `await cascade.retry(ctx, jobId)` / `await cascade.cleanup(ctx)`
 - Optional React hooks from `@convex-dev/cascade-delete/react`:
-  - `useCascadeDelete({ delete, status, retry?, cancel? })` — triggers delete, handles inline `done`/`restricted` and background `running`/`blocked`/`failed`/`done` uniformly.
-  - `useCascadeProgress(queryRef, args | "skip")` — live progress for a single `status` or `statusFor` query.
-  - `useCascadeJobs(listQueryRef, args | "skip")` — live job list with `running`, `blocked`, `failed`, and `activeCount` groupings.
+  - `useCascadeDelete({ delete, status, retry?, cancel? })` — drives one delete at a time and returns `{ state, jobId, deleted, nulled, byTable, blockedBy?, error?, canRetry, canCancel, remove, retry, cancel, reset, is* flags }`.
+    - `state` without a job: `idle`, `submitting`, `done`, `skipped` (nothing to delete), `restricted` (inline restrict: nothing deleted), `error` (the mutation threw). With a background job (`jobId`): `running`, `blocked`, `failed`, `canceled`, `done`, or `missing` (the status query answered `null` before the hook saw the job finish; it is never shown as `running`). A job seen `done`/`canceled` stays that way after cleanup.
+    - `isBlocked` is `restricted` or a `blocked` job; `isFailed` is `error` or a `failed` job; `isActive` is `submitting` or `running`.
+    - `remove(args)` never rejects. It resolves with the mutation's `DeleteResult`, `{ status: "restricted", blockedBy }`, `{ status: "error", error }`, or `{ status: "busy" }` (another `remove` from this hook is in flight; this call ran nothing). The delete mutation must return `cascade.delete`'s result unchanged.
+    - `retry()` (when `canRetry`): resumes a `blocked`/`failed` job via `retry`; after `restricted`/`error` it runs the last `remove` again. `cancel()` (when `canCancel`): stops a `running`/`blocked`/`failed` job via `cancel`. Both reject when there is nothing to act on. `reset()` forgets a settled delete.
+  - `useCascadeProgress(queryRef, args | "skip")` — live progress for a single `status` or `statusFor` query: `state` is `loading`, `skipped` (you passed `"skip"`), `idle` (no job), or the job's state.
+  - `useCascadeJobs(listQueryRef, args | "skip")` — live job list with `running`, `blocked`, `failed`, and `activeCount` groupings, plus `isLoading` / `isSkipped`.
 
 ## 5. Trigger safety gotcha
 
