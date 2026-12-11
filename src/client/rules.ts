@@ -29,37 +29,45 @@ type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : 
 
 type IsAny<T> = 0 extends 1 & T ? true : false;
 
+type Flatten<T> = { [K in keyof T]: T[K] };
+
 /**
- * `true` when a value of this type can hold an app table's id, at any depth.
- * `any` (from `v.any()`) hides what it holds, so it counts as holding none.
+ * What a value of this type can hold, at any depth: `"id"` for an app
+ * table's id, and `"any"` for `any` (from `v.any()`), which hides whatever is
+ * written beside it or stored in it.
  */
-type HoldsAppId<V> =
+type Held<V> =
   IsAny<V> extends true
-    ? false
+    ? "any"
     : V extends GenericId<infer N>
       ? N extends `_${string}`
-        ? false
-        : true
+        ? never
+        : "id"
       : V extends ArrayBuffer
-        ? false
+        ? never
         : V extends ReadonlyArray<infer E>
-          ? HoldsAppId<E>
+          ? Held<E>
           : V extends object
-            ? HoldsAppId<keyof V> | { [K in keyof V]-?: HoldsAppId<V[K]> }[keyof V]
-            : false;
+            ? Held<keyof V> | { [K in keyof V]-?: Held<V[K]> }[keyof V]
+            : never;
 
 /**
  * The rule a field is owed: `"one"` table's id (alone or with null) takes any
- * action, ids held any `"other"` way take only `"noAction"`, and a field that
- * holds no app table's id takes `"none"`. `resolvePlan` decides the same.
+ * action, and ids held any `"other"` way take only `"noAction"`.
+ * `resolvePlan` decides the same. Where no id is in sight but an `any` is,
+ * the id may be `"hidden"`: a `v.id` written beside a `v.any()` is an id to
+ * `resolvePlan` and `any` to TypeScript, so the type takes a `"noAction"`
+ * there without asking for it. Anything else takes `"none"`.
  */
-type RuleKind<V> = true extends HoldsAppId<V>
+type RuleKind<V> = "id" extends Held<V>
   ? [Exclude<V, null | undefined>] extends [GenericId<infer N>]
     ? IsUnion<N> extends true
       ? "other"
       : "one"
     : "other"
-  : "none";
+  : "any" extends Held<V>
+    ? "hidden"
+    : "none";
 
 /** A table's field names. A table defined as a union of objects has the fields of every member. */
 type FieldsOf<Doc> = Doc extends unknown ? Exclude<keyof Doc, "_id" | "_creationTime"> : never;
@@ -70,7 +78,7 @@ type ValueOf<Doc, F> = Doc extends unknown ? (F extends keyof Doc ? Doc[F] : nev
 /** `true` for each union-table member whose id field can't take `X` (null, or missing). */
 type Refuses<Doc, F, X> = Doc extends unknown
   ? F extends keyof Doc
-    ? true extends HoldsAppId<Doc[F]>
+    ? "id" extends Held<Doc[F]>
       ? X extends Doc[F]
         ? never
         : true
@@ -85,15 +93,52 @@ type CanClear<Doc, F> = [Refuses<Doc, F, null>] extends [never]
     ? true
     : false;
 
-type TableRules<Doc> = {
-  [F in FieldsOf<Doc> as RuleKind<ValueOf<Doc, F>> extends "none" ? never : F]: RuleKind<
-    ValueOf<Doc, F>
-  > extends "other"
+type FieldRules<Doc> = {
+  [F in FieldsOf<Doc> as RuleKind<ValueOf<Doc, F>> extends "one" | "other"
+    ? F
+    : never]: RuleKind<ValueOf<Doc, F>> extends "other"
     ? RuleSpec<"noAction">
     : CanClear<Doc, F> extends true
       ? RuleSpec
       : RuleSpec<Exclude<OnDelete, "setNull">>;
+} & {
+  [F in FieldsOf<Doc> as RuleKind<ValueOf<Doc, F>> extends "hidden" ? F : never]?: RuleSpec<"noAction">;
 };
+
+/**
+ * `true` when some of a table's rows have no named fields: a member of it is
+ * a `v.record` or a `v.any()`, whose keys aren't a list of names.
+ */
+type HasFieldlessRows<Doc> = Doc extends unknown
+  ? [FieldsOf<Doc>] extends [never]
+    ? never
+    : Record<never, never> extends Record<FieldsOf<Doc>, unknown>
+      ? true
+      : never
+  : never;
+
+/** What a table's rows can hold, in their keys or under them. */
+type HeldByRows<Doc> = Doc extends unknown
+  ? Held<FieldsOf<Doc>> | Held<Doc[FieldsOf<Doc>]>
+  : never;
+
+/**
+ * What `resolvePlan` says of a table that holds ids in rows with no named
+ * fields, as a type no rules satisfy.
+ */
+type FieldlessRowsHoldIds = {
+  "this table holds ids, but it has rows with no named fields (v.record rows), so there's no field to put an ON DELETE rule on: define it with defineTable({ ... }) or a v.union of v.object(...)s": never;
+};
+
+type TableRules<Doc> = true extends HasFieldlessRows<Doc>
+  ? "id" extends HeldByRows<Doc>
+    ? FieldlessRowsHoldIds
+    : Record<never, never>
+  : Flatten<FieldRules<Doc>>;
+
+type RulesOf<DM extends GenericDataModel, T extends TableNamesInDataModel<DM>> = TableRules<
+  DocumentByName<DM, T>
+>;
 
 /**
  * One rule for every field that holds an app table's id. Leaving one out is a
@@ -101,12 +146,25 @@ type TableRules<Doc> = {
  * on fields that can be null or missing. A field that holds ids the component
  * can't find by index (an array of ids, a union of different tables or types,
  * ids nested in an object or record) only takes `"noAction"`.
+ *
+ * A `v.id` beside a `v.any()` only takes `"noAction"` too, but TypeScript
+ * sees `any` there and can't ask for it: the startup error does. So a field
+ * typed `any` (or holding one) takes an optional `"noAction"`, which the
+ * startup check refuses where no `v.id` is written beside the `v.any()`.
  */
-export type CascadeRules<DM extends GenericDataModel> = {
-  [T in TableNamesInDataModel<DM> as [keyof TableRules<DocumentByName<DM, T>>] extends [never]
-    ? never
-    : T]: TableRules<DocumentByName<DM, T>>;
-};
+export type CascadeRules<DM extends GenericDataModel> = Flatten<
+  {
+    [T in TableNamesInDataModel<DM> as Record<never, never> extends RulesOf<DM, T>
+      ? never
+      : T]: RulesOf<DM, T>;
+  } & {
+    [T in TableNamesInDataModel<DM> as Record<never, never> extends RulesOf<DM, T>
+      ? [keyof RulesOf<DM, T>] extends [never]
+        ? never
+        : T
+      : never]?: RulesOf<DM, T>;
+  }
+>;
 
 export type DataModelOf<S> =
   S extends SchemaDefinition<GenericSchema, boolean>
@@ -148,18 +206,15 @@ function flattenUnion(members: any[]): any[] {
 const isAppTable = (table: string) => !table.startsWith("_");
 
 /**
- * The tables of every id a validator lets a value hold, at any depth.
- * `v.any()` hides what it holds, and so does a union with a `v.any()` member:
- * TypeScript sees `any` there too, so the rule type and this agree.
+ * The tables of every `v.id` written in a validator, at any depth. A `v.any()`
+ * says nothing of what it holds, but hides nothing written beside it.
  */
 function listHeldTables(validator: any): string[] {
   switch (validator.kind) {
     case "id":
       return [validator.tableName];
-    case "union": {
-      const members = flattenUnion(validator.members);
-      return members.some((m) => m.kind === "any") ? [] : members.flatMap(listHeldTables);
-    }
+    case "union":
+      return validator.members.flatMap(listHeldTables);
     case "array":
       return listHeldTables(validator.element);
     case "record":
@@ -183,7 +238,6 @@ function fieldInfo(validators: any[]): FieldInfo {
     parts: flattenUnion([validator]),
   }));
   const parts = members.flatMap((m) => m.parts);
-  if (parts.some((p) => p.kind === "any")) return null;
   const tables = [...new Set(parts.flatMap(listHeldTables))];
   if (!tables.some(isAppTable)) return null;
   if (tables.length === 1 && parts.every((p) => p.kind === "id" || p.kind === "null")) {
@@ -206,7 +260,9 @@ function fieldInfo(validators: any[]): FieldInfo {
       ? "it's an array of ids, and Convex can't index arrays"
       : holders.some((h) => flattenUnion([h]).some((p) => p.kind !== "id" && holdsAppId(p)))
         ? "its ids are nested inside an object, array or record, where no index can find them"
-        : "it's a union of different types, so no single table's delete owns it",
+        : parts.some((p) => p.kind === "any")
+          ? "it also takes v.any(), which can hold ids where no index can find them"
+          : "it's a union of different types, so no single table's delete owns it",
   };
 }
 
@@ -226,9 +282,10 @@ export function resolvePlan(
 
   for (const [table, def] of Object.entries(schema.tables) as [string, any][]) {
     // A table's rows are one object, or a union of objects: a field's
-    // validators are the ones each member gives it. Rows that are `v.any()`
-    // are opaque. Rows with no named fields (`v.record`) have nothing to hang
-    // a rule on, so they can't hold ids.
+    // validators are the ones each member gives it. Rows with no named fields
+    // (`v.record`, `v.any()`) have nothing to hang a rule on, so no `v.id`
+    // can be written in a table that has them. A table that is `v.any()` and
+    // nothing else has none written in it.
     const members = flattenUnion([def.validator]);
     const fields = new Map<string, any[]>();
     if (members.every((m) => m.kind === "object")) {
@@ -239,7 +296,7 @@ export function resolvePlan(
       }
     } else if (holdsAppId(def.validator)) {
       problems.push(
-        `"${table}" holds ids, but its rows aren't all objects with named fields (it's defined with v.record, alone or in a union), so there's no field to put an ON DELETE rule on. Define it with defineTable({ ... }) or a v.union of v.object(...)s.`,
+        `"${table}" holds ids, but it has rows with no named fields (v.record or v.any() rows), so there's no field to put an ON DELETE rule on. Define it with defineTable({ ... }) or a v.union of v.object(...)s.`,
       );
     }
     const tableRules = (Object.hasOwn(rules, table) ? rules[table] : undefined) ?? {};

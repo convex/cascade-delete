@@ -606,18 +606,14 @@ function modelResolvePlan(plan: ResolvedRulesPlan): ExpectedPlanResult {
 
     // A table whose rows aren't all objects has no field to hang a rule on.
     // If an id is written in it all the same, that can't be left silent: the
-    // error names the table and the rows that have no fields. A table that
-    // is `v.any()` and nothing else has no id written in it.
-    const fieldlessRows =
-      table.odd === "recordOfIds" || table.odd === "unionWithRecord"
-        ? "v.record"
-        : table.odd === "unionWithAny"
-          ? "v.any()"
-          : null;
+    // error names the table and says its rows have no named fields. A table
+    // that is `v.any()` and nothing else has no id written in it.
+    const hasFieldlessRows =
+      table.odd === "recordOfIds" || table.odd === "unionWithRecord" || table.odd === "unionWithAny";
     const holdsIdsAnywhere =
       table.odd === "recordOfIds" || table.members.some((m) => m.some((f) => holdsAppIds(holdsOf(f))));
-    if (fieldlessRows !== null && holdsIdsAnywhere) {
-      addProblem(`fieldless-rows:${table.name}`, `"${table.name}"`, fieldlessRows);
+    if (hasFieldlessRows && holdsIdsAnywhere) {
+      addProblem(`fieldless-rows:${table.name}`, `"${table.name}"`, "named fields");
     }
 
     for (const f of fields) {
