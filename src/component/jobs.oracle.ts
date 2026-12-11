@@ -840,6 +840,7 @@ oracleProperty({
       "join-queues-a-different-range",
       "join-skips-a-range-already-queued",
       "join-keeps-the-callers-counts",
+      "load-beside-a-later-jobs-frames",
       "stale-gen-rejected",
       "transient-error-cleared-on-blocked",
       "transient-error-cleared-on-canceled",
@@ -865,6 +866,18 @@ oracleProperty({
             { kind: "commit", slot: 0, genDelta: -1, popTop: true, badPopId: false, pushRow: false, block: false, deleted: 0 },
             { kind: "onComplete", slot: 0, genDelta: -1, result: "failed" },
             { kind: "status", slot: 0, unknown: false },
+          ],
+        }),
+      },
+      {
+        name: "two-jobs-each-load-only-their-own-frames",
+        enters: ["load-beside-a-later-jobs-frames"],
+        build: (): J1History => ({
+          ops: [
+            { kind: "start", key: "k0", asRange: false, withMeta: false },
+            { kind: "start", key: "k1", asRange: true, withMeta: false },
+            { kind: "load", slot: 0, genDelta: 0, maxFrames: 4 },
+            { kind: "load", slot: 1, genDelta: 0, maxFrames: 4 },
           ],
         }),
       },
@@ -1052,6 +1065,9 @@ oracleProperty({
             maxFrames: op.maxFrames,
           });
           if (op.genDelta === -1 && loaded === null) observe("reach", "stale-gen-rejected");
+          if (loaded && env.tables.frames.some((f) => f.jobId > jobId)) {
+            observe("reach", "load-beside-a-later-jobs-frames");
+          }
           outputs.push({
             kind: "load",
             loaded: loaded
@@ -1406,6 +1422,11 @@ function modelJ2(h: J2History) {
     } else {
       madeProgress = false;
     }
+    // Only a pushed row is looked up among the queued rows; a range never is.
+    const rowKeyLookups =
+      s.kind === "commitFreshRow" || s.kind === "commitDupPushed" || s.kind === "commitDupRow"
+        ? 1
+        : 0;
     let jobPatched = false;
     let commitRet: State = "running";
     if (madeProgress) {
@@ -1423,7 +1444,18 @@ function modelJ2(h: J2History) {
         finishedAt = now;
       }
     }
-    trace.push({ state, commitRet, batchSize, failures, noProgress, error, finishedAt, enqueued: 0, jobPatched });
+    trace.push({
+      state,
+      commitRet,
+      batchSize,
+      failures,
+      noProgress,
+      error,
+      finishedAt,
+      enqueued: 0,
+      jobPatched,
+      rowKeyLookups,
+    });
   }
   return trace;
 }
@@ -1615,6 +1647,7 @@ oracleProperty({
                   ? [{ kind: "range" as const, table: "events", index: "by_ts", ops: [] }]
                   : [];
         const nulled = s.kind === "commitNull" ? 1 : 0;
+        const prevRowKeyQueries = env.getRowKeyQueries();
         const commitRet = await jobs.commitHandler(env.ctx, {
           jobId,
           gen: before.gen,
@@ -1639,6 +1672,7 @@ oracleProperty({
           finishedAt: after.finishedAt ?? null,
           enqueued: 0,
           jobPatched: env.getJobPatches() > prevPatches,
+          rowKeyLookups: env.getRowKeyQueries() - prevRowKeyQueries,
         });
       }
 
@@ -1912,6 +1946,7 @@ oracleProperty({
       "cleanup-prunes-old-keeps-active-and-new",
       "cleanup-partial-reschedules",
       "cleanup-asked-for-no-rows-still-prunes",
+      "cleanup-batch-equal-to-a-jobs-frames",
     ],
     runs: 40,
     fixedSeeds: [803],
@@ -1990,6 +2025,24 @@ oracleProperty({
           pageSize: 1,
           cleanupOlderThanMs: DEFAULT_RETENTION_MS,
           cleanupMaxDeletes: 256,
+          useScheduledCleanup: false,
+          passScheduledOlderThan: false,
+        }),
+      },
+      {
+        name: "cleanup-batch-of-two-meets-a-job-with-two-frames",
+        enters: ["cleanup-batch-equal-to-a-jobs-frames"],
+        build: (): J3History => ({
+          jobs: [
+            { table: "folders", finalState: "canceled", extraFrames: 1, extraDeleted: 0, extraNulled: 0, ageMs: 10_000 },
+          ],
+          extraOldDoneBatch: 0,
+          filterTable: "none",
+          filterState: "none",
+          listLimit: 500,
+          pageSize: 2,
+          cleanupOlderThanMs: 5_000,
+          cleanupMaxDeletes: 2,
           useScheduledCleanup: false,
           passScheduledOlderThan: false,
         }),
@@ -2185,6 +2238,20 @@ oracleProperty({
       if (cleanupRes.hasMore) observe("reach", "cleanup-partial-reschedules");
       if (!h.useScheduledCleanup && h.cleanupMaxDeletes < 1 && cleanupRes.deletedRows > 0) {
         observe("reach", "cleanup-asked-for-no-rows-still-prunes");
+      }
+      // The first job cleaned up has exactly as many frames as the batch may delete.
+      const firstPruned = specs.find(
+        (spec) =>
+          (spec.finalState === "done" || spec.finalState === "canceled") &&
+          cleanupNow - spec.ageMs < cutoff,
+      );
+      if (
+        !h.useScheduledCleanup &&
+        specs.length === 1 &&
+        firstPruned?.finalState === "canceled" &&
+        1 + firstPruned.extraFrames === Math.floor(h.cleanupMaxDeletes)
+      ) {
+        observe("reach", "cleanup-batch-equal-to-a-jobs-frames");
       }
 
       observe("j3", {
