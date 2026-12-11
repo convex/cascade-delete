@@ -13,10 +13,13 @@ export const removeWorkspace = mutation({
     });
   },
 });
-// → { status: "done", deleted, nulled }            (small tree finished atomically)
-// → { status: "running", jobId, deleted, nulled }  (big tree continuing in background)
-// → { status: "skipped", deleted: 0, nulled: 0 }   (document was already gone)
+// → { status: "done", deleted, nulled, byTable }            (small tree finished atomically)
+// → { status: "running", jobId, deleted, nulled, byTable }  (big tree continuing in background)
+// → { status: "blocked" | "failed", jobId, ... }            (this document's job already exists and has stopped)
+// → { status: "skipped", deleted: 0, nulled: 0, byTable: {} } (document was already gone)
 ```
+
+`deleted`, `nulled` and `byTable` count what this call did itself. Use the exported `vDeleteResult` as the mutation's `returns` validator. Deleting a document that already has a job doesn't start a second one: the call does no deleting itself and returns that job's id and state.
 
 ## Hybrid sync / async semantics
 
@@ -53,7 +56,7 @@ const { jobs, running, blocked, failed, activeCount } = useCascadeJobs(
 
 ## Batched TTL clean-up (`deleteRange`)
 
-The same Workpool machinery sweeps index ranges from a cron, with automatic deduplication so overlapping cron runs join the active sweep:
+The same Workpool machinery sweeps index ranges from a cron. One job runs per table and index: an overlapping run joins it, and its bounds are added to that job, so a newer cutoff is never lost:
 
 ```ts
 // convex/events.ts
