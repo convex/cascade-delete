@@ -13,6 +13,8 @@
  * // → throws: notes.tagIds (v.array(v.id("tags"))) has no rule, and only "noAction" is possible
  * resolvePlan(schemaWithUnionTable, { events: { userId: "cascade" } })
  * // → the same relation when `events` is defineTable(v.union(v.object(...), v.object(...)))
+ * resolvePlan(schemaWithIdOrAny, {})
+ * // → throws: notes.ref (v.union(v.id("users"), v.any())) has no rule, and only "noAction" is possible
  * resolvePlan(schema, { notes: { authorId: "setNull" } })
  * // → clear: "unset" for v.optional(v.id), clear: "null" for v.union(v.id, v.null())
  * resolvePlan(schema, { payouts: { userId: "restrict" } })
@@ -23,16 +25,18 @@
  * `tagIds: v.array(v.id("tags"))`, `owner: v.union(v.id("users"), v.id("teams"))`
  * and `meta: v.object({ editorId: v.id("users") })`, and so does `userId` when
  * the table is `defineTable(v.union(v.object({ userId: v.id("users") }), ...))`.
- * A check that looks only at the top-level `v.id` fields of object tables lets
- * all of those load without a rule, and their ids dangle after a delete.
+ * So does `ref: v.union(v.id("users"), v.any())`, although TypeScript sees
+ * only `any` there. A check that looks only at the top-level `v.id` fields of
+ * object tables, or that stops looking where it meets a `v.any()`, lets
+ * those load without a rule, and their ids dangle after a delete.
  *
  * Four parts govern every plan. **What a field holds**: across the members of
  * its table (one for an object table, several for a union of objects), the
  * ids it holds itself, the ids nested in arrays, objects and records, whether
- * it takes `null` or may be missing, and whether `v.any()` hides everything.
+ * it takes `null` or may be missing, and whether it also takes `v.any()`.
  * **The rule it is owed**: any action for one table's id, only `"noAction"`
- * for ids the component cannot find by index, none where no app-table id is
- * visible. **Index resolution**: an explicit prefix index, or the shortest
+ * for ids the component cannot find by index, none where no `v.id` of an app
+ * table is written. **Index resolution**: an explicit prefix index, or the shortest
  * one. **Graph checks**: `restrict` under `cascade`, the `restrict → setNull
  * → cascade` order, and `maxRelations`.
  *
@@ -40,18 +44,22 @@
  * that can hold an app-table id has a rule and no held id points at a table
  * missing from the schema: one table's `v.id` (alone, optional, or with null)
  * takes `"cascade" | "setNull" | "restrict" | "noAction"`; ids held any other
- * way take only `"noAction"`, and the missing-rule and wrong-action errors say
+ * way, a `v.id` beside a `v.any()` included, take only `"noAction"`, and the
+ * missing-rule and wrong-action errors say
  * why and point to a join table; a union table's field is the union of what
  * its members let it hold; a table with rows that have no named fields
- * (`v.record`, alone or in a union) is rejected when it holds an app-table
- * id; fields with no visible app-table id take no rule; and rules name only
+ * (`v.record` rows, or `v.any()` rows beside object rows) is rejected when it
+ * holds an app-table id; fields where no `v.id` of an app table is written,
+ * a plain `v.any()` included, take no rule; and rules name only
  * tables and fields that exist (README.md "Declare the rules";
  * Decision by Mike Cann, GitHub mikecann, 2026-12-08: reject unknown action
  * strings and missing `v.id` target tables; Decisions by Mike Cann, GitHub
  * mikecann, 2026-12-10: no id-bearing field is silently ignored, ids the
  * component cannot act on must be declared `"noAction"`, union tables are
  * supported with the same validation, and the rule type and the runtime agree
- * for every field kind). For every `"setNull"` rule, the field must accept
+ * for every field kind; Decision made for Mike Cann, GitHub mikecann, by his
+ * agent, 2026-12-11; he delegated these calls and they are listed in PR #5: a
+ * `v.id` written beside a `v.any()` is not left without a rule). For every `"setNull"` rule, the field must accept
  * `null` (`clear: "null"`) or be optional (`clear: "unset"`), in every member
  * that holds the id; otherwise `resolvePlan` throws (README.md "Declare the rules"). For
  * every active rule, an explicit `index` must exist on the child table and
@@ -70,9 +78,9 @@
  * error message; the check compares validity, the plan, and the fragments
  * each error owes its reader.
  *
- * Limits: `v.any()` is opaque to TypeScript, so a field or table that is
- * `v.any()`, or a union with a `v.any()` member, gets no rule and no error
- * even if ids are stored in it. Extra properties on a `"noAction"` spec are
+ * Limits: ids stored in a `v.any()` with no `v.id` written beside it (a
+ * field, or a whole table) get no rule and no error: nothing says they are
+ * there. Extra properties on a `"noAction"` spec are
  * not checked. For union tables the `setNull` rule is sufficient rather than
  * necessary. Whether the `CascadeRules` type demands exactly what
  * `resolvePlan` accepts is judged by `src/client/rules.test.ts`.
@@ -452,7 +460,7 @@ const ACTION_RANK: Record<string, number> = { restrict: 0, setNull: 1, cascade: 
  * stands for, not from how `resolvePlan` walks validators.
  */
 type Holds = {
-  /** `v.any()`, alone or in a union: the validator says nothing, so neither does TypeScript. */
+  /** Takes `v.any()`, alone or in a union. TypeScript then sees only `any`, but a `v.id` written beside it is still an id the field holds. */
   any: boolean;
   /** Tables of the ids the field holds itself (alone or in a union). */
   ids: string[];
@@ -485,11 +493,12 @@ function holdsOf(f: NormField): Holds {
     case "stringUnion":
       return { ...HOLDS_NOTHING, other: true };
     case "any":
-    case "idOrAny":
       return { ...HOLDS_NOTHING, any: true };
+    case "idOrAny":
+      return { ...HOLDS_NOTHING, any: true, ids: [f.target] };
     case "arrayOfIdOrAny":
-      // An array of v.any(): the ids in it are invisible.
-      return { ...HOLDS_NOTHING, other: true };
+      // An array whose elements are an id or anything: ids inside an array.
+      return { ...HOLDS_NOTHING, nested: [f.target], other: true };
     case "systemId":
       return { ...HOLDS_NOTHING, ids: ["_storage"] };
     case "nullSystemId":
@@ -524,7 +533,7 @@ function holdsOf(f: NormField): Holds {
 }
 
 const isAppTable = (table: string) => !table.startsWith("_");
-const holdsAppIds = (h: Holds) => !h.any && [...h.ids, ...h.nested].some(isAppTable);
+const holdsAppIds = (h: Holds) => [...h.ids, ...h.nested].some(isAppTable);
 
 type ModelFieldClass =
   | { kind: "id"; table: string; tables: string[]; clear: "null" | "unset" | null }
@@ -534,21 +543,21 @@ type ModelFieldClass =
 /**
  * The rule a user relies on, for one field name across a table's members
  * (a union table's field is the union of what each member lets it hold):
- * - nothing visible to the type system (`v.any()`), or no app-table id
- *   anywhere: no rule, and none accepted;
+ * - no `v.id` of an app table written anywhere in it (a plain `v.any()`
+ *   included): no rule, and none accepted;
  * - exactly one table's id, alone or with `null`: any action. `setNull` needs
  *   every member that holds the id to accept `null`, or every one of them to
  *   be optional;
- * - any other way of holding app-table ids: only `"noAction"`.
+ * - any other way of holding app-table ids, beside a `v.any()` included:
+ *   only `"noAction"`.
  */
 function classifyModelField(perMember: Holds[]): ModelFieldClass {
-  if (perMember.some((h) => h.any)) return { kind: "none" };
   const ids = new Set(perMember.flatMap((h) => h.ids));
   const nested = new Set(perMember.flatMap((h) => h.nested));
   const tables = [...ids, ...nested].filter(isAppTable);
   if (tables.length === 0) return { kind: "none" };
   const holders = perMember.filter(holdsAppIds);
-  if (nested.size === 0 && ids.size === 1 && !perMember.some((h) => h.other)) {
+  if (nested.size === 0 && ids.size === 1 && !perMember.some((h) => h.other || h.any)) {
     const clear = holders.every((h) => h.nullable)
       ? "null"
       : holders.every((h) => h.optional)
@@ -560,7 +569,9 @@ function classifyModelField(perMember: Holds[]): ModelFieldClass {
     ? "array of ids"
     : holders.some((h) => h.nested.some(isAppTable))
       ? "nested inside"
-      : "union of different types";
+      : perMember.some((h) => h.any)
+        ? "v.any()"
+        : "union of different types";
   return { kind: "noActionOnly", tables, hint };
 }
 
@@ -594,12 +605,19 @@ function modelResolvePlan(plan: ResolvedRulesPlan): ExpectedPlanResult {
     const tableRules = Object.hasOwn(plan.rulesObj, table.name) ? plan.rulesObj[table.name] : {};
 
     // A table whose rows aren't all objects has no field to hang a rule on.
-    // If it holds ids all the same, that can't be left silent.
-    const hasFieldlessRows = table.odd === "recordOfIds" || table.odd === "unionWithRecord";
+    // If an id is written in it all the same, that can't be left silent: the
+    // error names the table and the rows that have no fields. A table that
+    // is `v.any()` and nothing else has no id written in it.
+    const fieldlessRows =
+      table.odd === "recordOfIds" || table.odd === "unionWithRecord"
+        ? "v.record"
+        : table.odd === "unionWithAny"
+          ? "v.any()"
+          : null;
     const holdsIdsAnywhere =
       table.odd === "recordOfIds" || table.members.some((m) => m.some((f) => holdsAppIds(holdsOf(f))));
-    if (hasFieldlessRows && holdsIdsAnywhere) {
-      addProblem(`record-table:${table.name}`, `"${table.name}"`, "v.record");
+    if (fieldlessRows !== null && holdsIdsAnywhere) {
+      addProblem(`fieldless-rows:${table.name}`, `"${table.name}"`, fieldlessRows);
     }
 
     for (const f of fields) {
@@ -913,11 +931,11 @@ oracleProperty({
   owns: ["src/client/rules.ts"],
   law: {
     statement:
-      "For every schema and rules object, resolvePlan accepts iff every field that can hold an app-table id has a rule and holds no id of a table missing from schema.tables: a field that is one table's v.id (alone, optional, or with null) takes 'cascade' | 'setNull' | 'restrict' | 'noAction'; a field that holds ids any other way (an array of ids, a union of different tables or types, ids nested in objects, arrays or records) takes only 'noAction', and its missing-rule and wrong-action errors say why and point to a join table; a field of a table defined as a union of objects is the union of what its members let it hold; a table with rows that have no named fields (v.record, alone or as a union member) is rejected when it holds an app-table id; fields with no visible app-table id (v.any() included) take no rule; and rules name only tables and fields that exist.",
+      "For every schema and rules object, resolvePlan accepts iff every field that can hold an app-table id has a rule and holds no id of a table missing from schema.tables: a field that is one table's v.id (alone, optional, or with null) takes 'cascade' | 'setNull' | 'restrict' | 'noAction'; a field that holds ids any other way (an array of ids, a union of different tables or types, a v.id beside a v.any(), ids nested in objects, arrays or records) takes only 'noAction', and its missing-rule and wrong-action errors say why and point to a join table; a field of a table defined as a union of objects is the union of what its members let it hold; a table with rows that have no named fields (v.record rows, alone or as a union member, or v.any() rows beside object rows) is rejected when a v.id of an app table is written in it; fields in which no v.id of an app table is written (a plain v.any() included) take no rule; and rules name only tables and fields that exist.",
     authority:
-      "README.md 'Declare the rules'; DESIGN.md 'App-facing API', bullet 'Checks when the module loads'; Decision by Mike Cann (GitHub mikecann), 2026-12-08: reject unknown action strings and missing v.id target tables; Decision by Mike Cann (GitHub mikecann), 2026-12-10: no id-bearing field is silently ignored: a field that holds ids the component cannot act on must be declared \"noAction\" explicitly, any other action on it is a startup error pointing to a join table, and a missing rule is a startup error that names the field and says why only \"noAction\" is possible; Decision by Mike Cann (GitHub mikecann), 2026-12-10: tables defined with a top-level v.union(...) of objects are supported, a field that is a v.id in any member needs a rule, with differing validators treated as their union, and a case that cannot be handled soundly is a startup error, never silence; Decision by Mike Cann (GitHub mikecann), 2026-12-10: the TypeScript rule type and resolvePlan agree for every field kind",
+      "README.md 'Declare the rules'; DESIGN.md 'App-facing API', bullet 'Checks when the module loads'; Decision by Mike Cann (GitHub mikecann), 2026-12-08: reject unknown action strings and missing v.id target tables; Decision by Mike Cann (GitHub mikecann), 2026-12-10: no id-bearing field is silently ignored: a field that holds ids the component cannot act on must be declared \"noAction\" explicitly, any other action on it is a startup error pointing to a join table, and a missing rule is a startup error that names the field and says why only \"noAction\" is possible; Decision by Mike Cann (GitHub mikecann), 2026-12-10: tables defined with a top-level v.union(...) of objects are supported, a field that is a v.id in any member needs a rule, with differing validators treated as their union, and a case that cannot be handled soundly is a startup error, never silence; Decision by Mike Cann (GitHub mikecann), 2026-12-10: the TypeScript rule type and resolvePlan agree for every field kind; Decision made for Mike Cann (GitHub mikecann) by his agent, 2026-12-11; he delegated these calls and they are listed in PR #5: a v.id written beside a v.any() (in a field-level union, in another member of a union table, or nested) must be declared \"noAction\", with a startup error naming the table and field when the rule is missing, while a plain v.any() with no v.id beside it still takes no rule and gives no error",
     limits:
-      "A v.any() field, a union with a v.any() member, and a table defined with v.any() (alone or as a union member) are opaque to TypeScript, so ids stored in them get no rule and no error. Extra properties on a \"noAction\" spec are not checked. Agreement with the CascadeRules type is judged by src/client/rules.test.ts, not here.",
+      "Ids stored in a v.any() field or a v.any() table with no v.id written beside it get no rule and no error: nothing says they are there. Where a v.id is written beside a v.any(), TypeScript sees only any, so the CascadeRules type can accept the \"noAction\" but cannot demand it: only the startup error does. Extra properties on a \"noAction\" spec are not checked. Agreement with the CascadeRules type is judged by src/client/rules.test.ts, not here.",
   },
   histories: {
     arbitrary: rulesHistoryArb,
@@ -933,7 +951,10 @@ oracleProperty({
       "no-action-only-missing-rule",
       "no-action-only-declared",
       "any-field-needs-no-rule",
+      "id-beside-any-missing-rule",
+      "id-beside-any-declared",
       "record-table-rejected",
+      "any-rows-beside-ids-rejected",
     ],
     runs: 80,
     fixedSeeds: [601],
@@ -1314,25 +1335,135 @@ oracleProperty({
         }),
       },
       {
-        // v.any() says nothing, to the runtime or to TypeScript: no rule is
-        // owed, and none is accepted.
+        // A v.any() with no v.id written beside it says nothing: no rule is
+        // owed, and none is accepted. A union table whose members all leave
+        // the field to v.any() or a string is the same.
         name: "any-fields-need-no-rule-and-accept-none",
         enters: ["any-field-needs-no-rule", "valid-plan"],
         build: (): RulesHistory => ({
           tables: [
-            { name: "t0", fields: [], indexes: [] },
+            {
+              name: "t0",
+              fields: [
+                { name: "f0", kind: "any", target: 0 },
+                { name: "f1", kind: "string", target: 0 },
+              ],
+              indexes: [],
+            },
             {
               name: "t1",
               fields: [
                 { name: "f0", kind: "any", target: 0 },
-                { name: "f1", kind: "idOrAny", target: 0 },
-                { name: "f2", kind: "arrayOfIdOrAny", target: 0 },
+                { name: "f1", kind: "stringArray", target: 0 },
               ],
               indexes: [],
             },
             { name: "t2", fields: [{ name: "f0", kind: "systemIdArray", target: 0 }], indexes: [] },
           ],
           rules: [],
+          useUnionTable: true,
+          memberB: [{ field: "f1", inA: true, inB: true, kind: "any", target: 0 }],
+          oddTable: "none",
+          inheritedRuleTable: false,
+        }),
+      },
+      {
+        // A v.id written beside a v.any() is an id the field holds: in a
+        // field-level union, inside an array, and when one member of a union
+        // table says v.id and another says v.any().
+        name: "an-id-beside-any-needs-a-declared-noAction",
+        enters: ["id-beside-any-missing-rule", "no-action-only-missing-rule", "union-table-missing-rule"],
+        build: (): RulesHistory => ({
+          tables: [
+            {
+              name: "t0",
+              fields: [
+                { name: "f0", kind: "id", target: 1 },
+                { name: "f1", kind: "any", target: 0 },
+              ],
+              indexes: [{ name: "idx_a", firstField: "f0", extraFields: 0 }],
+            },
+            {
+              name: "t1",
+              fields: [
+                { name: "f0", kind: "idOrAny", target: 0 },
+                { name: "f1", kind: "arrayOfIdOrAny", target: 0 },
+                { name: "f2", kind: "any", target: 0 },
+              ],
+              indexes: [],
+            },
+          ],
+          rules: [],
+          useUnionTable: true,
+          memberB: [
+            { field: "f0", inA: true, inB: true, kind: "any", target: 0 },
+            { field: "f1", inA: true, inB: true, kind: "optNullId", target: 1 },
+          ],
+          oddTable: "none",
+          inheritedRuleTable: false,
+        }),
+      },
+      {
+        name: "declared-noAction-on-an-id-beside-any-loads",
+        enters: ["id-beside-any-declared", "no-action-only-declared", "any-field-needs-no-rule", "valid-plan"],
+        build: (): RulesHistory => ({
+          tables: [
+            {
+              name: "t0",
+              fields: [
+                { name: "f0", kind: "id", target: 1 },
+                { name: "f1", kind: "any", target: 0 },
+              ],
+              indexes: [{ name: "idx_a", firstField: "f0", extraFields: 0 }],
+            },
+            {
+              name: "t1",
+              fields: [
+                { name: "f0", kind: "idOrAny", target: 0 },
+                { name: "f1", kind: "arrayOfIdOrAny", target: 0 },
+                { name: "f2", kind: "any", target: 0 },
+              ],
+              indexes: [],
+            },
+          ],
+          rules: [
+            { table: "t0", field: "f0", action: "noAction", asObject: false, explicitIndex: "", allowPartialBlock: false },
+            { table: "t0", field: "f1", action: "noAction", asObject: true, explicitIndex: "", allowPartialBlock: false },
+            { table: "t1", field: "f0", action: "noAction", asObject: false, explicitIndex: "", allowPartialBlock: false },
+            { table: "t1", field: "f1", action: "noAction", asObject: false, explicitIndex: "", allowPartialBlock: false },
+          ],
+          useUnionTable: true,
+          memberB: [
+            { field: "f0", inA: true, inB: true, kind: "any", target: 0 },
+            { field: "f1", inA: true, inB: true, kind: "optNullId", target: 1 },
+          ],
+          oddTable: "none",
+          inheritedRuleTable: false,
+        }),
+      },
+      {
+        // An id beside a v.any() takes nothing but "noAction", even with an
+        // index on the field, and its v.id must point at a schema table.
+        name: "an-id-beside-any-takes-only-noAction-and-must-point-at-a-schema-table",
+        enters: ["rule-on-unsupported-or-system", "missing-target-table"],
+        build: (): RulesHistory => ({
+          tables: [
+            { name: "t0", fields: [], indexes: [] },
+            {
+              name: "t1",
+              fields: [
+                { name: "f0", kind: "idOrAny", target: 0 },
+                { name: "f1", kind: "idOrAny", target: 3 },
+                { name: "f2", kind: "arrayOfIdOrAny", target: 0 },
+              ],
+              indexes: [{ name: "idx_a", firstField: "f0", extraFields: 0 }],
+            },
+          ],
+          rules: [
+            { table: "t1", field: "f0", action: "cascade", asObject: false, explicitIndex: "idx_a", allowPartialBlock: false },
+            { table: "t1", field: "f1", action: "noAction", asObject: false, explicitIndex: "", allowPartialBlock: false },
+            { table: "t1", field: "f2", action: "setNull", asObject: false, explicitIndex: "", allowPartialBlock: false },
+          ],
           useUnionTable: false,
           memberB: [],
           oddTable: "none",
@@ -1412,7 +1543,7 @@ oracleProperty({
               fields: [
                 { name: "f0", kind: "string", target: 0 },
                 { name: "f1", kind: "systemId", target: 0 },
-                { name: "f2", kind: "idOrAny", target: 0 },
+                { name: "f2", kind: "any", target: 0 },
               ],
               indexes: [],
             },
@@ -1425,8 +1556,72 @@ oracleProperty({
         }),
       },
       {
+        // A table that takes v.any() rows beside its object rows: the v.id
+        // written in the object rows is an id no rule covers in the others.
+        name: "any-rows-beside-object-rows-with-ids-are-a-startup-error",
+        enters: ["any-rows-beside-ids-rejected"],
+        build: (): RulesHistory => ({
+          tables: [
+            { name: "t0", fields: [], indexes: [] },
+            {
+              name: "t1",
+              fields: [
+                { name: "f0", kind: "optId", target: 0 },
+                { name: "f1", kind: "string", target: 0 },
+              ],
+              indexes: [],
+            },
+          ],
+          rules: [],
+          useUnionTable: false,
+          memberB: [],
+          oddTable: "unionWithAny",
+          inheritedRuleTable: false,
+        }),
+      },
+      {
+        // Nearby cases that must keep passing: the same table with no v.id
+        // written in it, and a table that is v.any() and nothing else.
+        name: "any-rows-beside-object-rows-without-ids-load-without-rules",
+        enters: ["valid-plan"],
+        build: (): RulesHistory => ({
+          tables: [
+            { name: "t0", fields: [], indexes: [] },
+            {
+              name: "t1",
+              fields: [
+                { name: "f0", kind: "string", target: 0 },
+                { name: "f1", kind: "any", target: 0 },
+                { name: "f2", kind: "systemId", target: 0 },
+              ],
+              indexes: [],
+            },
+          ],
+          rules: [],
+          useUnionTable: false,
+          memberB: [],
+          oddTable: "unionWithAny",
+          inheritedRuleTable: false,
+        }),
+      },
+      {
+        name: "a-table-of-any-loads-without-rules-whatever-it-holds",
+        enters: ["valid-plan"],
+        build: (): RulesHistory => ({
+          tables: [
+            { name: "t0", fields: [], indexes: [] },
+            { name: "t1", fields: [{ name: "f0", kind: "id", target: 0 }], indexes: [] },
+          ],
+          rules: [],
+          useUnionTable: false,
+          memberB: [],
+          oddTable: "any",
+          inheritedRuleTable: false,
+        }),
+      },
+      {
         name: "tables-of-any-or-plain-records-have-no-fields-to-rule",
-        enters: ["unknown-table-or-field"],
+        enters: ["unknown-table-or-field", "any-rows-beside-ids-rejected"],
         build: (): RulesHistory => ({
           tables: [
             { name: "t0", fields: [], indexes: [] },
@@ -1474,8 +1669,12 @@ oracleProperty({
     const actual = runResolvePlanDriver(plan);
     const unionTables = plan.tables.filter((t) => t.odd === "none" && t.members.length === 2);
     const fieldClasses = plan.tables.flatMap((t) =>
-      listModelFields(t).map((f) => ({ f, info: classifyModelField(f.perMember) })),
+      listModelFields(t).map((f) => ({ t, f, info: classifyModelField(f.perMember) })),
     );
+    const takesAny = (c: (typeof fieldClasses)[number]) => c.f.perMember.some((h) => h.any);
+    const idsBesideAny = fieldClasses.filter((c) => c.info.kind === "noActionOnly" && takesAny(c));
+    const oddOf = (reason: string) =>
+      plan.tables.find((t) => reason === `fieldless-rows:${t.name}`)?.odd;
     if (expected.ok) {
       observe("reach", "valid-plan");
       const children = new Set(Object.values(expected.into).flatMap((list) => list.map((r) => r.child)));
@@ -1483,9 +1682,10 @@ oracleProperty({
       if (fieldClasses.some((c) => c.info.kind === "noActionOnly")) {
         observe("reach", "no-action-only-declared");
       }
-      if (fieldClasses.some((c) => c.f.perMember.some((h) => h.any))) {
+      if (fieldClasses.some((c) => c.info.kind === "none" && takesAny(c))) {
         observe("reach", "any-field-needs-no-rule");
       }
+      if (idsBesideAny.length > 0) observe("reach", "id-beside-any-declared");
     } else {
       if (
         unionTables.some((t) =>
@@ -1501,8 +1701,16 @@ oracleProperty({
       if (expected.reasons.some((r) => r.startsWith("opaque-missing-rule:"))) {
         observe("reach", "no-action-only-missing-rule");
       }
-      if (expected.reasons.some((r) => r.startsWith("record-table:"))) {
+      if (
+        idsBesideAny.some((c) => expected.reasons.includes(`opaque-missing-rule:${c.t.name}.${c.f.name}`))
+      ) {
+        observe("reach", "id-beside-any-missing-rule");
+      }
+      if (expected.reasons.some((r) => oddOf(r) === "recordOfIds" || oddOf(r) === "unionWithRecord")) {
         observe("reach", "record-table-rejected");
+      }
+      if (expected.reasons.some((r) => oddOf(r) === "unionWithAny")) {
+        observe("reach", "any-rows-beside-ids-rejected");
       }
       if (expected.reasons.some((r) => r.startsWith("missing-rule:"))) observe("reach", "missing-rule");
       if (expected.reasons.some((r) => r.startsWith("invalid-action:"))) observe("reach", "invalid-action");
@@ -1580,6 +1788,30 @@ oracleProperty({
       name: "rejects-unactionable-ids-loaded-without-noAction",
       law: "L1-exhaustive-validation",
       history: { constructed: "ids-that-cannot-be-acted-on-need-a-declared-noAction" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "resolve"
+            ? { ...o, value: { ok: true, into: {}, maxRelations: 0 } }
+            : o,
+        ),
+    },
+    {
+      // The blind spot: a v.id beside a v.any() loads with no rule.
+      name: "rejects-id-beside-any-loaded-without-a-rule",
+      law: "L1-exhaustive-validation",
+      history: { constructed: "an-id-beside-any-needs-a-declared-noAction" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "resolve"
+            ? { ...o, value: { ok: true, into: {}, maxRelations: 0 } }
+            : o,
+        ),
+    },
+    {
+      // The same blind spot a table wide: v.any() rows beside rows with a v.id.
+      name: "rejects-any-rows-beside-ids-loaded-silently",
+      law: "L1-exhaustive-validation",
+      history: { constructed: "any-rows-beside-object-rows-with-ids-are-a-startup-error" },
       corrupt: (trace) =>
         trace.map((o) =>
           o.checkpoint === "resolve"
