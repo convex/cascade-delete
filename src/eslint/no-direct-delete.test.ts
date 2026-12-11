@@ -693,12 +693,13 @@ describe("no-direct-delete: which table a delete targets", () => {
         await ctx.db.table("reactions").delete(id);
         await ctx.db.table(name).delete(id);           // line 5
         const users = ctx.db.table("users");
-        await users.delete(id);                        // not visible without types
+        await users.delete(id);                        // line 7: the variable is followed to the call
       }
     `);
     expect(listReports(untyped)).toEqual([
       [3, "no-direct-delete"],
       [5, "unverifiable-delete"],
+      [7, "no-direct-delete"],
     ]);
     expect(untyped[0].message).toContain('"workspaces"');
 
@@ -724,6 +725,109 @@ describe("no-direct-delete: which table a delete targets", () => {
       [14, "no-direct-delete"],
     ]);
     expect(typed[1].message).toContain('"users"');
+  });
+});
+
+describe("no-direct-delete: db.table(name).delete(id) through variables", () => {
+  test("without types, the table name, the table writer and the database are followed through variables", () => {
+    const messages = lintUntyped(`
+      const TABLE = "workspaces";
+      const SAME = TABLE as const;
+      export async function remove(ctx, id, name) {
+        await ctx.db.table(TABLE).delete(id);              // line 5
+        await ctx.db.table(SAME).delete(id);               // line 6
+        await ctx.db.delete(TABLE, id);                    // line 7
+        const workspaces = ctx.db.table("workspaces");
+        await workspaces.delete(id);                       // line 9
+        const reactions = ctx.db.table("reactions");
+        await reactions.delete(id);
+        const dynamic = ctx.db.table(name);
+        await dynamic.delete(id);                          // line 13
+        const { db } = ctx;
+        await db.table("workspaces").delete(id);           // line 15
+        const { db: writer } = ctx;
+        await writer.table(TABLE).delete(id);              // line 17
+        await writer.delete("users", id);                  // line 18
+        const alias = ctx.db;
+        const users = alias.table("users");
+        const sameUsers = users;
+        await sameUsers.delete(id);                        // line 22
+        await alias.delete(id);                            // line 23
+        let later = "workspaces";
+        later = "reactions";
+        await ctx.db.table(later).delete(id);              // line 26
+        const cached = ctx.cache.table("workspaces");
+        await cached.delete(id);
+        const { cache: other } = ctx;
+        await other.delete("workspaces", id);
+      }
+      export const viaParameter = async ({ db: inner }, id) => {
+        await inner.table("workspaces").delete(id);        // line 33
+        const { delete: remove } = inner.table("users");   // line 34
+        return remove;
+      };
+    `);
+    expect(listReports(messages)).toEqual([
+      [5, "no-direct-delete"],
+      [6, "no-direct-delete"],
+      [7, "no-direct-delete"],
+      [9, "no-direct-delete"],
+      [13, "unverifiable-delete"],
+      [15, "no-direct-delete"],
+      [17, "no-direct-delete"],
+      [18, "no-direct-delete"],
+      [22, "no-direct-delete"],
+      [23, "unverifiable-delete"],
+      [26, "unverifiable-delete"],
+      [33, "no-direct-delete"],
+      [34, "unverifiable-delete"],
+    ]);
+    expect(messages[3].message).toContain('"workspaces"');
+    expect(messages[8].message).toContain('"users"');
+  });
+
+  test("with types, a stored table writer is checked by its type, and an any-typed one by how it is written", () => {
+    const messages = lintTyped(`
+      import type { GenericDatabaseWriterWithTable } from "convex/server";
+      import type { DataModel } from "./_generated/dataModel";
+      const TABLE = "workspaces";
+      export async function remove(
+        ctx: { db: GenericDatabaseWriterWithTable<DataModel> },
+        loose: any,
+        id: any,
+        name: string,
+      ) {
+        await ctx.db.table(TABLE).delete(id);              // line 11
+        const workspaces = ctx.db.table("workspaces");
+        await workspaces.delete(id);                       // line 13
+        const { db: writer } = ctx;
+        const users = writer.table("users");
+        await users.delete(id);                            // line 16
+        await writer.table(name as any).delete(id);        // line 17
+        await writer.table("reactions").delete(id);
+        await loose.db.table(TABLE).delete(id);            // line 19
+        const stored = loose.db.table("workspaces");
+        await stored.delete(id);                           // line 21
+        const alias = loose.db;
+        await alias.table("users").delete(id);             // line 23
+        await alias.delete("workspaces", id);              // line 24
+        await loose.db.table(name).delete(id);             // line 25
+        await loose.db.table("reactions").delete(id);
+        const { db: { table } } = loose;
+        return table;
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [11, "no-direct-delete"],
+      [13, "no-direct-delete"],
+      [16, "no-direct-delete"],
+      [17, "unverifiable-delete"],
+      [19, "no-direct-delete"],
+      [21, "no-direct-delete"],
+      [23, "no-direct-delete"],
+      [24, "no-direct-delete"],
+      [25, "unverifiable-delete"],
+    ]);
   });
 });
 
