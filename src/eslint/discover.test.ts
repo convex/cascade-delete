@@ -1576,6 +1576,47 @@ describe("names are resolved by scope, and only when nothing can have changed th
     ).toEqual({ status: "ok", tables: new Set(), reasons: [] });
   });
 
+  test("everyday ways of sharing fields and rules across a project stay readable", () => {
+    const root = createProject({
+      "package.json": "{}",
+      "convex/schema.ts": `
+        import { defineSchema, defineTable } from "convex/server";
+        import { v } from "convex/values";
+        import { partial, typedV } from "convex-helpers/validators";
+        import { mutation } from "./_generated/server";
+
+        export const userFields = { workspaceId: v.id("workspaces"), name: v.string() };
+        export const userPatch = partial(userFields);
+        export const createUser = mutation({ args: userFields, handler: async () => null });
+        const schema = defineSchema({
+          workspaces: defineTable({ name: v.string() }),
+          users: defineTable(userFields).index("by_workspaceId", ["workspaceId"]),
+          reactions: defineTable({ userId: v.id("users") }),
+        });
+        export const vv = typedV(schema);
+        export default schema;
+      `,
+      "convex/cascade.ts": `
+        import { defineCascade } from "@convex-dev/cascade-delete";
+        import { components } from "./_generated/api";
+        import schema from "./schema";
+
+        const rules = {
+          users: { workspaceId: "cascade" },
+          reactions: { userId: "noAction" },
+        } satisfies Record<string, Record<string, string>>;
+        export type Rules = typeof rules;
+        export const cascade = defineCascade(components.cascadeDelete, schema, rules);
+        export function listRuledTables() {
+          return Object.keys(rules);
+        }
+      `,
+    });
+    expect(
+      discoverProtectedTablesDetailed(path.join(root, "convex/a.ts"), { cwd: root }),
+    ).toEqual({ status: "ok", tables: new Set(["workspaces"]), reasons: [] });
+  });
+
   test("reading, spreading, freezing and passing to Convex builders leaves an object readable", () => {
     const schemaSource = `
       import { defineSchema, defineTable } from "convex/server";
