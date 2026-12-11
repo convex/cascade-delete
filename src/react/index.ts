@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useInsertionEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "convex/react";
 import type { FunctionArgs, FunctionReference } from "convex/server";
 import { isRestrictedError, type DeleteResult, type Status } from "../client/index.js";
@@ -112,6 +112,14 @@ export type UseCascadeDeleteResult<
   reset: () => void;
 };
 
+/** What the app's status query answered for a job: its status, or `null` for "no such job". */
+type StatusAnswer = { jobId: string; status: Status | null };
+
+/** Moves a phase by the status query's answer, if it has answered. */
+function applyStatusAnswer(phase: LocalDeletePhase, answer: StatusAnswer | null): LocalDeletePhase {
+  return answer === null ? phase : moveLocalDelete(phase, { type: "statusChanged", ...answer });
+}
+
 /**
  * Drives a delete button: runs your delete mutation and shows where the
  * delete stands, whether it finished in the call (`done`, `skipped`), was
@@ -137,40 +145,52 @@ export function useCascadeDelete<
 
   // The phase is moved by events only, and events are only sent from event
   // handlers, settled calls and effects: never while rendering, because React
-  // may throw a render away. `storedRef` is the phase as of the last event, so
-  // `retry` and `cancel` act on where the delete stands now, even when called
-  // from an older render. `stored` is the same phase, as state, to render from.
+  // may throw a render away. `storedRef` is the phase as of the last event,
+  // and `stored` is the same phase, as state, to render from.
   const [stored, setStored] = useState<LocalDeletePhase>({ kind: "idle" });
   const storedRef = useRef(stored);
   const callsRef = useRef(0);
-  const send = useCallback((event: LocalDeleteEvent) => {
-    const next = moveLocalDelete(storedRef.current, event);
-    if (next === storedRef.current) return;
-    storedRef.current = next;
-    setStored(next);
-  }, []);
 
   const jobId = stored.kind === "job" ? stored.jobId : null;
   const liveStatus = useQuery(
     api.status,
     (jobId !== null ? { jobId } : "skip") as any,
   ) as Status | null | undefined;
-  // What to show is the stored phase moved by the status query's answer in
-  // this render. The effect then stores that move once the render is
-  // committed, so a job whose record later goes away is still known by what
-  // was last seen of it.
-  const phase = useMemo(
-    () =>
-      jobId !== null && liveStatus !== undefined
-        ? moveLocalDelete(stored, { type: "statusChanged", jobId, status: liveStatus })
-        : stored,
-    [stored, jobId, liveStatus],
+  const answer = useMemo(
+    () => (jobId !== null && liveStatus !== undefined ? { jobId, status: liveStatus } : null),
+    [jobId, liveStatus],
   );
+  // What to show is the stored phase moved by the status query's answer in
+  // this render.
+  const phase = useMemo(() => applyStatusAnswer(stored, answer), [stored, answer]);
+
+  // `remove`, `retry` and `cancel` must act on what the latest committed
+  // render showed (or on a later event), so they need that render's answer as
+  // well. It is noted in an insertion effect: those run when a render is
+  // committed, before every layout effect and passive effect in the tree, so
+  // a child's effect or a click that comes before this hook's own passive
+  // effect already finds it. (React forbids setting state there, which is why
+  // storing the answer is left to the passive effect below.)
+  const answerRef = useRef<StatusAnswer | null>(null);
+  useInsertionEffect(() => {
+    answerRef.current = answer;
+  }, [answer]);
+  /** Where the delete stands now: the phase as of the last event, moved by the last answer committed. */
+  const readPhase = useCallback(() => applyStatusAnswer(storedRef.current, answerRef.current), []);
+  const store = useCallback((next: LocalDeletePhase) => {
+    if (next === storedRef.current) return;
+    storedRef.current = next;
+    setStored(next);
+  }, []);
+  const send = useCallback(
+    (event: LocalDeleteEvent) => store(moveLocalDelete(readPhase(), event)),
+    [store, readPhase],
+  );
+  // Stores the answer once its render is committed, so a job whose record
+  // later goes away is still known by what was last seen of it.
   useEffect(() => {
-    if (phase !== stored && jobId !== null && liveStatus !== undefined) {
-      send({ type: "statusChanged", jobId, status: liveStatus });
-    }
-  }, [phase, stored, jobId, liveStatus, send]);
+    if (phase !== stored) store(readPhase());
+  }, [phase, stored, store, readPhase]);
 
   /** Runs one delete call. `thrown` holds what the mutation threw, if it did. */
   const runRemove = useCallback(
@@ -202,7 +222,7 @@ export function useCascadeDelete<
   );
 
   const retry = useCallback(async () => {
-    const current = storedRef.current;
+    const current = readPhase();
     const now = deriveCascadeDeleteState(current);
     if (!now.canRetry) {
       throw new Error(
@@ -219,10 +239,10 @@ export function useCascadeDelete<
       throw new Error("useCascadeDelete: pass `retry` in the api object to call retry()");
     }
     await runRetry({ jobId: now.jobId });
-  }, [runRemove, hasRetry, runRetry]);
+  }, [readPhase, runRemove, hasRetry, runRetry]);
 
   const cancel = useCallback(async () => {
-    const now = deriveCascadeDeleteState(storedRef.current);
+    const now = deriveCascadeDeleteState(readPhase());
     if (!now.canCancel) {
       throw new Error(
         `useCascadeDelete: nothing to cancel: the delete is "${now.state}" (cancel() stops a background job, while canCancel is true)`,
@@ -232,7 +252,7 @@ export function useCascadeDelete<
       throw new Error("useCascadeDelete: pass `cancel` in the api object to call cancel()");
     }
     await runCancel({ jobId: now.jobId });
-  }, [hasCancel, runCancel]);
+  }, [readPhase, hasCancel, runCancel]);
 
   const reset = useCallback(() => {
     send({ type: "reset" });

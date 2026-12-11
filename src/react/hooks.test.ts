@@ -12,13 +12,20 @@ import {
   lazy,
   StrictMode,
   Suspense,
+  useEffect,
+  useLayoutEffect,
   type ComponentType,
   type ReactNode,
 } from "react";
 import { createRoot } from "react-dom/client";
 import { ConvexError } from "convex/values";
 import type { BlockedBy, Status } from "../component/shared.js";
-import { useCascadeDelete, useCascadeJobs, useCascadeProgress } from "./index.js";
+import {
+  useCascadeDelete,
+  useCascadeJobs,
+  useCascadeProgress,
+  type UseCascadeDeleteResult,
+} from "./index.js";
 import {
   deriveCascadeDeleteState,
   moveLocalDelete,
@@ -69,13 +76,15 @@ type RenderOptions = {
   isStrict?: boolean;
   /** Puts the component that calls the hook inside a tree of the test's own. */
   wrap?: (probe: ReactNode) => ReactNode;
+  /** What the component that calls the hook renders, given what the hook returned. */
+  child?: (result: any) => ReactNode;
 };
 
-function renderHook<T>(useHook: () => T, { isStrict = false, wrap }: RenderOptions = {}) {
+function renderHook<T>(useHook: () => T, { isStrict = false, wrap, child }: RenderOptions = {}) {
   const result = { current: undefined as T };
   function Probe() {
     result.current = useHook();
-    return null;
+    return child ? child(result.current) : null;
   }
   const root = createRoot(makeContainer());
   const render = () =>
@@ -363,6 +372,139 @@ describe("a render React throws away", () => {
       await hook.result.current.retry();
     });
     expect(retryCalls).toEqual([{ jobId: "job-1" }]);
+  });
+});
+
+// The hook stores a status answer in an effect of its own, and a child's
+// effects run before its parent's, as layout effects run before passive ones.
+// So these calls come after the render that shows the new status is committed
+// and before the hook's own effect: they must act on what that render showed.
+describe.each([
+  ["a child's effect", useEffect, false],
+  ["a child's effect in StrictMode", useEffect, true],
+  ["a child's layout effect", useLayoutEffect, false],
+  ["a child's layout effect in StrictMode", useLayoutEffect, true],
+])("retry, cancel and remove called from %s of the render that shows a new status", (_label, useChildEffect, isStrict) => {
+  type Shown = UseCascadeDeleteResult<any>;
+  const blocked = makeStatus({ state: "blocked", blockedBy: blocker });
+  const done = makeStatus({ state: "done", deleted: 1848, finishedAt: 5000 });
+
+  /** Renders the hook in a component whose child calls `onCommit` in an effect of every commit. */
+  function renderDeleteWithChild(onCommit: (shown: Shown) => void) {
+    function Child({ shown }: { shown: Shown }) {
+      useChildEffect(() => onCommit(shown));
+      return null;
+    }
+    return renderDelete(api, { isStrict, child: (shown: Shown) => createElement(Child, { shown }) });
+  }
+  /** Says how a call ended: "sent", or the message it rejected with. */
+  const describeCall = (call: Promise<void>) =>
+    call.then(
+      () => "sent",
+      (error: Error) => error.message,
+    );
+
+  test("retry() on the render where canRetry turns true resumes the job", async () => {
+    deleteResults.push(runningResult);
+    const attempts: Array<Promise<string>> = [];
+    const hook = renderDeleteWithChild((shown) => {
+      if (shown.canRetry && attempts.length === 0) attempts.push(describeCall(shown.retry()));
+    });
+    await hook.remove();
+    hook.setStatus("job-1", makeStatus({ state: "running" }));
+    expect(attempts).toHaveLength(0);
+
+    hook.setStatus("job-1", blocked);
+    expect(hook.result.current).toMatchObject({ state: "blocked", canRetry: true });
+    let results: string[] = [];
+    await act(async () => {
+      results = await Promise.all(attempts);
+    });
+    expect(results).toEqual(["sent"]);
+    expect(retryCalls).toEqual([{ jobId: "job-1" }]);
+  });
+
+  test("cancel() on the render where canCancel turns true stops the job", async () => {
+    deleteResults.push(runningResult);
+    const attempts: Array<Promise<string>> = [];
+    let wasMissing = false;
+    const hook = renderDeleteWithChild((shown) => {
+      if (wasMissing && shown.canCancel && attempts.length === 0) attempts.push(describeCall(shown.cancel()));
+    });
+    await hook.remove();
+    // The status query can't see the job, then it can again.
+    hook.setStatus("job-1", null);
+    expect(hook.result.current).toMatchObject({ state: "missing", canCancel: false });
+    wasMissing = true;
+
+    hook.setStatus("job-1", makeStatus({ state: "running" }));
+    expect(hook.result.current).toMatchObject({ state: "running", canCancel: true });
+    let results: string[] = [];
+    await act(async () => {
+      results = await Promise.all(attempts);
+    });
+    expect(results).toEqual(["sent"]);
+    expect(cancelCalls).toEqual([{ jobId: "job-1" }]);
+  });
+
+  test.each([
+    ["finished", done, "done"],
+    ["cleaned up", null, "missing"],
+  ])(
+    "retry() and cancel() on the render where a blocked job turns out %s reject, and send nothing",
+    async (_ending, status, state) => {
+      deleteResults.push(runningResult);
+      const attempts: Array<Promise<string>> = [];
+      const hook = renderDeleteWithChild((shown) => {
+        if (shown.state === state && attempts.length === 0) {
+          attempts.push(describeCall(shown.retry()), describeCall(shown.cancel()));
+        }
+      });
+      await hook.remove();
+      hook.setStatus("job-1", blocked);
+      expect(hook.result.current).toMatchObject({ state: "blocked", canRetry: true, canCancel: true });
+
+      hook.setStatus("job-1", status);
+      expect(hook.result.current).toMatchObject({ state, canRetry: false, canCancel: false });
+      let results: string[] = [];
+      await act(async () => {
+        results = await Promise.all(attempts);
+      });
+      expect(results).toEqual([
+        expect.stringContaining(`nothing to retry: the delete is "${state}"`),
+        expect.stringContaining(`nothing to cancel: the delete is "${state}"`),
+      ]);
+      expect(retryCalls).toEqual([]);
+      expect(cancelCalls).toEqual([]);
+    },
+  );
+
+  test("remove() with the same arguments on the render where the job turns out done keeps it done", async () => {
+    const again = defer<any>();
+    deleteResults.push(runningResult, again.promise);
+    const outcomes: Array<Promise<CascadeRemoveOutcome>> = [];
+    const hook = renderDeleteWithChild((shown) => {
+      if (shown.isDone && outcomes.length === 0) outcomes.push(shown.remove({ id: "ws-1" }));
+    });
+    await hook.remove({ id: "ws-1" });
+    hook.setStatus("job-1", makeStatus({ state: "running", deleted: 900 }));
+
+    hook.setStatus("job-1", done);
+    expect(outcomes).toHaveLength(1);
+    expect(hook.result.current.state).toBe("submitting");
+    // The job is cleaned up while the second call is in flight; that call finds nothing left to delete.
+    statusByJob.set("job-1", null);
+    await act(async () => {
+      again.resolve({ status: "skipped", deleted: 0, nulled: 0, byTable: {} });
+      await outcomes[0];
+    });
+    expect(hook.result.current).toMatchObject({
+      state: "done",
+      isDone: true,
+      isMissing: false,
+      jobId: "job-1",
+      deleted: 1848,
+    });
   });
 });
 
@@ -1027,11 +1169,62 @@ describe("a delete mutation that does not return a delete result", () => {
     },
   );
 
+  test("returning a bigint, which JSON can't write, still settles as the error that says what it returned", async () => {
+    convex.mutations.set("delete", async () => 10n);
+    const hook = renderDelete();
+    const outcome = await hook.remove();
+    expect(outcome.status).toBe("error");
+    expect(outcome.error).toMatch(/must return the result of cascade\.delete.*but it returned 10n\. The delete may have run\./);
+    expect(hook.result.current).toMatchObject({ state: "error", error: outcome.error });
+  });
+
+  test("returning a document with a bigint field does too", async () => {
+    convex.mutations.set("delete", async () => ({ _id: "ws-1", size: 10n }));
+    const hook = renderDelete();
+    const outcome = await hook.remove();
+    expect(outcome.error).toMatch(/must return the result of cascade\.delete.*but it returned \{"_id":"ws-1","size":"10n"\}\./);
+  });
+
   test("a result whose counts were left out still shows the delete as done", async () => {
     deleteResults.push({ status: "done" });
     const hook = renderDelete();
     expect(await hook.remove()).toEqual({ status: "done", deleted: 0, nulled: 0, byTable: {} });
     expect(hook.result.current).toMatchObject({ state: "done", deleted: 0, byTable: {} });
+  });
+});
+
+describe("arguments that are not Convex values", () => {
+  /** What `onClick={del.remove}` passes: an event that leads back to itself through its target. */
+  function makeClickEvent() {
+    const target: any = { nodeName: "BUTTON", fiber: { type: "button" } };
+    target.fiber.stateNode = target;
+    const event: any = { type: "click", target, currentTarget: target };
+    event.nativeEvent = { type: "click", target, reactEvent: event };
+    return event;
+  }
+
+  test("remove() given an event that contains itself never rejects, click after click", async () => {
+    const refused = () => new Error("[object Object] is not a supported Convex type");
+    deleteResults.push(refused(), refused(), refused());
+    const hook = renderDelete();
+    for (let click = 1; click <= 3; click++) {
+      const outcome = await hook.remove(makeClickEvent());
+      expect(outcome).toEqual({ status: "error", error: "[object Object] is not a supported Convex type" });
+      expect(hook.result.current).toMatchObject({ state: "error", canRetry: true });
+    }
+    expect(deleteCalls).toHaveLength(3);
+  });
+
+  test("remove() given a value whose fields can't be read never rejects either", async () => {
+    const makeArgs = () => ({
+      get id(): string {
+        throw new Error("test: can't read id");
+      },
+    });
+    deleteResults.push(new Error("refused"), new Error("refused"));
+    const hook = renderDelete();
+    expect(await hook.remove(makeArgs())).toEqual({ status: "error", error: "refused" });
+    expect(await hook.remove(makeArgs())).toEqual({ status: "error", error: "refused" });
   });
 });
 
@@ -1255,6 +1448,32 @@ describe("every sequence of calls, results, status answers and resets", () => {
     expect(sequences).toBeGreaterThan(50_000);
   });
 
+  type Shown = UseCascadeDeleteResult<any>;
+  type CallCheck = Promise<string | null>;
+
+  /**
+   * Calls `retry()` and `cancel()` in a layout effect of every commit, which
+   * is before the hook's own effect has run: each must go through exactly when
+   * the flag that render showed says it can. Every check ends as what is wrong
+   * with the call, or as null.
+   */
+  function CallChecker({ shown, checks }: { shown: Shown; checks: CallCheck[] }) {
+    useLayoutEffect(() => {
+      const check = (name: "retry" | "cancel", can: boolean) =>
+        shown[name]().then(
+          () => (can ? null : `${name}() went through while the hook showed "${shown.state}"`),
+          (error: Error) =>
+            !can && error.message.includes(`nothing to ${name}: the delete is "${shown.state}"`)
+              ? null
+              : `${name}() rejected while the hook showed "${shown.state}": ${error.message}`,
+        );
+      // With no job, retry() sends the delete again: that would be a call of its own here.
+      if (!shown.canRetry || shown.jobId !== null) checks.push(check("retry", shown.canRetry));
+      checks.push(check("cancel", shown.canCancel));
+    });
+    return null;
+  }
+
   /** Runs one sequence on a rendered hook, checking it against the model and the machine after every step. */
   async function runOnHook(sequence: Op[]): Promise<string | null> {
     const world = makeWorld();
@@ -1263,7 +1482,10 @@ describe("every sequence of calls, results, status answers and resets", () => {
     const replies: Array<Promise<any>> = [];
     convex.mutations.set("delete", () => replies.shift()!);
     convex.queries.set("status", () => world.answer());
-    const hook = renderHook(() => useCascadeDelete(api));
+    const checks: CallCheck[] = [];
+    const hook = renderHook(() => useCascadeDelete(api), {
+      child: (shown: Shown) => createElement(CallChecker, { shown, checks }),
+    });
 
     for (const [index, op] of sequence.entries()) {
       const call = world.record(op);
@@ -1298,6 +1520,12 @@ describe("every sequence of calls, results, status answers and resets", () => {
       } catch (error) {
         return where + (error as Error).message;
       }
+      let wrongCalls: Array<string | null> = [];
+      await act(async () => {
+        wrongCalls = await Promise.all(checks.splice(0));
+      });
+      const wrongCall = wrongCalls.find((wrong) => wrong !== null);
+      if (wrongCall) return where + wrongCall;
     }
     hook.unmount();
     return null;

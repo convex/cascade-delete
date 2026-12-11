@@ -6,6 +6,7 @@ import {
   deriveCascadeProgress,
   isSameArgs,
   moveLocalDelete,
+  parseDeleteResult,
   type CascadeDeleteState,
   type CascadeRemoveOutcome,
   type LocalDeletePhase,
@@ -281,6 +282,120 @@ describe("isSameArgs", () => {
   ])("%s: not the same", (_label, a, b) => {
     expect(isSameArgs(a, b)).toBe(false);
     expect(isSameArgs(b, a)).toBe(false);
+  });
+
+  test("values that contain themselves are compared without running out of stack", () => {
+    const makeLoop = (id: string) => {
+      const loop: any = { id, list: [{ n: 1 }] };
+      loop.self = loop;
+      loop.list.push(loop);
+      return loop;
+    };
+    expect(isSameArgs(makeLoop("a"), makeLoop("a"))).toBe(true);
+    expect(isSameArgs(makeLoop("a"), makeLoop("b"))).toBe(false);
+    // One loop of one object and one of two: the same value, however far you read.
+    const one: any = { id: "a" };
+    one.next = one;
+    const two: any = { id: "a", next: { id: "a" } };
+    two.next.next = two;
+    expect(isSameArgs(one, two)).toBe(true);
+    two.next.id = "b";
+    expect(isSameArgs(one, two)).toBe(false);
+    expect(isSameArgs(two, one)).toBe(false);
+  });
+
+  test("values nested very deep are compared without running out of stack", () => {
+    const makeDeep = (innermost: unknown) => {
+      let value: unknown = innermost;
+      for (let depth = 0; depth < 200_000; depth++) value = depth % 2 === 0 ? { value } : [value];
+      return value;
+    };
+    expect(isSameArgs(makeDeep("a"), makeDeep("a"))).toBe(true);
+    expect(isSameArgs(makeDeep("a"), makeDeep("b"))).toBe(false);
+  });
+
+  test("a value that can't be read is not the same as anything, and does not throw", () => {
+    const makeUnreadable = () => ({
+      get id(): string {
+        throw new Error("test: can't read id");
+      },
+    });
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    expect(isSameArgs(makeUnreadable(), makeUnreadable())).toBe(false);
+    expect(isSameArgs({ id: "a" }, makeUnreadable())).toBe(false);
+    expect(isSameArgs(proxy, {})).toBe(false);
+    expect(isSameArgs({ list: [proxy] }, { list: [{}] })).toBe(false);
+  });
+});
+
+describe("parseDeleteResult", () => {
+  const messageFor = (value: unknown) => {
+    try {
+      parseDeleteResult(value);
+    } catch (error) {
+      return (error as Error).message;
+    }
+    throw new Error("test: parseDeleteResult did not throw");
+  };
+  const expected = (shown: string) =>
+    "useCascadeDelete: `api.delete` must return the result of cascade.delete or cascade.deleteRange, " +
+    `but it returned ${shown}. The delete may have run.`;
+
+  test("passes a delete result on, with counts that were left out read as zero", () => {
+    expect(parseDeleteResult({ status: "running", jobId: "job-1", deleted: 3, extra: true })).toEqual({
+      status: "running",
+      jobId: "job-1",
+      deleted: 3,
+      nulled: 0,
+      byTable: {},
+    });
+  });
+
+  test.each([
+    ["null", null, "null"],
+    ["nothing", undefined, "undefined"],
+    ["a string", "done", '"done"'],
+    ["a document", { _id: "ws-1", n: 1 }, '{"_id":"ws-1","n":1}'],
+    ["another status", { status: "finished" }, '{"status":"finished"}'],
+  ])("says what the mutation returned instead: %s", (_label, value, shown) => {
+    expect(messageFor(value)).toBe(expected(shown));
+  });
+
+  // None of these can be written as JSON; a bigint is a value Convex returns.
+  test("says what the mutation returned when that is a bigint", () => {
+    expect(messageFor(10n)).toBe(expected("10n"));
+    expect(messageFor({ _id: "ws-1", size: 10n, sizes: [1n] })).toBe(
+      expected('{"_id":"ws-1","size":"10n","sizes":["1n"]}'),
+    );
+  });
+
+  test("still says the mutation returned the wrong thing when that can't be written out at all", () => {
+    const loop: any = { status: "finished" };
+    loop.self = loop;
+    const bare: any = Object.create(null);
+    bare.self = bare;
+    const values = [
+      loop,
+      bare,
+      {
+        toJSON() {
+          throw new Error("test: no JSON");
+        },
+      },
+      {
+        get size(): number {
+          throw new Error("test: can't read size");
+        },
+      },
+      Symbol("result"),
+      () => "done",
+    ];
+    for (const value of values) {
+      expect(messageFor(value)).toMatch(
+        /^useCascadeDelete: `api\.delete` must return the result of cascade\.delete or cascade\.deleteRange, but it returned .+\. The delete may have run\.$/,
+      );
+    }
   });
 });
 
