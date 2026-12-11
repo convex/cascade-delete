@@ -1,3 +1,4 @@
+import { vDeleteResult } from "@convex-dev/cascade-delete";
 import { ConvexError, v } from "convex/values";
 import { query } from "./_generated/server";
 import { cascade } from "./cascade";
@@ -12,12 +13,7 @@ export const create = mutation({
 /** Deletes a workspace and everything in it, however big. */
 export const remove = mutation({
   args: { id: v.id("workspaces") },
-  returns: v.object({
-    status: v.string(),
-    jobId: v.optional(v.string()),
-    deleted: v.number(),
-    nulled: v.number(),
-  }),
+  returns: vDeleteResult,
   handler: async (ctx, { id }) => await cascade.delete(ctx, "workspaces", id),
 });
 

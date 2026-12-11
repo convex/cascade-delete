@@ -9,3 +9,10 @@ export const purgeOld = internalMutation({
   handler: async (ctx) =>
     await cascade.deleteRange(ctx, "events", "by_at", (q) => q.lt("at", Date.now() - 30 * DAY)),
 });
+
+/** Drops the messages nobody is the author of any more. */
+export const purgeUnauthored = internalMutation({
+  args: {},
+  handler: async (ctx) =>
+    await cascade.deleteRange(ctx, "messages", "by_authorId", (q) => q.eq("authorId", undefined)),
+});

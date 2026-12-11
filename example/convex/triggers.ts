@@ -1,5 +1,5 @@
 import { Triggers } from "convex-helpers/server/triggers";
-import type { DataModel, Id, TableNames } from "./_generated/dataModel";
+import type { DataModel, Doc, Id, TableNames } from "./_generated/dataModel";
 import type { MutationCtx } from "./_generated/server";
 
 const TRACKED_TABLES: ReadonlyArray<Exclude<TableNames, "rowCounts">> = [
@@ -42,6 +42,15 @@ async function bumpRowCount(ctx: MutationCtx, table: string, by: number) {
  */
 export const triggers = new Triggers<DataModel>();
 
+/**
+ * Tests set this to stand in for an app trigger that does more work when an
+ * event is deleted (deleting another row, starting another delete). Nothing
+ * sets it outside tests.
+ */
+export const testHooks: {
+  onEventDelete?: (ctx: MutationCtx, event: Doc<"events">) => Promise<void>;
+} = {};
+
 for (const table of TRACKED_TABLES) {
   triggers.register(table, async (ctx, change) => {
     if (change.operation === "insert") {
@@ -73,6 +82,9 @@ for (const table of TRACKED_TABLES) {
           // eslint-disable-next-line @convex-dev/cascade-delete/no-direct-delete -- intentionally testing runtime guard inside triggers
           await ctx.db.delete("messages", reactionDoc.messageId);
         }
+      }
+      if (table === "events") {
+        await testHooks.onEventDelete?.(ctx, change.oldDoc as Doc<"events">);
       }
       await bumpRowCount(ctx, table, -1);
     }
