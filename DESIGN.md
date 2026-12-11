@@ -50,10 +50,10 @@ export const step = rules.step(internalMutation);
 export const cascade = rules.client(components.cascadeDelete, internal.cascade.step);
 ```
 
-- **Every `v.id` field needs a rule** (Fable). The keys are typed from the data
-  model, so a missing one is a type error and a throw when the module loads.
-  This is what fixes "the agent forgot ON DELETE". `noAction` is the explicit
-  way out.
+- **Every field that holds an app table's id needs a rule** (Fable). The keys
+  are typed from the data model, so a missing one is a type error and a throw
+  when the module loads. This is what fixes "the agent forgot ON DELETE".
+  `noAction` is the explicit way out.
 - **Nested `{ table: { field: action } }` rather than `"table.field"` strings**
   (Neon): it autocompletes better and leaves room for
   `{ action: "cascade", index: "by_author_date" }`.
@@ -62,7 +62,14 @@ export const cascade = rules.client(components.cascadeDelete, internal.cascade.s
     prints the exact `.index(...)` line to add;
   - a `setNull` field accepts `null` (patched to null) or is `v.optional`
     (field removed);
-  - arrays of ids are rejected, with a pointer to join tables;
+  - a field that holds ids any other way than one `v.id` (an array of ids, a
+    union of different tables or types, ids nested in an object, array or
+    record) only takes `"noAction"`: a missing rule says why, and any other
+    action points to join tables;
+  - a table defined as a union of objects is checked field by field like an
+    object table, each field being the union of what its members let it hold;
+    a table with `v.record` rows that hold ids is rejected, since it has no
+    field to put a rule on;
   - a `cascade` path that leads into a `restrict` throws unless it is marked
     `{ action: "restrict", allowPartialBlock: true }` (Neon). Otherwise an agent
     copying a Postgres schema won't realise a big delete can stop half-way.
@@ -217,15 +224,18 @@ is created and enqueued in the caller's transaction.
 
 ## Left out of v0.1
 
-- arrays of ids and unions of id types;
+- acting on arrays of ids, unions of id types and nested ids (they have to be
+  declared `noAction`);
 - skipping blocked rows in a sweep (that needs cursors);
 - fan-out across parallel workers within one job;
 - totals and ETAs;
 - undo and soft delete;
 - `_storage` clean-up and per-relation hooks (triggers cover them);
-- automatic crons;
-- a guard that makes a raw `ctx.db.delete(parent)` throw, and a lint rule for
-  the same (good v0.2 candidates).
+- automatic crons.
+
+The guard that makes a raw `ctx.db.delete(parent)` throw, and the lint rule
+for the same, were on this list; both shipped (see "Direct-delete guard" under
+"Decided while building").
 
 ## Root order (decided 24 Nov 2026: root first, the rest post-order)
 
@@ -260,8 +270,14 @@ every level and a blocked job leaves children pointing at nothing).
    the 4 MiB budget leaves room for), so pacing still
    relies on Workpool catching failures and shrinking the batch size. Heavy triggers will waste a few failed steps before the size
    settles.
-3. **Raw `ctx.db.delete` still skips everything.** Until the v0.2 guard or lint
-   rule lands, the guidelines have to say "delete through `cascade.delete`".
+3. **A raw `ctx.db.delete` skips everything where the guard isn't installed.**
+   `cascade.wrapDB` and the lint rule now catch it, but only in mutations
+   built with the wrapped builders and in files the linter sees, so the
+   guidelines still say "delete through `cascade.delete`". The guard is a
+   safety net against mistakes, not a security boundary: code in the same
+   deployment can reach past it (a mutation built without the wrapper, a
+   writer method taken from the prototype and called with `.call`, the guards
+   list the wrapper puts on `ctx`, the slot the step listens on).
 
 ## Still to verify before building
 
@@ -278,9 +294,11 @@ The prototype is in `src/` with an example app in `example/convex`. There are
 22 tests (`npm test`), and a run on a local backend deleted a workspace with
 7,412 rows under it in 46 steps (about 7 s) with trigger-kept counts right.
 
-- **Types:** `CascadeRules<DataModel>` makes every `v.id` field to a single
-  app table a required key, and only allows `setNull` where the field can be
-  null or missing. `rules.client(internal.cascade.step)` in the same file as
+- **Types:** `CascadeRules<DataModel>` makes every field that holds an app
+  table's id a required key, only allows `setNull` where the field can be null
+  or missing, and only allows `"noAction"` where the ids aren't a single
+  `v.id`. It demands exactly what `resolvePlan` accepts, field kind by field
+  kind (`src/client/rules.test.ts` holds the two together). `rules.client(internal.cascade.step)` in the same file as
   `export const step` compiles, but only because the client takes the step as a
   loose `FunctionReference<"mutation", "internal", any, any>`. The exact type was
   circular and came out as `unknown`.
@@ -317,12 +335,26 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   because it's a Convex repo and that library is private.
 - **Direct-delete guard, real `Triggers`, ESLint rule & agent instructions:**
   `cascade.wrapDB` (and `rules.wrapDB`) wraps `ctx.db` with a Proxy that throws
-  `DirectDeleteError` on both 1-arg and 2-arg `ctx.db.delete(...)` calls against
-  any table with active ON DELETE rules, while allowing leaf tables and
-  `"noAction"` targets. Wrapping `triggers.wrapDB(cascade.wrapDB(ctx))` guards
-  both app mutations AND deletes inside trigger handlers: `cascade.step` uses a
-  per-context single-use authorization token (consumed before triggers drain),
-  so triggers still run and remain guarded even during a cascade step.
+  `DirectDeleteError` on 1-arg and 2-arg `ctx.db.delete(...)` and on
+  `ctx.db.table(name).delete(id)` against any table with active ON DELETE
+  rules, while allowing leaf tables and `"noAction"` targets. Wrapping
+  `triggers.wrapDB(cascade.wrapDB(ctx))` guards both app mutations AND deletes
+  inside trigger handlers: `cascade.step` uses a per-guard single-use
+  authorization token (consumed before triggers drain), so triggers still run
+  and remain guarded even during a cascade step. The step authorizes the
+  guards named on the `ctx` that `cascade.wrapDB` returned, plus the ones a
+  wrapper hid by passing on only `{ db }` (row-level security): before each
+  delete it makes one synchronous `db.normalizeId` call that every guard
+  beneath answers, so no shared state outlives the call and one mutation can't
+  authorize another's delete. A wrapper that passes on only `db` and doesn't
+  forward `normalizeId` hides its guard; when that guard refuses the step's
+  delete, the step throws a configuration error that says so. A delete that
+  names no table (`ctx.db.delete(undefined, id)`, `ctx.db.table(undefined)`)
+  is judged by the table its id belongs to, as Convex itself resolves it.
+  `DirectDeleteError` is a `ConvexError`, so `isDirectDeleteError` still
+  recognizes it after `ctx.runMutation` and on the client, and its data (table
+  name, and the child, field and action of each rule) reaches clients. The
+  guard is a safety net against mistakes, not a security boundary (see Risk 3).
   `example/convex/` now uses real `convex-helpers` `Triggers` (`triggers.ts` →
   `cascade.ts` → `functions.ts`, acyclic). `@convex-dev/cascade-delete/eslint` ships a
   `no-direct-delete` rule that auto-discovers protected tables from `schema.ts`
