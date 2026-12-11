@@ -375,6 +375,11 @@ describe("no-direct-delete: which receivers count as the database", () => {
         await ctx.db["delete"](wsId);                     // line 7
         await ctx.db?.delete(wsId);                       // line 8
         await ctx.db!.delete("workspaces", wsId);         // line 9
+        // @ts-expect-error -- an unknown receiver, with no cast to any
+        await loose.db.delete("workspaces", wsId);        // line 11
+        const { db } = loose;
+        // @ts-expect-error -- the same, through a variable
+        await db.delete(wsId);                            // line 14
       }
     `);
     expect(listReports(messages)).toEqual([
@@ -383,6 +388,8 @@ describe("no-direct-delete: which receivers count as the database", () => {
       [7, "no-direct-delete"],
       [8, "no-direct-delete"],
       [9, "no-direct-delete"],
+      [11, "no-direct-delete"],
+      [14, "no-direct-delete"],
     ]);
   });
 
@@ -468,6 +475,137 @@ describe("no-direct-delete: deletes that are not written as a plain call", () =>
       [10, "unverifiable-delete"],
       [11, "no-direct-delete"],
     ]);
+  });
+});
+
+describe("no-direct-delete: a hand-written ctx type", () => {
+  const miniCtx = `
+      type MiniDb = {
+        get(id: string): Promise<unknown>;
+        delete(table: string, id: string): Promise<void>;
+        table(name: string): { delete(id: string): Promise<void> };
+      };
+      type MiniCtx = { db: MiniDb; innerDb: MiniDb; storage: { delete(id: string): Promise<void> } };
+      export async function remove(ctx: MiniCtx, id: string, table: string) {
+        await ctx.db.delete("workspaces", id);           // line 9
+        await ctx.db.delete("reactions", id);
+        await ctx.db.delete(table, id);                  // line 11
+        await ctx.innerDb.delete("users", id);           // line 12
+        await ctx.db.table("workspaces").delete(id);     // line 13
+        await ctx.storage.delete(id);
+        const db = new Map<string, number>();
+        db.delete("workspaces");
+        const innerDb = new Set<string>();
+        innerDb.delete("workspaces");
+        const weak: { db: WeakMap<object, string> } = { db: new WeakMap() };
+        weak.db.delete(ctx);
+      }
+    `;
+  const expected = [
+    [9, "no-direct-delete"],
+    [11, "unverifiable-delete"],
+    [12, "no-direct-delete"],
+    [13, "no-direct-delete"],
+  ];
+
+  test("typed linting checks a writer named db even when its type is not Convex's", () => {
+    expect(listReports(lintTyped(miniCtx))).toEqual(expected);
+  });
+
+  test("untyped linting reports the same deletes, plus the Map and Set it cannot tell apart", () => {
+    // Without types the name is all there is, so a Map named `db` looks like a
+    // writer and its one-argument delete cannot be tied to a table.
+    expect(listReports(lintUntyped(miniCtx))).toEqual([
+      ...expected,
+      [16, "unverifiable-delete"],
+      [18, "unverifiable-delete"],
+      [20, "unverifiable-delete"],
+    ]);
+  });
+});
+
+describe("no-direct-delete: delete taken off the writer", () => {
+  test("destructuring delete from the writer is reported, with and without types", () => {
+    const untyped = lintUntyped(`
+      export async function remove(ctx: any, id: any, cache: any) {
+        const { delete: remove } = ctx.db;               // line 3
+        await remove("workspaces", id);
+        const { db: { delete: remove2 } } = ctx;         // line 5
+        await remove2("workspaces", id);
+        const { "delete": remove3, insert } = ctx.db;    // line 7
+        let remove4;
+        ({ delete: remove4 } = ctx.innerDb);             // line 9
+        const { delete: evict } = cache;
+        const { db: { insert: add } } = ctx;
+        return [remove3, insert, remove4, evict, add];
+      }
+      export const viaParameter = async ({ db: { delete: remove5 } }: any, id: any) => remove5(id); // line 14
+    `);
+    expect(listReports(untyped)).toEqual([
+      [3, "unverifiable-delete"],
+      [5, "unverifiable-delete"],
+      [7, "unverifiable-delete"],
+      [9, "unverifiable-delete"],
+      [14, "unverifiable-delete"],
+    ]);
+    expect(untyped[0].message).toContain("taken off the writer");
+
+    const typed = lintTyped(`
+      import type { Id } from "./_generated/dataModel";
+      import type { DatabaseWriter, MutationCtx } from "./_generated/server";
+      export async function remove(ctx: MutationCtx, wsId: Id<"workspaces">, seen: Set<string>) {
+        const { delete: remove } = ctx.db;               // line 5
+        await remove("workspaces", wsId);
+        const { db: { delete: remove2 } } = ctx;         // line 7
+        await remove2(wsId);
+        const { db: writer } = ctx;
+        const { delete: remove3 } = writer;              // line 10
+        const { delete: forget } = seen;
+        return [remove3, forget];
+      }
+      export const viaParameter = ({ delete: remove4 }: DatabaseWriter) => remove4; // line 14
+    `);
+    expect(listReports(typed)).toEqual([
+      [5, "unverifiable-delete"],
+      [7, "unverifiable-delete"],
+      [10, "unverifiable-delete"],
+      [14, "unverifiable-delete"],
+    ]);
+  });
+
+  test("a method picked at run time is reported unless its type rules delete out", () => {
+    const untyped = lintUntyped(`
+      export async function run(ctx: any, method: string, id: any) {
+        await ctx.db[method]("workspaces", id);          // line 3
+        const pick = ctx.db[method];                     // line 4
+        await ctx.db["insert"]("workspaces", {});
+        await ctx.cache[method](id);
+        return pick;
+      }
+    `);
+    expect(listReports(untyped)).toEqual([
+      [3, "unverifiable-delete"],
+      [4, "unverifiable-delete"],
+    ]);
+    expect(untyped[0].message).toContain("run time");
+
+    const typed = lintTyped(`
+      import type { Id } from "./_generated/dataModel";
+      import type { MutationCtx } from "./_generated/server";
+      export async function run(
+        ctx: MutationCtx,
+        anyMethod: "delete" | "get",
+        reader: "get" | "normalizeId",
+        id: Id<"workspaces">,
+        cache: Map<string, number>,
+        key: "delete" | "clear",
+      ) {
+        await (ctx.db[anyMethod] as any)(id);            // line 12
+        await (ctx.db[reader] as any)("workspaces", id);
+        cache[key]("workspaces");
+      }
+    `);
+    expect(listReports(typed)).toEqual([[12, "unverifiable-delete"]]);
   });
 });
 
@@ -614,8 +752,15 @@ describe("no-direct-delete: which files are checked", () => {
         [3, "no-direct-delete"],
       ]);
     }
-    // Tests and generated code stay out of the preset.
-    for (const file of ["convex/workspaces.test.ts", "convex/workspaces.test.js", "convex/_generated/api.js"]) {
+    // Tests and generated code stay out of the preset. `*.spec.*` files are
+    // skipped like `*.test.*`, the same files discovery does not read rules from.
+    for (const file of [
+      "convex/workspaces.test.ts",
+      "convex/workspaces.test.js",
+      "convex/workspaces.spec.ts",
+      "convex/workspaces.spec.mjs",
+      "convex/_generated/api.js",
+    ]) {
       expect(listReports(linter.verify(protectedDelete, config as any, file)), file).toEqual([]);
     }
   });
