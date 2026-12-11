@@ -634,6 +634,8 @@ function modelJ1(h: J1History) {
       outputs.push({
         kind: "hasRow",
         found: !!asked && asked.frames.some((f) => f.rowKey === key),
+        // Something that is no job id is answered without reading any frame.
+        lookedUp: !!asked,
       });
       continue;
     }
@@ -1089,6 +1091,7 @@ oracleProperty({
           const rowKey = askedRowKey(op);
           const asked = slotIds[op.slot];
           // A slot that never started a job asks with something that is no job id.
+          const prevRowKeyQueries = env.getRowKeyQueries();
           const found = await jobs.hasRowHandler(env.ctx, {
             jobId: asked ?? "not-a-job-id",
             rowKey,
@@ -1097,7 +1100,11 @@ oracleProperty({
           if (!found && env.tables.frames.some((f) => f.rowKey === rowKey)) {
             observe("reach", "another-jobs-saved-row-not-found");
           }
-          outputs.push({ kind: "hasRow", found });
+          outputs.push({
+            kind: "hasRow",
+            found,
+            lookedUp: env.getRowKeyQueries() > prevRowKeyQueries,
+          });
           continue;
         }
 
