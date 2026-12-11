@@ -13,11 +13,11 @@ import {
   type GenericMutationCtx,
   type MutationBuilder,
 } from "convex/server";
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
 import { wrapDatabaseWriter } from "convex-helpers/server/rowLevelSecurity";
 import { Triggers } from "convex-helpers/server/triggers";
-import { defineCascade, isDirectDeleteError } from "./index.js";
+import { defineCascade, DirectDeleteError, isDirectDeleteError } from "./index.js";
 import type { ComponentApi } from "../component/_generated/component.js";
 import component from "../test.js";
 
@@ -138,6 +138,19 @@ function functionsFor(stack: Stack) {
         await db.table("users").delete(id);
       },
     }),
+    // A table argument that isn't a name: Convex then deletes the row its id says.
+    [`${stack}_noTable`]: mutation({
+      args: { ...args, table: v.union(v.literal("undefined"), v.literal("null")) },
+      handler: async (ctx, { id, table }) => {
+        await (ctx.db.delete as any)(table === "null" ? null : undefined, id);
+      },
+    }),
+    [`${stack}_tableWriterNoTable`]: mutation({
+      args: { ...args, table: v.union(v.literal("undefined"), v.literal("null")) },
+      handler: async (ctx, { id, table }) => {
+        await (ctx.db as any).table(table === "null" ? null : undefined).delete(id);
+      },
+    }),
     [`${stack}_copiedDelete`]: mutation({
       args,
       handler: async (ctx, { id }) => {
@@ -181,9 +194,39 @@ async function setup(noteBodies: string[] = ["a", "b"]) {
   return { t, id, counts };
 }
 
+describe("isDirectDeleteError", () => {
+  const relations = [
+    { child: "notes", field: "userId", parent: "users", action: "cascade", index: "by_userId", clear: null },
+  ] as const;
+
+  test("never throws, even for a frozen error", () => {
+    const thrown = Object.freeze(new DirectDeleteError("users", relations));
+    expect(isDirectDeleteError(thrown)).toBe(true);
+    expect(thrown.table).toBe("users");
+    // What arrives after ctx.runMutation or on a client: a plain ConvexError with the data.
+    const received = Object.freeze(new ConvexError(thrown.data));
+    expect(isDirectDeleteError(received)).toBe(true);
+    expect(received.data).toEqual({
+      kind: "directDelete",
+      table: "users",
+      relations: blocked.relations,
+    });
+  });
+
+  test("puts table and relations back on the error a far side receives", () => {
+    const received: unknown = new ConvexError(new DirectDeleteError("users", relations).data);
+    expect(isDirectDeleteError(received) && [received.table, received.relations]).toEqual([
+      "users",
+      blocked.relations,
+    ]);
+  });
+});
+
 describe.each(STACKS)("cascade.wrapDB under the %s stack", (stack) => {
   const fn = (name: string) => anyApi.fns[`${stack}_${name}`];
   const hasTableWriter = stack === "guard" || stack === "hidesGuard";
+  // A `delete` that can be copied off the writer: an own property, not a class method.
+  const hasOwnDelete = hasTableWriter || stack === "triggers" || stack === "triggersDbOnly";
 
   test("ctx.db.delete on a protected table throws DirectDeleteError, 2-arg and 1-arg", async () => {
     const { t, id, counts } = await setup();
@@ -196,19 +239,51 @@ describe.each(STACKS)("cascade.wrapDB under the %s stack", (stack) => {
     expect(await counts()).toEqual({ users: 1, notes: 2 });
   });
 
-  test.runIf(hasTableWriter)("ctx.db.table(name).delete(id) and a copied delete are guarded too", async () => {
+  test.runIf(hasTableWriter)("ctx.db.table(name).delete(id) is guarded too", async () => {
     const { t, id, counts } = await setup();
     await expect(t.mutation(fn("tableWriter"), { id })).rejects.toSatisfy(isDirectDeleteError);
+    expect(await counts()).toEqual({ users: 1, notes: 2 });
+  });
+
+  test.runIf(hasOwnDelete)("a delete function copied off the writer is guarded too", async () => {
+    const { t, id, counts } = await setup();
     await expect(t.mutation(fn("copiedDelete"), { id })).rejects.toSatisfy(isDirectDeleteError);
     expect(await counts()).toEqual({ users: 1, notes: 2 });
   });
 
-  test("isDirectDeleteError holds in the mutation, across ctx.runMutation, and at the client", async () => {
+  test.each(["undefined", "null"] as const)(
+    "ctx.db.delete(%s, id) doesn't delete a protected row",
+    async (table) => {
+      const { t, id, counts } = await setup();
+      const err = await t.mutation(fn("noTable"), { id, table }).catch((e) => e);
+      // Wrappers above the guard may refuse a missing table name themselves.
+      expect(err).toBeInstanceOf(Error);
+      if (hasTableWriter) expect(isDirectDeleteError(err)).toBe(true);
+      expect(await counts()).toEqual({ users: 1, notes: 2 });
+    },
+  );
+
+  test.runIf(hasTableWriter).each(["undefined", "null"] as const)(
+    "ctx.db.table(%s).delete(id) doesn't delete a protected row",
+    async (table) => {
+      const { t, id, counts } = await setup();
+      await expect(t.mutation(fn("tableWriterNoTable"), { id, table })).rejects.toSatisfy(
+        isDirectDeleteError,
+      );
+      expect(await counts()).toEqual({ users: 1, notes: 2 });
+    },
+  );
+
+  test("isDirectDeleteError holds in the mutation and across ctx.runMutation", async () => {
     const { t, id } = await setup();
     expect(await t.mutation(fn("directAndCatch"), { id })).toEqual(blocked);
     expect(await t.mutation(fn("runAndCatch"), { id })).toEqual(blocked);
-    const atClient = await t.mutation(fn("direct"), { id }).catch((e) => e);
-    expect(describeError(atClient)).toEqual(blocked);
+    // convex-test hands the test the error object the mutation threw, not a
+    // copy sent to a client, so this only shows the error leaves the mutation
+    // intact. What a client receives is the oracle's serialization round trip
+    // (`crossFunctionBoundary` in guard.oracle.ts).
+    const outOfTheMutation = await t.mutation(fn("direct"), { id }).catch((e) => e);
+    expect(describeError(outOfTheMutation)).toEqual(blocked);
   });
 
   test.runIf(stack !== "hidesGuard")("cascade.delete deletes the row and what's under it", async () => {

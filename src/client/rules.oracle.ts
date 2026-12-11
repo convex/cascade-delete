@@ -45,7 +45,7 @@
  * its members let it hold; a table with rows that have no named fields
  * (`v.record`, alone or in a union) is rejected when it holds an app-table
  * id; fields with no visible app-table id take no rule; and rules name only
- * tables and fields that exist (README.md "Rules";
+ * tables and fields that exist (README.md "Declare the rules";
  * Decision by Mike Cann, GitHub mikecann, 2026-12-08: reject unknown action
  * strings and missing `v.id` target tables; Decisions by Mike Cann, GitHub
  * mikecann, 2026-12-10: no id-bearing field is silently ignored, ids the
@@ -53,7 +53,7 @@
  * supported with the same validation, and the rule type and the runtime agree
  * for every field kind). For every `"setNull"` rule, the field must accept
  * `null` (`clear: "null"`) or be optional (`clear: "unset"`), in every member
- * that holds the id; otherwise `resolvePlan` throws (README.md "Rules"). For
+ * that holds the id; otherwise `resolvePlan` throws (README.md "Declare the rules"). For
  * every active rule, an explicit `index` must exist on the child table and
  * start with the field, otherwise the shortest index starting with the field
  * is selected, and a missing index throws. In every valid plan, `"noAction"`
@@ -915,7 +915,7 @@ oracleProperty({
     statement:
       "For every schema and rules object, resolvePlan accepts iff every field that can hold an app-table id has a rule and holds no id of a table missing from schema.tables: a field that is one table's v.id (alone, optional, or with null) takes 'cascade' | 'setNull' | 'restrict' | 'noAction'; a field that holds ids any other way (an array of ids, a union of different tables or types, ids nested in objects, arrays or records) takes only 'noAction', and its missing-rule and wrong-action errors say why and point to a join table; a field of a table defined as a union of objects is the union of what its members let it hold; a table with rows that have no named fields (v.record, alone or as a union member) is rejected when it holds an app-table id; fields with no visible app-table id (v.any() included) take no rule; and rules name only tables and fields that exist.",
     authority:
-      "README.md 'Rules'; DESIGN.md 'Checks when the module loads'; Decision by Mike Cann (GitHub mikecann), 2026-12-08: reject unknown action strings and missing v.id target tables; Decision by Mike Cann (GitHub mikecann), 2026-12-10: no id-bearing field is silently ignored: a field that holds ids the component cannot act on must be declared \"noAction\" explicitly, any other action on it is a startup error pointing to a join table, and a missing rule is a startup error that names the field and says why only \"noAction\" is possible; Decision by Mike Cann (GitHub mikecann), 2026-12-10: tables defined with a top-level v.union(...) of objects are supported, a field that is a v.id in any member needs a rule, with differing validators treated as their union, and a case that cannot be handled soundly is a startup error, never silence; Decision by Mike Cann (GitHub mikecann), 2026-12-10: the TypeScript rule type and resolvePlan agree for every field kind",
+      "README.md 'Declare the rules'; DESIGN.md 'App-facing API', bullet 'Checks when the module loads'; Decision by Mike Cann (GitHub mikecann), 2026-12-08: reject unknown action strings and missing v.id target tables; Decision by Mike Cann (GitHub mikecann), 2026-12-10: no id-bearing field is silently ignored: a field that holds ids the component cannot act on must be declared \"noAction\" explicitly, any other action on it is a startup error pointing to a join table, and a missing rule is a startup error that names the field and says why only \"noAction\" is possible; Decision by Mike Cann (GitHub mikecann), 2026-12-10: tables defined with a top-level v.union(...) of objects are supported, a field that is a v.id in any member needs a rule, with differing validators treated as their union, and a case that cannot be handled soundly is a startup error, never silence; Decision by Mike Cann (GitHub mikecann), 2026-12-10: the TypeScript rule type and resolvePlan agree for every field kind",
     limits:
       "A v.any() field, a union with a v.any() member, and a table defined with v.any() (alone or as a union member) are opaque to TypeScript, so ids stored in them get no rule and no error. Extra properties on a \"noAction\" spec are not checked. Agreement with the CascadeRules type is judged by src/client/rules.test.ts, not here.",
   },
@@ -1619,7 +1619,7 @@ oracleProperty({
     statement:
       "For every setNull rule, resolvePlan accepts iff the field is optional (clear: 'unset') or accepts null via union (clear: 'null', taking precedence over optional); non-nullable fields throw. On a table defined as a union of objects, every member that holds the id must accept null (clear: 'null'), or else every one must be optional (clear: 'unset'); members that disagree throw, with an error that says every member has to clear the same way (an object table's error doesn't talk about members).",
     authority:
-      "README.md 'Rules'; DESIGN.md 'Checks when the module loads'; Decision by Mike Cann (GitHub mikecann), 2026-12-10: union tables get the same validation as object tables, and a case that cannot be handled soundly is a startup error",
+      "README.md 'Declare the rules'; DESIGN.md 'App-facing API', bullet 'Checks when the module loads'; Decision by Mike Cann (GitHub mikecann), 2026-12-10: union tables get the same validation as object tables, and a case that cannot be handled soundly is a startup error",
     limits:
       "Applies to top-level single-table v.id fields. For union tables the rule is sufficient, not necessary: a row cleared in a way its own member refuses could still match another member, and that is rejected too.",
   },
@@ -1948,7 +1948,8 @@ oracleProperty({
   law: {
     statement:
       "For every active rule, an explicit index must exist on the child table and start with the rule field, otherwise the shortest index starting with that field is selected, and missing indexes throw.",
-    authority: "README.md:49-51; DESIGN.md:61-62",
+    authority:
+      "README.md 'Declare the rules' ('Each rule that acts needs an index starting with its field'); DESIGN.md 'App-facing API', bullet 'Checks when the module loads' ('the child table has an index whose first field is the field')",
     limits: "Tie-breaking among two indexes of identical length starting with the same field follows schema declaration order.",
   },
   histories: {
@@ -2142,7 +2143,8 @@ oracleProperty({
   law: {
     statement:
       "For every valid plan, noAction is omitted from into, each parent's incoming relations are sorted restrict -> setNull -> cascade, maxRelations equals the largest incoming relation count across all parents, and a restrict targeting a cascade child throws unless allowPartialBlock is true.",
-    authority: "DESIGN.md:66-68, 259",
+    authority:
+      "DESIGN.md 'App-facing API', bullet 'Checks when the module loads' ('a `cascade` path that leads into a `restrict` throws unless it is marked { action: \"restrict\", allowPartialBlock: true }'); DESIGN.md 'Decided while building (2026-11-24)', bullet 'Per-step budget' (index ranges sized from maxRelations)",
     limits: "Relative order among two rules with the same action follows schema table/field order.",
   },
   histories: {

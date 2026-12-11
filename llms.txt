@@ -123,7 +123,7 @@ Import `mutation` and `internalMutation` from `./functions` everywhere else in `
 
 - Always delete protected parent tables with `await cascade.delete(ctx, "workspaces", id)`.
 - Leaf tables (and tables referenced only with `"noAction"`) can still use `ctx.db.delete(...)` normally.
-- `cascade.wrapDB` throws `DirectDeleteError` at runtime if code accidentally calls `ctx.db.delete(...)` or `ctx.db.table(name).delete(id)` on a protected parent table. It is a `ConvexError`: `isDirectDeleteError(err)` is true in the mutation, after `ctx.runMutation`, and on the client.
+- `cascade.wrapDB` throws `DirectDeleteError` at runtime if code accidentally calls `ctx.db.delete(...)` or `ctx.db.table(name).delete(id)` on a protected parent table. It is a `ConvexError`: `isDirectDeleteError(err)` is true in the mutation and after `ctx.runMutation`; its data (`{ kind: "directDelete", table, relations }`) reaches clients, where browser code should check `error.data?.kind === "directDelete"` instead of importing the server entry. The guard is a safety net against mistakes, not a security boundary.
 - If a wrapper passes on only `db` (e.g. row-level security: `customCtx((ctx) => ({ db: wrapDatabaseWriter(ctx, cascade.wrapDB(ctx).db, rules) }))`), `cascade.delete` still works as long as the wrapper's `db.normalizeId` calls the one it wraps (convex-helpers' wrappers do).
 - Also enable the ESLint rule in `eslint.config.js` to catch bypasses before runtime:
 

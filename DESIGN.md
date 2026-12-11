@@ -192,9 +192,11 @@ is created and enqueued in the caller's transaction.
 - totals and ETAs;
 - undo and soft delete;
 - `_storage` clean-up and per-relation hooks (triggers cover them);
-- automatic crons;
-- a guard that makes a raw `ctx.db.delete(parent)` throw, and a lint rule for
-  the same (good v0.2 candidates).
+- automatic crons.
+
+The guard that makes a raw `ctx.db.delete(parent)` throw, and the lint rule
+for the same, were on this list; both shipped (see "Direct-delete guard" under
+"Decided while building").
 
 ## Root order (decided 24 Nov 2026: root first, the rest post-order)
 
@@ -227,8 +229,14 @@ every level and a blocked job leaves children pointing at nothing).
    trigger's, so pacing relies on Workpool catching failures and halving the
    batch size. Heavy triggers will waste a few failed steps before the size
    settles.
-3. **Raw `ctx.db.delete` still skips everything.** Until the v0.2 guard or lint
-   rule lands, the guidelines have to say "delete through `cascade.delete`".
+3. **A raw `ctx.db.delete` skips everything where the guard isn't installed.**
+   `cascade.wrapDB` and the lint rule now catch it, but only in mutations
+   built with the wrapped builders and in files the linter sees, so the
+   guidelines still say "delete through `cascade.delete`". The guard is a
+   safety net against mistakes, not a security boundary: code in the same
+   deployment can reach past it (a mutation built without the wrapper, a
+   writer method taken from the prototype and called with `.call`, the guards
+   list the wrapper puts on `ctx`, the slot the step listens on).
 
 ## Still to verify before building
 
@@ -299,9 +307,13 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   beneath answers, so no shared state outlives the call and one mutation can't
   authorize another's delete. A wrapper that passes on only `db` and doesn't
   forward `normalizeId` hides its guard; when that guard refuses the step's
-  delete, the step throws a configuration error that says so. `DirectDeleteError` is a
-  `ConvexError`, so `isDirectDeleteError` still recognizes it after
-  `ctx.runMutation` and on the client.
+  delete, the step throws a configuration error that says so. A delete that
+  names no table (`ctx.db.delete(undefined, id)`, `ctx.db.table(undefined)`)
+  is judged by the table its id belongs to, as Convex itself resolves it.
+  `DirectDeleteError` is a `ConvexError`, so `isDirectDeleteError` still
+  recognizes it after `ctx.runMutation` and on the client, and its data (table
+  name, and the child, field and action of each rule) reaches clients. The
+  guard is a safety net against mistakes, not a security boundary (see Risk 3).
   `example/convex/` now uses real `convex-helpers` `Triggers` (`triggers.ts` →
   `cascade.ts` → `functions.ts`, acyclic). `@convex-dev/cascade-delete/eslint` ships a
   `no-direct-delete` rule that auto-discovers protected tables from `schema.ts`

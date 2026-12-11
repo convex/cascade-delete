@@ -66,7 +66,10 @@ export const cascade = rules.client(internal.cascade.step);
   way: a field needs a rule if any member holds an id in it, and `setNull`
   needs every member that has the id to take `null`, or every one of them to
   be optional.
-- Ids inside `v.any()` can't be seen, so they get no rule and no error.
+- Ids inside `v.any()` can't be seen, so they get no rule and no error. The
+  same goes for a plain `v.id` field of a union table when another member of
+  the union declares that field, or the whole row, as `v.any()`: the field's
+  type is then `any`, and no rule is asked for.
 
 ## Delete
 
@@ -172,10 +175,32 @@ same (or pass on the whole `ctx` that `cascade.wrapDB` returned); if it doesn't,
 `cascade.delete` throws an error that says so.
 
 `DirectDeleteError` is a `ConvexError`. `isDirectDeleteError(err)` recognizes it
-in the mutation that threw it, in a mutation that caught it from
+in the mutation that threw it and in a mutation that caught it from
 `ctx.runMutation` (or from `cascade.delete`, when a trigger made the direct
-delete), and on the client, and `err.table` and `err.relations` say what was
-protected.
+delete), and `err.table` and `err.relations` say what was protected.
+
+Because it is a `ConvexError`, its data reaches your clients too, in production
+as well: `{ kind: "directDelete", table, relations }`, where `relations` lists
+the child table, field and action of each rule on that table. If those names
+shouldn't leave your backend, catch the error in the mutation and throw your
+own. `isDirectDeleteError` is exported from `@convex-dev/cascade-delete`, the
+entry your Convex functions import, which also pulls in the server code. In
+browser code, check the data instead:
+
+```ts
+import { ConvexError } from "convex/values";
+
+if (error instanceof ConvexError && error.data?.kind === "directDelete") {
+  // error.data.table, error.data.relations
+}
+```
+
+The guard is a safety net against mistakes, not a security boundary. It stops
+app code, a trigger or an agent from deleting a protected row directly by
+accident. Code in the same deployment that sets out to get past it can: a
+mutation built without `cascade.wrapDB`, a writer method taken from the
+prototype and called with `.call`, or the guard's own handles (the symbol it
+puts on `ctx`, and the slot the cascade step listens on).
 
 ### ESLint rule (`@convex-dev/cascade-delete/eslint`)
 

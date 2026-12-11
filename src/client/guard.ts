@@ -80,13 +80,16 @@ export class DirectDeleteError extends ConvexError<DirectDeleteData> {
  * True if `e` was thrown by `cascade.wrapDB` blocking a direct delete: in the
  * mutation that made it, in a caller of `ctx.runMutation`, or on the client.
  * Past the first of those Convex hands over a plain `ConvexError`, so this
- * also puts `table` and `relations` back on it.
+ * also puts `table` and `relations` back on it where it can (not on a frozen
+ * error; `e.data` has them either way). Never throws.
  */
 export function isDirectDeleteError(e: unknown): e is DirectDeleteError {
   if (typeof e !== "object" || e === null || !(CONVEX_ERROR in e)) return false;
   const data = (e as { data?: Partial<DirectDeleteData> | null }).data;
   if (data?.kind !== DIRECT_DELETE) return false;
-  Object.assign(e, { table: data.table, relations: data.relations });
+  // `Reflect.set` reports a field it can't write instead of throwing.
+  Reflect.set(e, "table", data.table);
+  Reflect.set(e, "relations", data.relations);
   return true;
 }
 
@@ -169,8 +172,19 @@ export function wrapDBWithGuard<
     await next;
   };
 
-  /** Throws unless `table` is unprotected or this is the step's own delete, which empties the slot. */
-  const checkDelete = (table: unknown, id: unknown) => {
+  /**
+   * Throws unless the row's table is unprotected or this is the step's own
+   * delete, which empties the slot. Without a table name (the 1-arg form, or
+   * `undefined` or `null` where the name goes) Convex deletes the row its id
+   * says, so the table is found from the id.
+   */
+  const checkDelete = (named: unknown, id: unknown) => {
+    const table =
+      typeof named === "string"
+        ? named
+        : typeof id === "string"
+          ? findProtectedTable(base, plan, id)
+          : undefined;
     const rels = plan.into.get(table as string);
     if (!rels || rels.length === 0) return;
     if (activeKey !== `${table}\0${String(id)}`) {
@@ -185,7 +199,7 @@ export function wrapDBWithGuard<
     delete: async (...args: any[]) => {
       const [arg0, arg1] = args;
       if (arg1 !== undefined) checkDelete(arg0, arg1);
-      else if (typeof arg0 === "string") checkDelete(findProtectedTable(base, plan, arg0), arg0);
+      else checkDelete(undefined, arg0);
       await (base.delete as any)(...args);
     },
     // A step may be listening for the guards its ctx didn't tell it about: answer it.
