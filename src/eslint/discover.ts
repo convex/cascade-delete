@@ -198,10 +198,12 @@ function findFunctionsDir(startDir: string): FunctionsDir | null {
       break;
     }
     const conventional = path.join(dir, "convex");
+    // Schema and config are both optional in Convex: generated code marks the folder too.
     if (
       isFile(path.join(dir, "package.json")) &&
       (findFileNamed(conventional, SCHEMA_NAMES) ||
-        findFileNamed(conventional, CONFIG_NAMES))
+        findFileNamed(conventional, CONFIG_NAMES) ||
+        isDirectory(path.join(conventional, "_generated")))
     ) {
       found = { dir: conventional };
       break;
@@ -712,13 +714,15 @@ function discover(
   let guessed = false;
   // From the rules file first, since the schema is usually next to it. A rules
   // file kept outside the functions directory has none above it, and then the
-  // linted file's own functions directory is the one.
+  // linted file's own functions directory is the one. A folder that is only
+  // guessed at (it has a file called schema.ts) is the last choice of all.
   const starts = cascadePath ? [cascadePath, file] : [file];
   for (const start of starts) {
-    if (functionsDir) break;
+    if (functionsDir && !guessed) break;
     const found = findFunctionsDir(path.dirname(start));
     if (!found) continue;
     if ("problem" in found) return createFailure(found.problem);
+    if (functionsDir && found.guessed) continue;
     functionsDir = found.dir;
     guessed = found.guessed ?? false;
   }
@@ -727,7 +731,7 @@ function discover(
       status: "none",
       tables: new Set(),
       reasons: [
-        `no Convex functions directory was found above ${starts.map((start) => describePath(start, cwd)).join(" or ")} (looked for convex.config.ts, convex.json, or a convex/ folder with schema.ts next to package.json); set { schemaFile: "path/to/schema.ts" }`,
+        `no Convex functions directory was found above ${starts.map((start) => describePath(start, cwd)).join(" or ")} (looked for convex.config.ts, convex.json, or a convex/ folder with schema.ts or _generated/ next to package.json); set { schemaFile: "path/to/schema.ts" }`,
       ],
     };
   }
@@ -870,7 +874,7 @@ export function discoverProtectedTablesDetailed(
     const folder = describePath(component, cwd);
     return {
       ...result,
-      advice: `This file belongs to the component in ${folder}/, inside another functions directory, so the "tables", "schemaFile" and "cascadeFile" options set for the app are not used for it. Fix that, point "schemaFile" or "cascadeFile" at the component's own files in a config block for that folder, or switch the rule off there: { files: ["${folder}/**"], rules: { "${RULE_NAME}": "off" } }.`,
+      advice: `This file belongs to the component in ${folder}/, inside another functions directory, so the "tables", "schemaFile" and "cascadeFile" options set for the app are not used for it, and "tables" on its own cannot be given to a component. Fix that, point "schemaFile" or "cascadeFile" at the component's own files in a config block for that folder, or switch the rule off there: { files: ["${folder}/**"], rules: { "${RULE_NAME}": "off" } }.`,
     };
   } catch (error) {
     return createFailure(
