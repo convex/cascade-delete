@@ -73,7 +73,13 @@ export const cascade = rules.client(internal.cascade.step);
   and the field. TypeScript sees `any` there, so the type accepts the
   `"noAction"` but can't ask for it: only the startup error does.
 - Ids stored in a `v.any()` with no `v.id` written beside it can't be seen, so
-  they get no rule and no error.
+  no rule is owed and there's no error. You can still declare `"noAction"` on
+  a field that takes a `v.any()`, to say it may hold ids you clean up
+  yourself: it changes nothing about how deletes behave, and any other action
+  there is a type error and a startup error.
+- A union table with a `v.any()` member beside object members that hold a
+  `v.id` is a startup error that names the table, because the `v.any()` rows
+  have no field to put a rule on.
 
 ## Delete
 

@@ -68,6 +68,10 @@ export const cascade = rules.client(components.cascadeDelete, internal.cascade.s
     rule says why, and any other action points to join tables. Every `v.id`
     written in the schema is read, so a `v.any()` hides only what is stored
     in it, never a `v.id` written beside it;
+  - a field with a `v.any()` in it and no `v.id` of an app table owes no
+    rule, and accepts `"noAction"` and nothing else: it may hold ids, and
+    saying so changes nothing about the plan. A field with neither accepts no
+    rule;
   - a table defined as a union of objects is checked field by field like an
     object table, each field being the union of what its members let it hold;
     a table with rows that have no named fields (`v.record` rows, or `v.any()`
@@ -306,8 +310,9 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   kind (`src/client/rules.test.ts` holds the two together), with one stated
   exception: where a validator has a `v.any()`, TypeScript sees `any` and
   can't tell whether a `v.id` is written beside it, so the type accepts an
-  optional `"noAction"` there and `resolvePlan` decides (owed when a `v.id` is
-  beside the `v.any()`, refused when none is). A table `resolvePlan` always
+  optional `"noAction"` there. `resolvePlan` accepts the same `"noAction"`
+  and nothing else, and adds the one thing the type can't: it asks for the
+  rule when a `v.id` is beside the `v.any()`. A table `resolvePlan` always
   rejects (ids in `v.record` rows) is a type no rules object satisfies. `rules.client(internal.cascade.step)` in the same file as
   `export const step` compiles, but only because the client takes the step as a
   loose `FunctionReference<"mutation", "internal", any, any>`. The exact type was

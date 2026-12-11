@@ -149,8 +149,10 @@ type RulesOf<DM extends GenericDataModel, T extends TableNamesInDataModel<DM>> =
  *
  * A `v.id` beside a `v.any()` only takes `"noAction"` too, but TypeScript
  * sees `any` there and can't ask for it: the startup error does. So a field
- * typed `any` (or holding one) takes an optional `"noAction"`, which the
- * startup check refuses where no `v.id` is written beside the `v.any()`.
+ * typed `any` (or holding one) takes an optional `"noAction"`. The startup
+ * check takes it too, whether or not a `v.id` is written beside the
+ * `v.any()`: the field may hold ids, and `"noAction"` says nothing is done
+ * about them.
  */
 export type CascadeRules<DM extends GenericDataModel> = Flatten<
   {
@@ -191,6 +193,7 @@ export type Plan = {
 
 type FieldInfo =
   | { kind: "id"; table: string; clear: "null" | "unset" | null }
+  /** `tables` are the app tables whose ids it holds: with none, the rule isn't owed. */
   | { kind: "noActionOnly"; tables: string[]; why: string }
   | null;
 
@@ -205,28 +208,34 @@ function flattenUnion(members: any[]): any[] {
 
 const isAppTable = (table: string) => !table.startsWith("_");
 
+/** A validator and every validator written inside it, at any depth. */
+function listValidators(validator: any): any[] {
+  const inside: any[] =
+    validator.kind === "union"
+      ? validator.members
+      : validator.kind === "array"
+        ? [validator.element]
+        : validator.kind === "record"
+          ? [validator.key, validator.value]
+          : validator.kind === "object"
+            ? Object.values(validator.fields)
+            : [];
+  return [validator, ...inside.flatMap(listValidators)];
+}
+
 /**
  * The tables of every `v.id` written in a validator, at any depth. A `v.any()`
  * says nothing of what it holds, but hides nothing written beside it.
  */
-function listHeldTables(validator: any): string[] {
-  switch (validator.kind) {
-    case "id":
-      return [validator.tableName];
-    case "union":
-      return validator.members.flatMap(listHeldTables);
-    case "array":
-      return listHeldTables(validator.element);
-    case "record":
-      return [...listHeldTables(validator.key), ...listHeldTables(validator.value)];
-    case "object":
-      return Object.values(validator.fields).flatMap(listHeldTables);
-    default:
-      return [];
-  }
-}
+const listHeldTables = (validator: any): string[] =>
+  listValidators(validator)
+    .filter((inner) => inner.kind === "id")
+    .map((inner) => inner.tableName);
 
 const holdsAppId = (validator: any) => listHeldTables(validator).some(isAppTable);
+
+/** `true` when a `v.any()` is written in a validator, at any depth: it may hold ids nothing can see. */
+const holdsAny = (validator: any) => listValidators(validator).some((inner) => inner.kind === "any");
 
 /**
  * The rule one field is owed, from its validator in each member of its table
@@ -239,7 +248,17 @@ function fieldInfo(validators: any[]): FieldInfo {
   }));
   const parts = members.flatMap((m) => m.parts);
   const tables = [...new Set(parts.flatMap(listHeldTables))];
-  if (!tables.some(isAppTable)) return null;
+  if (!tables.some(isAppTable)) {
+    // No id of an app table in sight. A `v.any()` may hold one all the same:
+    // a "noAction" may be said of it, and none is owed.
+    return validators.some(holdsAny)
+      ? {
+          kind: "noActionOnly",
+          tables: [],
+          why: "it takes v.any(), which can hold ids where no index can find them",
+        }
+      : null;
+  }
   if (tables.length === 1 && parts.every((p) => p.kind === "id" || p.kind === "null")) {
     const holders = members.filter((m) => m.parts.some((p) => p.kind === "id"));
     return {
@@ -324,12 +343,12 @@ export function resolvePlan(
             ? spec
             : { action: spec };
       if (info.kind === "noActionOnly") {
-        const ids = info.tables.map((t) => `"${t}"`).join(" and ");
-        if (spec === undefined) {
+        if (spec === undefined && info.tables.length > 0) {
+          const ids = info.tables.map((t) => `"${t}"`).join(" and ");
           problems.push(
             `${table}.${field} holds ${ids} ids but has no ON DELETE rule, and the only rule it can have is "noAction": ${info.why}, so nothing can find or clear those ids when their row is deleted. Add ${table}: { ${field}: "noAction" } to defineCascade to say you'll clean them up yourself, or use a join table with one v.id field per side.`,
           );
-        } else if (s.action !== "noAction") {
+        } else if (spec !== undefined && s.action !== "noAction") {
           problems.push(
             `${table}.${field} can only be "noAction": ${info.why}. Use a join table with one v.id field per side to cascade, setNull or restrict instead.`,
           );
