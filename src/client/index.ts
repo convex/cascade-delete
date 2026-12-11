@@ -64,10 +64,26 @@ const vStepArgs = {
 
 /** Convex validator for the return value of `cascade.delete` and `cascade.deleteRange`. */
 export const vDeleteResult = v.object({
-  status: v.union(v.literal("done"), v.literal("running"), v.literal("skipped")),
+  /**
+   * - `done`: everything was deleted in this transaction.
+   * - `running`: a background job (`jobId`) is carrying on.
+   * - `blocked` / `failed`: the background job (`jobId`) that owns this delete
+   *   has stopped and needs `cascade.retry` or `cascade.cancel`.
+   * - `skipped`: there was nothing to delete.
+   */
+  status: v.union(
+    v.literal("done"),
+    v.literal("running"),
+    v.literal("blocked"),
+    v.literal("failed"),
+    v.literal("skipped"),
+  ),
   jobId: v.optional(v.string()),
+  /** Rows this call deleted itself, before any background work. */
   deleted: v.number(),
   nulled: v.number(),
+  /** `deleted`, split by table. */
+  byTable: v.record(v.string(), v.number()),
 });
 
 const vStepResult = vDeleteResult;
@@ -177,13 +193,13 @@ async function runStep(
     const { target, stepHandle, metadata } = args.start;
     const key = dedupKey(target);
     const existing = await ctx.runQuery(component.jobs.active, { dedupKey: key });
-    if (existing) return { status: "running", jobId: existing, deleted: 0, nulled: 0 };
+    if (existing) return { status: "running", jobId: existing, deleted: 0, nulled: 0, byTable: {} };
 
     const stack: StackEntry[] = [];
     const counts: Counts = { deleted: 0, nulled: 0, byTable: {} };
     if (target.kind === "row") {
       const doc = await db.get(target.table as any, target.id as any);
-      if (!doc) return { status: "skipped", deleted: 0, nulled: 0 };
+      if (!doc) return { status: "skipped", deleted: 0, nulled: 0, byTable: {} };
       const blockedBy = await rootBlocker(db, plan, target.table, target.id);
       if (blockedBy) throw restrictedError(blockedBy);
       // Root first: the row the app deleted goes now; what's under it follows.
@@ -211,7 +227,7 @@ async function runStep(
       total.byTable[t] = (total.byTable[t] ?? 0) + n;
     }
     if (r.stack.length === 0) {
-      return { status: "done", deleted: total.deleted, nulled: total.nulled };
+      return { status: "done", ...total };
     }
     const jobId = await ctx.runMutation(component.jobs.start, {
       target,
@@ -221,7 +237,7 @@ async function runStep(
       counts: total,
       metadata,
     });
-    return { status: "running", jobId, deleted: total.deleted, nulled: total.nulled };
+    return { status: "running", jobId, ...total };
   }
 
   if (args.jobId === undefined || args.gen === undefined) {
@@ -232,7 +248,7 @@ async function runStep(
     gen: args.gen,
     maxFrames: MAX_FRAMES,
   });
-  if (!job) return { status: "skipped", deleted: 0, nulled: 0 };
+  if (!job) return { status: "skipped", deleted: 0, nulled: 0, byTable: {} };
   const stack: StackEntry[] = job.frames.map((f) => ({ frame: f.frame, frameId: f.frameId }));
   const r = await walk(db, plan, stack, budgetFor(job.batchSize, plan.maxRelations), {
     hasMoreBelow: job.hasMoreBelow,
@@ -246,10 +262,10 @@ async function runStep(
     blockedBy: r.blockedBy,
   });
   return {
-    status: state === "done" ? "done" : "running",
+    // A background step reports where it left the job: done, blocked, failed or still running.
+    status: state === "canceled" ? "skipped" : state,
     jobId: args.jobId,
-    deleted: r.counts.deleted,
-    nulled: r.counts.nulled,
+    ...r.counts,
   };
 }
 
