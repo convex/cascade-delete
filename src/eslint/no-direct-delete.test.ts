@@ -874,6 +874,16 @@ describe("no-direct-delete: db.table(name).delete(id) through variables", () => 
         let other = ctx.cache.table("workspaces");
         other = ctx.cache.table("users");
         await other.delete(id);
+        let unpacked = ctx.db.table("reactions");
+        ({ unpacked = ctx.db.table("reactions") } = pick());
+        await unpacked.delete(id);                         // line 25: set by destructuring
+        let either = ctx.db.table("reactions");
+        either ||= ctx.db.table("comments");
+        await either.delete(id);                           // line 28: \`||=\` is not followed
+        let maybe = null;
+        if (cond) maybe = ctx.db.table("users");
+        await maybe?.delete(id);                           // line 31
+        await window.delete("workspaces", id);
       }
     `);
     expect(listReports(messages)).toEqual([
@@ -882,9 +892,34 @@ describe("no-direct-delete: db.table(name).delete(id) through variables", () => 
       [14, "no-direct-delete"],
       [17, "no-direct-delete"],
       [19, "unverifiable-delete"],
+      [25, "unverifiable-delete"],
+      [28, "unverifiable-delete"],
+      [31, "no-direct-delete"],
     ]);
     expect(messages[0].message).toContain('"workspaces"');
     expect(messages[1].message).toContain("given more than one value");
+  });
+
+  test("a parameter that is given a writer inside the function is followed too", () => {
+    const messages = lintUntyped(`
+      export async function remove(ctx, id, writer, store, other) {
+        writer = ctx.db.table("workspaces");
+        await writer.delete(id);                           // line 4: or whatever was passed in
+        store = ctx.db;
+        await store.delete("users", id);                   // line 6
+        await other.delete("workspaces", id);              // never given a writer here
+      }
+      export const wipe = async (ctx, id, target = ctx.db, scoped = ctx.db.table("reactions")) => {
+        await target.delete("workspaces", id);             // line 10
+        await scoped.delete(id);                           // line 11: the caller may pass another table's
+      };
+    `);
+    expect(listReports(messages)).toEqual([
+      [4, "unverifiable-delete"],
+      [6, "no-direct-delete"],
+      [10, "no-direct-delete"],
+      [11, "unverifiable-delete"],
+    ]);
   });
 
   test("with types, a reassigned table writer is not read as the table it started with", () => {

@@ -1823,6 +1823,19 @@ describe("deciding that a project does not install the component", () => {
           "convex/vendored/convex.config.ts": `import { defineComponent } from "convex/server";\nexport default defineComponent("cascadeDelete");\n`,
         },
       ],
+      "defineApp is the project's own function": [
+        `import { defineApp as defineWithComponents } from "./wrapped";
+         export default defineWithComponents();`,
+        {
+          "convex/wrapped.ts": `import { defineApp as define } from "convex/server";\nimport cascadeDelete from "@convex-dev/cascade-delete/convex.config";\nexport function defineApp() { const app = define(); app.use(cascadeDelete); return app; }\n`,
+        },
+      ],
+      "defineApp is a local function": [
+        `function build() { return defineApp(); }
+         const defineComponent = build;
+         const app = defineComponent();
+         export default app;`,
+      ],
       "there is no default export": [
         `import workpool from "@convex-dev/workpool/convex.config";
          export const app = defineApp();

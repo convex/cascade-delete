@@ -144,8 +144,9 @@ function isNullish(node: any): boolean {
 /**
  * Every value the variable `identifier` names is given, anywhere in the file: a
  * `let` can be assigned again after it is declared, so its initializer alone
- * says little. `null` and `undefined` are left out. Null when the name is not a
- * plain variable of this file (a parameter, an import, a destructured name).
+ * says little. A parameter is followed too, and is never `complete`, since the
+ * caller's value is out of sight. `null` and `undefined` are left out. Null
+ * when the name is something else (an import, a destructured name).
  */
 function findAssignedValues(
   identifier: any,
@@ -153,23 +154,37 @@ function findAssignedValues(
 ): AssignedValues | null {
   const variable = findVariable(identifier, sourceCode);
   const definition = variable?.defs?.length === 1 ? variable.defs[0] : null;
-  if (definition?.type !== "Variable") return null;
-  const declarator = definition.node;
-  if (declarator?.id !== definition.name) return null;
+  if (!definition) return null;
+  const name = definition.name;
+  const declarator =
+    definition.type === "Variable" && definition.node?.id === name
+      ? definition.node
+      : null;
+  // `name`, or `name = fallback`, straight in a function's parameter list.
+  const parameters: any[] =
+    definition.type === "Parameter" ? (definition.node?.params ?? []) : [];
+  const parameter = parameters.find(
+    (each) =>
+      each === name ||
+      (each.type === "AssignmentPattern" && each.left === name),
+  );
+  if (!declarator && !parameter) return null;
 
-  const assigned: AssignedValues = { values: [], complete: true };
-  if (declarator.init) assigned.values.push(declarator.init);
+  const assigned: AssignedValues = { values: [], complete: !parameter };
   for (const reference of variable.references ?? []) {
     if (!reference.isWrite?.()) continue;
     const target = reference.identifier;
     const parent = target?.parent;
-    if (parent === declarator && declarator.init) continue; // the initializer, read above
-    if (
+    let value: any = null;
+    if (parent === declarator) value = declarator.init;
+    else if (parent === parameter) value = parameter.right;
+    else if (
       parent?.type === "AssignmentExpression" &&
       parent.operator === "=" &&
       parent.left === target
     )
-      assigned.values.push(parent.right);
+      value = parent.right;
+    if (value) assigned.values.push(value);
     else assigned.complete = false;
   }
   assigned.values = assigned.values.filter((value) => !isNullish(value));

@@ -1153,15 +1153,37 @@ export type Install = {
   definition: { name: string; filePath: string | null } | { problem: string };
 };
 
-function isDefinitionCall(
+/**
+ * True for a call to one of `names` as `convex/server` exports them: imported
+ * from there under any name, or `server.defineApp()` on its namespace. A
+ * function of the project's own that shares the name is not it. A name that
+ * nothing in the file declares or imports counts, as in a pasted snippet.
+ */
+function isServerCall(
   value: Located<ts.Node>,
   names: string[],
 ): value is Located<ts.CallExpression> {
   const { node, module } = value;
-  return (
-    module.compiler.isCallExpression(node) &&
-    names.includes(readCalleeName(node, module) ?? "")
-  );
+  const compiler = module.compiler;
+  if (!compiler.isCallExpression(node)) return false;
+  const callee = node.expression;
+  const member = compiler.isPropertyAccessExpression(callee)
+    ? callee.name.text
+    : null;
+  const owner = compiler.isPropertyAccessExpression(callee)
+    ? callee.expression
+    : callee;
+  if (!compiler.isIdentifier(owner) || findDeclaration(owner, module))
+    return false;
+  const binding = module.imports.get(owner.text);
+  if (binding && binding.specifier !== "convex/server") return false;
+  const name =
+    member === null
+      ? (binding?.imported ?? owner.text)
+      : binding?.imported === "*"
+        ? member
+        : null;
+  return name !== null && names.includes(name);
 }
 
 /** Strips parentheses and type-only wrappers, and nothing else. */
@@ -1212,7 +1234,7 @@ function readInstall(
     };
   }
   const definition = resolveExpression(found, context, hops);
-  const name = isDefinitionCall(definition, ["defineComponent"])
+  const name = isServerCall(definition, ["defineComponent"])
     ? definition.node.arguments[0]
     : undefined;
   if (!name || !definition.module.compiler.isStringLiteralLike(name)) {
@@ -1248,14 +1270,14 @@ export function readInstalls(
   if (!exported) return { problem: "it has no default export" };
   const app = unwrapExpression(compiler, exported);
   // `export default defineApp()`: with no name, nothing can be installed on it.
-  if (isDefinitionCall({ node: app, module: config }, definers)) return [];
+  if (isServerCall({ node: app, module: config }, definers)) return [];
   const declaration = compiler.isIdentifier(app)
     ? findDeclaration(app, config)
     : null;
   if (
     !compiler.isIdentifier(app) ||
     declaration?.kind !== "const" ||
-    !isDefinitionCall(
+    !isServerCall(
       {
         node: unwrapExpression(compiler, declaration.initializer),
         module: config,
