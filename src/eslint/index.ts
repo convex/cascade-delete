@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   analyzeProtectedTables,
   computeProtectedTables,
@@ -6,6 +7,7 @@ import {
 import {
   discoverProtectedTables,
   discoverProtectedTablesDetailed,
+  findConfiguredFunctionsDir,
 } from "./discover.js";
 
 export type NoDirectDeleteOptions = {
@@ -24,9 +26,10 @@ export type NoDirectDeleteOptions = {
 
 export type RecommendedOptions = NoDirectDeleteOptions & {
   /**
-   * Globs of the files to check, replacing the default (every source file
-   * under a `convex/` folder). Set this when your functions live somewhere
-   * else, for example `["backend/**\/*.{ts,js}"]`.
+   * Globs of the files to check, replacing the default: every source file
+   * under a `convex/` folder, under the `functions` folder that a `convex.json`
+   * in the working directory names, and next to `schemaFile`. Set this when
+   * your functions live somewhere else, for example `["backend/**\/*.{ts,js}"]`.
    */
   files?: string[];
   /** Globs to skip, on top of `_generated` folders and `*.test.*` / `*.spec.*` files. */
@@ -90,12 +93,8 @@ function readMemberName(node: any): string | null {
 /** How many variables one lookup follows (`const a = b; const b = c; ...`). */
 const MAX_ALIASES = 5;
 
-/**
- * Where an identifier gets its value, from ESLint's scope analysis: the one
- * definition of the variable it refers to. Null for a global, an import seen
- * from another file, or a name declared more than once.
- */
-function findDefinition(identifier: any, sourceCode: any): any | null {
+/** The variable an identifier refers to, from ESLint's scope analysis. Null for a global. */
+function findVariable(identifier: any, sourceCode: any): any | null {
   let scope: any;
   try {
     scope = sourceCode?.getScope?.(identifier) ?? null;
@@ -104,22 +103,92 @@ function findDefinition(identifier: any, sourceCode: any): any | null {
   }
   for (; scope; scope = scope.upper) {
     const variable = scope.set?.get(identifier.name);
-    if (variable) return variable.defs?.length === 1 ? variable.defs[0] : null;
+    if (variable) return variable;
   }
   return null;
 }
 
-/** The initializer of `const name = <init>` (or `let` / `var`), when `identifier` is that name. */
-function findInitializer(
-  identifier: any,
-  sourceCode: any,
-  constOnly = false,
-): any | null {
+/**
+ * Where an identifier gets its value: the one definition of the variable it
+ * refers to. Null for a global, an import seen from another file, or a name
+ * declared more than once.
+ */
+function findDefinition(identifier: any, sourceCode: any): any | null {
+  const variable = findVariable(identifier, sourceCode);
+  return variable?.defs?.length === 1 ? variable.defs[0] : null;
+}
+
+/** The initializer of `const name = <init>`, when `identifier` is that name. */
+function findConstInitializer(identifier: any, sourceCode: any): any | null {
   const definition = findDefinition(identifier, sourceCode);
-  if (definition?.type !== "Variable") return null;
-  if (constOnly && definition.parent?.kind !== "const") return null;
+  if (definition?.type !== "Variable" || definition.parent?.kind !== "const")
+    return null;
   const declarator = definition.node;
   return declarator?.id === definition.name ? (declarator.init ?? null) : null;
+}
+
+type AssignedValues = {
+  /** What the variable is set to: its initializer, and the right side of every `name = value`. */
+  values: any[];
+  /** False when it is also set in a way that leaves no expression to read (`+=`, a loop head, destructuring). */
+  complete: boolean;
+};
+
+function isNullish(node: any): boolean {
+  return (
+    (node?.type === "Literal" && node.value === null && node.raw === "null") ||
+    (node?.type === "Identifier" && node.name === "undefined")
+  );
+}
+
+/**
+ * Every value the variable `identifier` names is given, anywhere in the file: a
+ * `let` can be assigned again after it is declared, so its initializer alone
+ * says little. A parameter is followed too, and is never `complete`, since the
+ * caller's value is out of sight. `null` and `undefined` are left out. Null
+ * when the name is something else (an import, a destructured name).
+ */
+function findAssignedValues(
+  identifier: any,
+  sourceCode: any,
+): AssignedValues | null {
+  const variable = findVariable(identifier, sourceCode);
+  const definition = variable?.defs?.length === 1 ? variable.defs[0] : null;
+  if (!definition) return null;
+  const name = definition.name;
+  const declarator =
+    definition.type === "Variable" && definition.node?.id === name
+      ? definition.node
+      : null;
+  // `name`, or `name = fallback`, straight in a function's parameter list.
+  const parameters: any[] =
+    definition.type === "Parameter" ? (definition.node?.params ?? []) : [];
+  const parameter = parameters.find(
+    (each) =>
+      each === name ||
+      (each.type === "AssignmentPattern" && each.left === name),
+  );
+  if (!declarator && !parameter) return null;
+
+  const assigned: AssignedValues = { values: [], complete: !parameter };
+  for (const reference of variable.references ?? []) {
+    if (!reference.isWrite?.()) continue;
+    const target = reference.identifier;
+    const parent = target?.parent;
+    let value: any = null;
+    if (parent === declarator) value = declarator.init;
+    else if (parent === parameter) value = parameter.right;
+    else if (
+      parent?.type === "AssignmentExpression" &&
+      parent.operator === "=" &&
+      parent.left === target
+    )
+      value = parent.right;
+    if (value) assigned.values.push(value);
+    else assigned.complete = false;
+  }
+  assigned.values = assigned.values.filter((value) => !isNullish(value));
+  return assigned;
 }
 
 /** A string written out, or a `const` that holds one. */
@@ -133,7 +202,7 @@ function readConstantString(
   if (literal !== null) return literal;
   if (expression?.type !== "Identifier" || depth >= MAX_ALIASES) return null;
   // A `let` can be given another value later, so only a `const` is read.
-  const initializer = findInitializer(expression, sourceCode, true);
+  const initializer = findConstInitializer(expression, sourceCode);
   return initializer
     ? readConstantString(initializer, sourceCode, depth + 1)
     : null;
@@ -142,7 +211,8 @@ function readConstantString(
 /**
  * Going by how it is written: is this the database? `ctx.db`, `db`, or a
  * variable that was given one (`const writer = ctx.db`, `const { db: writer } = ctx`,
- * a `{ db: writer }` parameter).
+ * a `{ db: writer }` parameter). A variable given several values counts when
+ * any of them is the database.
  */
 function isDatabaseExpression(node: any, sourceCode: any, depth = 0): boolean {
   const expression = unwrapExpression(node);
@@ -163,10 +233,12 @@ function isDatabaseExpression(node: any, sourceCode: any, depth = 0): boolean {
   const property = bound?.parent;
   if (property?.type === "Property" && property.value === bound)
     return DATABASE_NAMES.has(readPropertyKey(property) ?? "");
-  const initializer = findInitializer(expression, sourceCode);
-  return initializer
-    ? isDatabaseExpression(initializer, sourceCode, depth + 1)
-    : false;
+  const assigned = findAssignedValues(expression, sourceCode);
+  return (
+    assigned?.values.some((value) =>
+      isDatabaseExpression(value, sourceCode, depth + 1),
+    ) ?? false
+  );
 }
 
 /** `receiver.table(argument)`, the Convex call that scopes a database to one table. */
@@ -332,23 +404,27 @@ function readScopedWriterTables(
   tsNode: any,
   checker: any,
 ): Set<string> | null {
-  const remove = checker.getApparentType(writerType).getProperty?.("delete");
-  if (!remove) return null;
-  const signatures: any[] = checker.getSignaturesOfType(
-    checker.getTypeOfSymbolAtLocation(remove, tsNode),
-    0, // ts.SignatureKind.Call
-  );
-  if (signatures.length === 0) return null;
   const names = new Set<string>();
-  for (const signature of signatures) {
-    if (signature.parameters.length !== 1) return null;
-    const id = checker.getTypeOfSymbolAtLocation(
-      signature.parameters[0],
-      tsNode,
+  // Part by part: `writer?.delete(id)` has a writer that may be undefined, and
+  // a union of two table writers has no single `delete` to read.
+  for (const part of listTypeParts(writerType, checker)) {
+    const remove = checker.getApparentType(part).getProperty?.("delete");
+    if (!remove) return null;
+    const signatures: any[] = checker.getSignaturesOfType(
+      checker.getTypeOfSymbolAtLocation(remove, tsNode),
+      0, // ts.SignatureKind.Call
     );
-    const idNames = readIdTableNames(id, tsNode, checker);
-    if (!idNames) return null;
-    for (const name of idNames) names.add(name);
+    if (signatures.length === 0) return null;
+    for (const signature of signatures) {
+      if (signature.parameters.length !== 1) return null;
+      const id = checker.getTypeOfSymbolAtLocation(
+        signature.parameters[0],
+        tsNode,
+      );
+      const idNames = readIdTableNames(id, tsNode, checker);
+      if (!idNames) return null;
+      for (const name of idNames) names.add(name);
+    }
   }
   return names;
 }
@@ -356,37 +432,52 @@ function readScopedWriterTables(
 type Receiver = {
   /** The type of the writer, when types are on and it resolved to one. */
   writerType: any;
-  /** The `name` in `db.table(name)`, when the writer is one scoped to a table that way. */
-  tableArgument: any;
+  /**
+   * The `name` of each `db.table(name)` the writer can be, when it is one scoped
+   * to a table that way: one for the call itself, several for a variable that
+   * is assigned more than once. A null entry is a value the variable is given
+   * that could not be read as such a call. Null for the whole database.
+   */
+  tableArguments: Array<any | null> | null;
 };
 
 /** What the rule reads a file with: types when typed linting is on, and ESLint's scopes. */
 type Sources = { types: TypeInfo | null; sourceCode: any };
 
 /**
- * The `name` of `db.table(name)` when `node` is that call on a database, or a
- * variable that holds one (`const users = ctx.db.table("users")`).
+ * The `name` of `db.table(name)` when `node` is that call on a database, or of
+ * every such call a variable is given (`const users = ctx.db.table("users")`,
+ * or a `let` that is assigned again later). A null entry stands for a value
+ * of the variable that is something else, so the table is not known. Null when
+ * `node` is not a table writer at all, going by how it is written.
  */
-function findTableArgument(
+function listTableArguments(
   node: any,
   sources: Sources,
   depth: number,
-): any | null {
+): Array<any | null> | null {
   // `depth` counts every variable followed, here and in findReceiver, so a
   // variable defined in terms of itself cannot loop.
   if (depth >= MAX_ALIASES) return null;
   const tableCall = findTableCall(node);
   if (tableCall) {
     return findReceiver(tableCall.receiver, sources, depth + 1)
-      ? tableCall.argument
+      ? [tableCall.argument]
       : null;
   }
   const expression = unwrapExpression(node);
   if (expression?.type !== "Identifier") return null;
-  const initializer = findInitializer(expression, sources.sourceCode);
-  return initializer
-    ? findTableArgument(initializer, sources, depth + 1)
-    : null;
+  const assigned = findAssignedValues(expression, sources.sourceCode);
+  if (!assigned) return null;
+  const found: Array<any | null> = [];
+  let allRead = assigned.complete;
+  for (const value of assigned.values) {
+    const names = listTableArguments(value, sources, depth + 1);
+    if (names) found.push(...names);
+    else allRead = false;
+  }
+  if (found.length === 0) return null;
+  return allRead ? found : [...found, null];
 }
 
 /** Decides whether `.delete` is being called on a Convex database writer. */
@@ -395,17 +486,42 @@ function findReceiver(
   sources: Sources,
   depth = 0,
 ): Receiver | null {
-  const tableArgument = findTableArgument(objectNode, sources, depth);
+  const tableArguments = listTableArguments(objectNode, sources, depth);
   if (sources.types) {
     const writerType = findWriterType(objectNode, sources.types);
     if (writerType === "exempt") return null;
-    if (writerType !== "unsure") return { writerType, tableArgument };
+    if (writerType !== "unsure") return { writerType, tableArguments };
   }
   // No types, a receiver typed `any`, or a type of the app's own: go by how it is written.
-  if (tableArgument) return { writerType: null, tableArgument };
+  if (tableArguments) return { writerType: null, tableArguments };
   return isDatabaseExpression(objectNode, sources.sourceCode)
-    ? { writerType: null, tableArgument: null }
+    ? { writerType: null, tableArguments: null }
     : null;
+}
+
+/**
+ * The tables that table name arguments stand for: string literals, `const`
+ * strings and, with types, a type that is a closed set of names. Null when any
+ * of them does not say.
+ */
+function readNamedTables(
+  nameArguments: Array<any | null>,
+  { types, sourceCode }: Sources,
+): Set<string> | null {
+  const names = new Set<string>();
+  for (const argument of nameArguments) {
+    if (!argument) return null;
+    const literal = readConstantString(argument, sourceCode);
+    const read =
+      literal !== null
+        ? [literal]
+        : types
+          ? readTableNames(findType(argument, types), types.checker)
+          : null;
+    if (!read) return null;
+    for (const name of read) names.add(name);
+  }
+  return names;
 }
 
 /**
@@ -416,24 +532,21 @@ function findReceiver(
 function findTargetTables(
   call: any,
   receiver: Receiver,
-  { types, sourceCode }: Sources,
+  sources: Sources,
 ): Set<string> | null {
+  const { types } = sources;
   const [first, second] = call.arguments;
-  const nameArgument = receiver.tableArgument ?? (second ? first : null);
-  if (nameArgument) {
-    const literal = readConstantString(nameArgument, sourceCode);
-    if (literal !== null) return new Set([literal]);
-  }
-  if (!types) return null;
-
-  const { checker, tsNodeMap } = types;
+  const nameArguments = receiver.tableArguments ?? (second ? [first] : null);
   try {
-    const callNode = tsNodeMap.get(call);
-    if (nameArgument) {
-      const names = readTableNames(findType(nameArgument, types), checker);
+    if (nameArguments) {
+      const names = readNamedTables(nameArguments, sources);
       if (names) return names;
     }
-    const idArgument = receiver.tableArgument ? first : (second ?? first);
+    if (!types) return null;
+
+    const { checker, tsNodeMap } = types;
+    const callNode = tsNodeMap.get(call);
+    const idArgument = receiver.tableArguments ? first : (second ?? first);
     const idNames = readIdTableNames(
       findType(idArgument, types),
       callNode,
@@ -497,6 +610,10 @@ function describeReasons(reasons: string[]): string {
   return `${reasons.slice(0, 3).join("; ")}; and ${reasons.length - 3} more`;
 }
 
+/** What to do about incomplete discovery, unless discovery itself knows better. */
+const DEFAULT_ADVICE =
+  'Fix that, or pass explicit { tables: [...] } to "@convex-dev/cascade-delete/no-direct-delete" ({ tables: [] } if no table has ON DELETE rules).';
+
 /** True for a file inside a `_generated` folder (a path segment, not any name containing it). */
 function isGeneratedPath(filename: string): boolean {
   return filename.split(/[\\/]/).includes("_generated");
@@ -523,7 +640,7 @@ export const noDirectDelete = {
       "unverifiable-delete":
         'Cannot tell which table this direct delete targets ({{why}}), so it may bypass the @convex-dev/cascade-delete ON DELETE rules on {{tables}}. Use cascade.delete(ctx, table, id), or for a table without rules write its name as a string literal: ctx.db.delete("table", id).',
       "discovery-incomplete":
-        'Could not auto-discover all protected tables ({{reason}}), so direct deletes cannot be checked against @convex-dev/cascade-delete ON DELETE rules. Fix that, or pass explicit { tables: [...] } to "@convex-dev/cascade-delete/no-direct-delete" ({ tables: [] } if no table has ON DELETE rules).',
+        "Could not auto-discover all protected tables ({{reason}}), so direct deletes cannot be checked against @convex-dev/cascade-delete ON DELETE rules. {{advice}}",
     },
     schema: [
       {
@@ -565,16 +682,23 @@ export const noDirectDelete = {
         : null;
     const sources: Sources = { types, sourceCode: context.sourceCode };
 
+    const reportIncomplete = (node: any, discovery: DiscoveryResult) => {
+      context.report({
+        node,
+        messageId: "discovery-incomplete",
+        data: {
+          reason: describeReasons(discovery.reasons),
+          advice: discovery.advice ?? DEFAULT_ADVICE,
+        },
+      });
+    };
+
     /** Reports a delete that cannot be checked: unknown protected tables, or an unknown target. */
     const reportUnverifiable = (node: any, why: string) => {
       const discovery = getDiscovery();
       if (discovery.status !== "ok") {
         // Never quietly pass a delete when the protected tables are not fully known.
-        context.report({
-          node,
-          messageId: "discovery-incomplete",
-          data: { reason: describeReasons(discovery.reasons) },
-        });
+        reportIncomplete(node, discovery);
       } else if (discovery.tables.size > 0) {
         context.report({
           node,
@@ -649,13 +773,8 @@ export const noDirectDelete = {
         // Surface incomplete discovery on `defineCascade(...)` too, where the fix usually is.
         if (callee?.type === "Identifier" && callee.name === "defineCascade") {
           const discovery = getDiscovery();
-          if (discovery.status === "incomplete") {
-            context.report({
-              node,
-              messageId: "discovery-incomplete",
-              data: { reason: describeReasons(discovery.reasons) },
-            });
-          }
+          if (discovery.status === "incomplete")
+            reportIncomplete(node, discovery);
           return;
         }
 
@@ -681,11 +800,13 @@ export const noDirectDelete = {
         } else if (discovery.status !== "ok" || !targets) {
           reportUnverifiable(
             node,
-            types
-              ? "its table and id types do not narrow to specific tables"
-              : node.arguments.length === 1 && !receiver.tableArgument
-                ? "the one-argument form needs typed linting to read the table from the id"
-                : "the table name is not a string literal",
+            receiver.tableArguments?.includes(null)
+              ? 'the table writer is given more than one value, and not every one is a db.table("name") call'
+              : types
+                ? "its table and id types do not narrow to specific tables"
+                : node.arguments.length === 1 && !receiver.tableArguments
+                  ? "the one-argument form needs typed linting to read the table from the id"
+                  : "the table name is not a string literal",
           );
         }
       },
@@ -693,11 +814,47 @@ export const noDirectDelete = {
   },
 };
 
+/**
+ * A glob for every source file under `dir`, relative to `cwd` as a flat
+ * config's globs are. Null for a folder outside `cwd`, which they cannot
+ * reach, and for one inside a `convex/` folder, which the default glob covers.
+ */
+function createFolderGlob(dir: string, cwd: string): string | null {
+  const relative = path.relative(cwd, path.resolve(cwd, dir));
+  if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+  const segments = relative === "" ? [] : relative.split(path.sep);
+  if (segments.includes("convex")) return null;
+  // A folder name is not a pattern: `[x]` matches the character x itself.
+  const folder = segments.join("/").replace(/[*?[\]{}]/g, "[$&]");
+  return `${folder === "" ? "**" : `${folder}/**`}/*.${SOURCE_EXTENSIONS}`;
+}
+
+/**
+ * The files the preset checks when `files` is not set: every `convex/` folder,
+ * the functions folder a `convex.json` in the working directory names, and the
+ * folder `schemaFile` is in. Without the last two, a project that keeps its
+ * functions somewhere else would never be linted, and nothing would say so.
+ */
+function listDefaultFiles(schemaFile: string | undefined): string[] {
+  const cwd = process.cwd();
+  const globs = [`**/convex/**/*.${SOURCE_EXTENSIONS}`];
+  for (const folder of [
+    findConfiguredFunctionsDir(cwd),
+    schemaFile === undefined
+      ? null
+      : path.dirname(path.resolve(cwd, schemaFile)),
+  ]) {
+    const glob = folder === null ? null : createFolderGlob(folder, cwd);
+    if (glob !== null && !globs.includes(glob)) globs.push(glob);
+  }
+  return globs;
+}
+
 function createRecommendedConfig(options: RecommendedOptions = {}) {
   const { files, ignores, ...ruleOptions } = options;
   return [
     {
-      files: files ?? [`**/convex/**/*.${SOURCE_EXTENSIONS}`],
+      files: files ?? listDefaultFiles(ruleOptions.schemaFile),
       ignores: [
         "**/_generated/**",
         `**/*.test.${SOURCE_EXTENSIONS}`,
@@ -732,8 +889,9 @@ const plugin = {
   },
   /**
    * Flat-config preset with optional explicit `tables`, `schemaFile` or
-   * `cascadeFile`, and `files` / `ignores` globs for functions that do not
-   * live in a `convex/` folder.
+   * `cascadeFile`, and `files` / `ignores` globs. Without `files` it checks
+   * `convex/` folders, the folder `convex.json` names and the one `schemaFile`
+   * is in, worked out when the config is loaded.
    */
   recommended: createRecommendedConfig,
 };

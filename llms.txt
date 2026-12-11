@@ -136,7 +136,7 @@ export default [
 ];
 ```
 
-`recommended` checks every source file under a `convex/` folder (`.ts`, `.tsx`, `.js`, `.mts`, ...) and skips `**/_generated/**`, `**/*.test.*` and `**/*.spec.*` (so guard tests can test direct deletes). It discovers the protected tables itself: it reads `schema.ts` in the Convex functions directory and every `defineCascade(...)` call in that directory, subfolders included, following `const` names and imports (relative paths and installed packages such as `@convex-dev/auth/server`).
+`recommended` checks every source file (`.ts`, `.tsx`, `.js`, `.mts`, ...) under a `convex/` folder, under the `functions` folder named by a `convex.json` in the directory ESLint runs from, and next to `schemaFile`, and skips `**/_generated/**`, `**/*.test.*` and `**/*.spec.*` (so guard tests can test direct deletes). It discovers the protected tables itself: it reads `schema.ts` in the Convex functions directory and every `defineCascade(...)` call in that directory, subfolders included, following `const` names and imports (relative paths and installed packages such as `@convex-dev/auth/server`).
 
 Use typed linting (`languageOptions.parserOptions.projectService: true` with the `typescript-eslint` parser, or `project: ["./convex/tsconfig.json"]`). Without it the rule cannot read the table from the id, so every one-argument `ctx.db.delete(id)` is an error once a table is protected.
 
@@ -146,7 +146,9 @@ The rule fails closed. It also reports a database delete it cannot check:
 - If nothing says which table a delete hits (`ctx.db.delete(id)` without typed linting, a table name held in a variable, an id typed `any`), write the two-argument form with a string literal, `ctx.db.delete("reactions", id)`, or use `cascade.delete`.
 - Call the delete where it is written. `const { delete: remove } = ctx.db`, `ids.map(ctx.db.delete)` and `ctx.db[method](...)` are reported.
 
-Options for `cascadePlugin.recommended({...})`: `tables` (explicit list; `[]` means no table has rules and turns the rule off), `schemaFile`, `cascadeFile`, `files` (globs to check when functions are not in `convex/`, e.g. `["backend/**/*.{ts,js}"]`) and `ignores`.
+A project that does not install the component has no rules, so its deletes pass: a functions directory with no `convex.config.ts`, or one whose `convex.config.ts` only has `app.use(...)` calls of other components that the rule can follow (imported in that file from an installed package or a local folder). A component folder inside `convex/` is judged on its own, not by the app's options: point `schemaFile` / `cascadeFile` at its files in a config block for that folder, or turn the rule off there.
+
+Options for `cascadePlugin.recommended({...})`: `tables` (explicit list; `[]` means no table has rules and turns the rule off), `schemaFile`, `cascadeFile`, `files` (globs to check, replacing the default; needed when functions are somewhere else, e.g. a monorepo package: `["packages/api/backend/**/*.{ts,js}"]`) and `ignores`.
 
 ## 4. Deleting, validators, errors, and progress
 

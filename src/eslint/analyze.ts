@@ -19,6 +19,11 @@ export type DiscoveryResult = {
   status: "none" | "ok" | "incomplete";
   tables: Set<string>;
   reasons: string[];
+  /**
+   * What to do about a status other than `"ok"`, when the usual advice (fix the
+   * reasons, or list the tables with `tables`) does not apply to the file.
+   */
+  advice?: string;
 };
 
 /** One declaration of a name, in one scope. */
@@ -234,6 +239,9 @@ export function parseSourceModule(
       if (!statement.isExportEquals)
         module.defaultExport = statement.expression;
     } else if (compiler.isExportDeclaration(statement)) {
+      // `export type { x } from "./types"` exports no value, and must not
+      // hide a value of the same name that `export * from` brings in.
+      if (statement.isTypeOnly) continue;
       const specifier =
         statement.moduleSpecifier &&
         compiler.isStringLiteral(statement.moduleSpecifier)
@@ -244,6 +252,7 @@ export function parseSourceModule(
         if (specifier !== null) module.starReexports.push(specifier);
       } else if (compiler.isNamedExports(clause)) {
         for (const element of clause.elements) {
+          if (element.isTypeOnly) continue;
           const local = element.propertyName ?? element.name;
           if (specifier !== null) {
             module.reexports.set(element.name.text, {
@@ -507,7 +516,13 @@ function readCallEffect(
   const objectMethod = readObjectMethod(call, module);
   if (objectMethod !== null) {
     if (OBJECT_IDENTITIES.has(objectMethod)) return "returns";
-    if (objectMethod === "assign") return position === 0 ? "writes" : "reads";
+    if (objectMethod === "assign") {
+      if (position === 0) return "writes";
+      // The target gets the same inner objects. A new `{}` can only be reached
+      // through what the call returns; any other target is out of sight.
+      const target = call.arguments[0];
+      return compiler.isObjectLiteralExpression(target) ? "holds" : "unknown";
+    }
     if (OBJECT_HOLDERS.has(objectMethod)) return "holds";
     return OBJECT_READERS.has(objectMethod) ? "reads" : "unknown";
   }
@@ -807,8 +822,13 @@ function findBinding(
       : { kind: "value", value: { node: declaration.initializer, module } };
   }
   const imported = module.imports.get(node.text);
-  // A namespace import only means something with a member name: see findMember.
-  if (!imported || imported.imported === "*") return { kind: "unknown" };
+  if (!imported) return { kind: "unknown" };
+  if (imported.imported === "*") {
+    // A namespace import only means something with a member name: see
+    // findMember. This file can still write to the objects it holds.
+    const why = findNameChange(imported.name, imported.name, module);
+    return why ? { kind: "blocked", why } : { kind: "unknown" };
+  }
   const found = findExport(
     module,
     imported.specifier,
@@ -842,6 +862,9 @@ function findMember(
   ) {
     const binding = object.module.imports.get(object.node.text);
     if (binding?.imported === "*") {
+      // `R.rules.users = ...` in this file changes what `R.rules` holds.
+      if (findNameChange(binding.name, binding.name, object.module) !== null)
+        return null;
       const found = findExport(
         object.module,
         binding.specifier,
@@ -1119,6 +1142,200 @@ function listCalls(module: SourceModule, name: string): ts.CallExpression[] {
   return calls;
 }
 
+/** One `app.use(component)` of a `convex.config.ts`. */
+export type Install = {
+  /** What the config file imports the component from, such as `@convex-dev/workpool/convex.config`. */
+  specifier: string;
+  /**
+   * The `defineComponent("name")` call that import leads to: its name and the
+   * file it is in. Or why the import could not be followed there.
+   */
+  definition: { name: string; filePath: string | null } | { problem: string };
+};
+
+/**
+ * True for a call to one of `names` as `convex/server` exports them: imported
+ * from there under any name, or `server.defineApp()` on its namespace. A
+ * function of the project's own that shares the name is not it. A name that
+ * nothing in the file declares or imports counts, as in a pasted snippet.
+ */
+function isServerCall(
+  value: Located<ts.Node>,
+  names: string[],
+): value is Located<ts.CallExpression> {
+  const { node, module } = value;
+  const compiler = module.compiler;
+  if (!compiler.isCallExpression(node)) return false;
+  const callee = node.expression;
+  const member = compiler.isPropertyAccessExpression(callee)
+    ? callee.name.text
+    : null;
+  const owner = compiler.isPropertyAccessExpression(callee)
+    ? callee.expression
+    : callee;
+  if (!compiler.isIdentifier(owner) || findDeclaration(owner, module))
+    return false;
+  const binding = module.imports.get(owner.text);
+  if (binding && binding.specifier !== "convex/server") return false;
+  const name =
+    member === null
+      ? (binding?.imported ?? owner.text)
+      : binding?.imported === "*"
+        ? member
+        : null;
+  return name !== null && names.includes(name);
+}
+
+/** Strips parentheses and type-only wrappers, and nothing else. */
+function unwrapExpression(compiler: TypeScript, node: ts.Expression) {
+  let current = node;
+  while (
+    compiler.isParenthesizedExpression(current) ||
+    compiler.isAsExpression(current) ||
+    compiler.isNonNullExpression(current) ||
+    compiler.isSatisfiesExpression?.(current)
+  )
+    current = current.expression;
+  return current;
+}
+
+/**
+ * Reads the component passed to `app.use(...)`: where it is imported from, and
+ * the `defineComponent("name")` call that leads to. `problem` when it is not
+ * an imported name at all.
+ */
+function readInstall(
+  argument: ts.Expression | undefined,
+  config: SourceModule,
+  context: Context,
+): Install | { problem: string } {
+  const compiler = config.compiler;
+  if (!argument) return { problem: "a use(...) call names no component" };
+  const where = describeLocation(argument, config);
+  const component = unwrapExpression(compiler, argument);
+  const imported =
+    compiler.isIdentifier(component) && !findDeclaration(component, config)
+      ? config.imports.get(component.text)
+      : undefined;
+  if (!imported || imported.imported === "*") {
+    return {
+      problem: `the component installed at ${where} ("${describeNode(argument, config)}") is not a name imported in that file`,
+    };
+  }
+  const { specifier } = imported;
+  const hops: Hops = { left: MAX_HOPS };
+  const found = findExport(config, specifier, imported.imported, context, hops);
+  if ("problem" in found) {
+    return {
+      specifier,
+      definition: {
+        problem: `"${imported.name.text}" (${where}) is imported from "${specifier}", ${found.problem}`,
+      },
+    };
+  }
+  const definition = resolveExpression(found, context, hops);
+  const name = isServerCall(definition, ["defineComponent"])
+    ? definition.node.arguments[0]
+    : undefined;
+  if (!name || !definition.module.compiler.isStringLiteralLike(name)) {
+    return {
+      specifier,
+      definition: {
+        problem: `"${imported.name.text}" (${where}) could not be followed to a defineComponent("name") call (it leads to "${describeNode(definition.node, definition.module)}" in ${definition.module.label})`,
+      },
+    };
+  }
+  return {
+    specifier,
+    definition: { name: name.text, filePath: definition.module.filePath },
+  };
+}
+
+/**
+ * Reads everything a `convex.config.ts` installs: each `app.use(component)`,
+ * followed to the component's `defineComponent("name")` call. Comes back with
+ * a `problem` whenever a component could be installed out of this reader's
+ * sight: the app is not a plain `const app = defineApp()`, it is handed to
+ * other code or exported by name, or what is installed is not an import.
+ */
+export function readInstalls(
+  config: SourceModule,
+  loader: ModuleLoader | null,
+): Install[] | { problem: string } {
+  const compiler = config.compiler;
+  const definers = ["defineApp", "defineComponent"];
+  if (config.syntaxError)
+    return { problem: `it has a syntax error (${config.syntaxError})` };
+  const exported = config.defaultExport ?? config.exports.get("default");
+  if (!exported) return { problem: "it has no default export" };
+  const app = unwrapExpression(compiler, exported);
+  // `export default defineApp()`: with no name, nothing can be installed on it.
+  if (isServerCall({ node: app, module: config }, definers)) return [];
+  const declaration = compiler.isIdentifier(app)
+    ? findDeclaration(app, config)
+    : null;
+  if (
+    !compiler.isIdentifier(app) ||
+    declaration?.kind !== "const" ||
+    !isServerCall(
+      {
+        node: unwrapExpression(compiler, declaration.initializer),
+        module: config,
+      },
+      definers,
+    )
+  ) {
+    return {
+      problem: `its default export "${describeNode(exported, config)}" is not defineApp() or defineComponent(...), or a const that holds one`,
+    };
+  }
+  for (const [name, value] of config.exports) {
+    if (
+      name !== "default" &&
+      compiler.isIdentifier(value) &&
+      findDeclaration(value, config) === declaration
+    ) {
+      return {
+        problem: `"${app.text}" is also exported as "${name}", so another file can install components on it`,
+      };
+    }
+  }
+
+  const context: Context = { loader };
+  const installs: Install[] = [];
+  for (const reference of getIndex(config).identifiers.get(app.text) ?? []) {
+    if (
+      reference === declaration.name ||
+      findDeclaration(reference, config) !== declaration ||
+      !isValueReference(reference, config)
+    )
+      continue;
+    const parent = reference.parent;
+    if (compiler.isExportAssignment(parent)) continue;
+    // `app.use(component)` and nothing else: any other use may install one unseen.
+    const call =
+      compiler.isPropertyAccessExpression(parent) &&
+      parent.expression === reference &&
+      parent.name.text === "use" &&
+      compiler.isCallExpression(parent.parent) &&
+      parent.parent.expression === parent
+        ? parent.parent
+        : null;
+    if (
+      !call ||
+      call.arguments.some((each) => compiler.isSpreadElement(each))
+    ) {
+      return {
+        problem: `"${app.text}" is used at ${describeLocation(reference, config)} in some other way than ${app.text}.use(component), so what it installs is not known`,
+      };
+    }
+    const install = readInstall(call.arguments[0], config, context);
+    if ("problem" in install) return install;
+    installs.push(install);
+  }
+  return installs;
+}
+
 /** Every `defineCascade(...)` call in the file, including `defineCascade<...>(` and import aliases. */
 export function listCascadeCalls(module: SourceModule): ts.CallExpression[] {
   return listCalls(module, "defineCascade");
@@ -1129,8 +1346,11 @@ type SchemaModel = {
   /** Why no table can be read at all, if so. */
   problem: string | null;
   tables: ObjectShape | null;
-  /** Table name -> its fields, or why they could not be read. Filled on demand. */
-  fields: Map<string, ObjectShape | string>;
+  /**
+   * Table name -> its fields, or why they could not be read. One shape for
+   * `defineTable({...})`, one per member for a union of objects. Filled on demand.
+   */
+  fields: Map<string, ObjectShape[] | string>;
 };
 
 function readSchema(module: SourceModule, context: Context): SchemaModel {
@@ -1186,13 +1406,67 @@ function readSchema(module: SourceModule, context: Context): SchemaModel {
   return schema;
 }
 
-/** Reads the fields of `defineTable({...})`, also through `.index(...)` chains and `v.object({...})`. */
+/**
+ * Collects the object literals that describe a table's rows: the one in
+ * `defineTable({...})` or `defineTable(v.object({...}))`, or one for each
+ * member of `defineTable(v.union(v.object({...}), ...))`. Returns the first
+ * part that is something else, or null when every part was read.
+ */
+function collectRowObjects(
+  row: Located,
+  context: Context,
+  hops: Hops,
+  rows: Located<ts.ObjectLiteralExpression>[],
+): Located | null {
+  const resolved = resolveExpression(row, context, hops);
+  if (isObjectLiteral(resolved)) {
+    rows.push(resolved);
+    return null;
+  }
+  const { node, module } = resolved;
+  const compiler = module.compiler;
+  if (
+    !compiler.isCallExpression(node) ||
+    !compiler.isPropertyAccessExpression(node.expression) ||
+    node.arguments.length === 0 ||
+    node.arguments.some((argument) => compiler.isSpreadElement(argument))
+  )
+    return resolved;
+  const kind = node.expression.name.text;
+  if (kind === "object") {
+    const fields = resolveExpression(
+      { node: node.arguments[0], module },
+      context,
+      hops,
+    );
+    if (!isObjectLiteral(fields)) return fields;
+    rows.push(fields);
+    return null;
+  }
+  if (kind !== "union") return resolved;
+  for (const member of node.arguments) {
+    const stuck = collectRowObjects(
+      { node: member, module },
+      context,
+      hops,
+      rows,
+    );
+    if (stuck) return stuck;
+  }
+  return null;
+}
+
+/**
+ * Reads the fields of `defineTable({...})`, also through `.index(...)` chains
+ * and `v.object({...})`. A table that is a union of objects comes back as the
+ * fields of each member, the way the runtime reads it (`resolvePlan`).
+ */
 function readTableFields(
   table: Located,
   name: string,
   label: string,
   context: Context,
-): ObjectShape | string {
+): ObjectShape[] | string {
   const hops: Hops = { left: MAX_HOPS };
   let current = resolveExpression(table, context, hops);
   let definition: Located<ts.CallExpression> | null = null;
@@ -1216,28 +1490,20 @@ function readTableFields(
     return `could not resolve table definition for "${name}" in ${label}${describeBlocker(current, context)}`;
 
   const { module } = definition;
-  const compiler = module.compiler;
   const argument = definition.node.arguments[0];
-  if (!argument || compiler.isSpreadElement(argument)) {
+  if (!argument || module.compiler.isSpreadElement(argument)) {
     return `could not statically parse fields of table "${name}" in ${label}`;
   }
-  let fields = resolveExpression({ node: argument, module }, context, hops);
-  if (
-    fields.module.compiler.isCallExpression(fields.node) &&
-    fields.module.compiler.isPropertyAccessExpression(fields.node.expression) &&
-    fields.node.expression.name.text === "object" &&
-    fields.node.arguments.length > 0
-  ) {
-    // `defineTable(v.object({...}))`
-    fields = resolveExpression(
-      { node: fields.node.arguments[0], module: fields.module },
-      context,
-      hops,
-    );
-  }
-  if (!isObjectLiteral(fields))
-    return `could not statically parse fields of table "${name}" in ${label}${describeBlocker(fields, context)}`;
-  return readObject(fields, context, hops);
+  const rows: Located<ts.ObjectLiteralExpression>[] = [];
+  const stuck = collectRowObjects(
+    { node: argument, module },
+    context,
+    hops,
+    rows,
+  );
+  if (stuck)
+    return `could not statically parse fields of table "${name}" in ${label}${describeBlocker(stuck, context)}`;
+  return rows.map((row) => readObject(row, context, hops));
 }
 
 type IdTarget =
@@ -1262,6 +1528,31 @@ const OTHER_VALIDATORS = new Set([
   "string",
 ]);
 
+/** `convex-helpers/validators`, whose `nullable(x)` is `v.union(v.null(), x)`. */
+const HELPER_VALIDATORS = /^convex-helpers\/validators(\.[cm]?js)?$/;
+
+/**
+ * The kind of validator a call builds: `"id"` for `v.id(...)`, and
+ * `"nullable"` for the `nullable(...)` of convex-helpers too, when that is
+ * where the name is imported from. Null for any other call.
+ */
+function readValidatorKind(
+  call: ts.CallExpression,
+  module: SourceModule,
+): string | null {
+  const compiler = module.compiler;
+  const callee = call.expression;
+  if (compiler.isPropertyAccessExpression(callee))
+    return compiler.isIdentifier(callee.expression) ? callee.name.text : null;
+  if (!compiler.isIdentifier(callee) || findDeclaration(callee, module))
+    return null;
+  const binding = module.imports.get(callee.text);
+  return binding?.imported === "nullable" &&
+    HELPER_VALIDATORS.test(binding.specifier)
+    ? "nullable"
+    : null;
+}
+
 /**
  * Collects what a field validator can hold, the way the runtime does: the
  * tables of its `v.id(...)` members (through `v.optional`, `v.nullable` and
@@ -1276,15 +1567,13 @@ function collectIdTables(
   const resolved = resolveExpression(validator, context, hops);
   const { node, module } = resolved;
   const compiler = module.compiler;
-  if (
-    !compiler.isCallExpression(node) ||
-    !compiler.isPropertyAccessExpression(node.expression) ||
-    !compiler.isIdentifier(node.expression.expression)
-  ) {
+  const kind = compiler.isCallExpression(node)
+    ? readValidatorKind(node, module)
+    : null;
+  if (!compiler.isCallExpression(node) || kind === null) {
     found.unknown ??= `"${describeNode(node, module)}"${describeBlocker(resolved, context)}`;
     return;
   }
-  const kind = node.expression.name.text;
   const members = node.arguments;
   if (kind === "null") return;
   if (OTHER_VALIDATORS.has(kind)) {
@@ -1359,28 +1648,35 @@ function findIdTarget(
   }
   if (typeof fields === "string") return { kind: "unknown", why: fields };
 
-  const fieldLookup = lookUpKey(fields, field);
-  if (fieldLookup.kind === "missing") {
+  // The field's validator in each member of the table that has it.
+  const validators: Located[] = [];
+  for (const member of fields) {
+    const fieldLookup = lookUpKey(member, field);
+    if (fieldLookup.kind === "missing") continue;
+    if (fieldLookup.kind === "uncertain") {
+      return {
+        kind: "unknown",
+        why: `the field may be set by "${fieldLookup.hole.text}", which could not be read${fieldLookup.hole.why}`,
+      };
+    }
+    if (!fieldLookup.value)
+      return { kind: "unknown", why: "the field is not a plain value" };
+    validators.push(fieldLookup.value);
+  }
+  if (validators.length === 0) {
     return {
       kind: "notId",
       why: `table "${table}" has no field "${field}" in ${label}`,
     };
   }
-  if (fieldLookup.kind === "uncertain") {
-    return {
-      kind: "unknown",
-      why: `the field may be set by "${fieldLookup.hole.text}", which could not be read${fieldLookup.hole.why}`,
-    };
-  }
-  if (!fieldLookup.value)
-    return { kind: "unknown", why: "the field is not a plain value" };
 
   const found = {
     tables: new Set<string>(),
     other: false,
     unknown: null as string | null,
   };
-  collectIdTables(fieldLookup.value, context, { left: MAX_HOPS }, found);
+  for (const validator of validators)
+    collectIdTables(validator, context, { left: MAX_HOPS }, found);
   if (found.unknown !== null) {
     return {
       kind: "unknown",

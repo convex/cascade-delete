@@ -5,7 +5,9 @@ import {
   listCascadeCalls,
   loadTypeScript,
   parseSourceModule,
+  readInstalls,
   type DiscoveryResult,
+  type Install,
   type ModuleLoader,
   type SourceModule,
 } from "./analyze.js";
@@ -38,6 +40,10 @@ const CONFIG_NAMES = SOURCE_EXTENSIONS.map(
   (extension) => `convex.config${extension}`,
 );
 const SKIPPED_DIRECTORIES = new Set(["_generated", "node_modules"]);
+const PACKAGE_NAME = "@convex-dev/cascade-delete";
+/** The name the package's component is defined with: `defineComponent("cascadeDelete")`. */
+const COMPONENT_NAME = "cascadeDelete";
+const RULE_NAME = `${PACKAGE_NAME}/no-direct-delete`;
 /**
  * The most source files one search for `defineCascade(...)` looks at. A real
  * functions directory has a few hundred: past this the folder is something
@@ -120,7 +126,24 @@ function isSourceFileName(name: string): boolean {
   return SOURCE_EXTENSIONS.includes(path.extname(name));
 }
 
-type FunctionsDir = { dir: string } | { problem: string };
+type FunctionsDir =
+  /** `guessed`: nothing but a `schema.ts` says this is a functions directory. */
+  { dir: string; guessed?: boolean } | { problem: string };
+
+/**
+ * The functions folder that the `convex.json` in `dir` names, when it names
+ * one. Null without the file or the setting, or when the file cannot be read.
+ */
+export function findConfiguredFunctionsDir(dir: string): string | null {
+  try {
+    const functions: unknown = JSON.parse(
+      fs.readFileSync(path.join(dir, "convex.json"), "utf8"),
+    )?.functions;
+    return typeof functions === "string" ? path.resolve(dir, functions) : null;
+  } catch {
+    return null;
+  }
+}
 
 function readConvexJsonFunctionsDir(convexJson: string): FunctionsDir {
   let functions: unknown;
@@ -187,7 +210,9 @@ function findFunctionsDir(startDir: string): FunctionsDir | null {
     if (path.dirname(dir) === dir || fs.existsSync(path.join(dir, ".git")))
       break;
   }
-  found ??= outermostSchemaDir ? { dir: outermostSchemaDir } : null;
+  found ??= outermostSchemaDir
+    ? { dir: outermostSchemaDir, guessed: true }
+    : null;
   functionsDirCache.set(startDir, { at: Date.now(), value: found });
   return found;
 }
@@ -448,6 +473,8 @@ type CascadeSearch = {
   modules: SourceModule[];
   /** How many source files were looked at. */
   searched: number;
+  /** How many of them have the word `defineCascade` anywhere, in a call or not. */
+  mentions: number;
   /** Files and folders that could not be read, so a call may have been missed. */
   problems: string[];
 };
@@ -462,7 +489,12 @@ function findCascadeModules(
   functionsDir: string,
   cwd: string,
 ): CascadeSearch {
-  const search: CascadeSearch = { modules: [], searched: 0, problems: [] };
+  const search: CascadeSearch = {
+    modules: [],
+    searched: 0,
+    mentions: 0,
+    problems: [],
+  };
   const visited = new Set<string>();
   let stoppedEarly = false;
 
@@ -507,7 +539,17 @@ function findCascadeModules(
         directory = target.isDirectory();
       }
       if (directory) {
-        if (!findFileNamed(full, CONFIG_NAMES)) visitDirectory(full);
+        let nested: boolean;
+        try {
+          nested = findFileNamed(full, CONFIG_NAMES) !== null;
+        } catch (error) {
+          // A folder without search permission: nothing in it can be looked at.
+          search.problems.push(
+            `could not read the folder ${describePath(full, cwd)} (${describeError(error)})`,
+          );
+          continue;
+        }
+        if (!nested) visitDirectory(full);
         continue;
       }
       if (!isSourceFileName(entry.name)) continue;
@@ -518,6 +560,7 @@ function findCascadeModules(
       search.searched++;
       try {
         if (!getSourceEntry(full).mentionsCascade) continue;
+        search.mentions++;
         const module = getSourceModule(compiler, full, cwd);
         if (listCascadeCalls(module).length > 0) {
           search.modules.push(module);
@@ -543,42 +586,96 @@ function findCascadeModules(
   return search;
 }
 
-/**
- * True when the Convex project in `dir`, an app or a component, does not
- * install `@convex-dev/cascade-delete`: its `convex.config.ts` reads cleanly
- * and never mentions the package. Such a project cannot call `defineCascade`,
- * so it has no ON DELETE rules to bypass. Without a `convex.config.ts`, or with
- * one that does install it, this is false and the caller keeps failing closed.
- */
-function isWithoutCascadeDelete(
-  compiler: TypeScript,
-  dir: string,
-  cwd: string,
-): boolean {
-  const configPath = findFileNamed(dir, CONFIG_NAMES);
-  if (!configPath) return false;
-  try {
-    const config = getSourceModule(compiler, configPath, cwd);
-    return (
-      !config.syntaxError && !config.sourceFile.text.includes("cascade-delete")
-    );
-  } catch {
-    return false;
+/** The `name` of the nearest package.json above `filePath` that has one. */
+function findPackageName(filePath: string): string | null {
+  for (let dir = path.dirname(filePath); ; dir = path.dirname(dir)) {
+    try {
+      const name: unknown = JSON.parse(
+        fs.readFileSync(path.join(dir, "package.json"), "utf8"),
+      )?.name;
+      if (typeof name === "string") return name;
+    } catch {
+      // No package.json here, or not one that can be read: look further up.
+    }
+    if (path.dirname(dir) === dir) return null;
   }
 }
 
+/** True when `install` is this package's component: by import path, by the package the component lives in, or by its name. */
+function isCascadeInstall(install: Install): boolean {
+  if (
+    install.specifier === PACKAGE_NAME ||
+    install.specifier.startsWith(`${PACKAGE_NAME}/`)
+  )
+    return true;
+  if ("problem" in install.definition) return false;
+  const { name, filePath } = install.definition;
+  return (
+    name === COMPONENT_NAME ||
+    (filePath !== null && findPackageName(filePath) === PACKAGE_NAME)
+  );
+}
+
 /**
- * True when `file` belongs to a component that sits inside a bigger Convex
- * project: its nearest `convex.config.ts` folder lies within another functions
- * directory. A component has tables of its own, so options that describe the
- * app around it (`tables`, `schemaFile`, `cascadeFile`) do not describe it.
+ * Says whether a `convex.config.ts` installs `@convex-dev/cascade-delete`:
+ * `"no"` only when every `app.use(...)` in it was followed to its component
+ * and none is this package's. A project that does not install it cannot call
+ * `defineCascade`, so it has no ON DELETE rules to bypass. `problem` says why
+ * the file does not settle it, and the caller keeps failing closed.
  */
-function isInNestedComponent(file: string): boolean {
+function readCascadeInstall(
+  compiler: TypeScript,
+  configPath: string,
+  cwd: string,
+): "yes" | "no" | { problem: string } {
+  let installs: Install[] | { problem: string };
+  try {
+    installs = readInstalls(
+      getSourceModule(compiler, configPath, cwd),
+      createModuleLoader(compiler, cwd),
+    );
+  } catch (error) {
+    return { problem: `it could not be read (${describeError(error)})` };
+  }
+  if ("problem" in installs) return installs;
+  if (installs.some(isCascadeInstall)) return "yes";
+  for (const { definition } of installs) {
+    if ("problem" in definition) return definition;
+  }
+  return "no";
+}
+
+/**
+ * A functions directory with no `convex.config.ts` cannot install a component,
+ * this one included, so its deletes have no rules to bypass. True when `dir`
+ * is plainly such a directory: it holds generated code, or a `schema.ts` and
+ * something else that marks it (`convex.json`, or `convex/` beside a
+ * `package.json`). A folder that only has a file called `schema.ts` may be
+ * shared code for an app somewhere else, and is not taken for one.
+ */
+function isAppWithoutComponents(dir: string, guessed: boolean): boolean {
+  if (findFileNamed(dir, CONFIG_NAMES)) return false;
+  return (
+    isDirectory(path.join(dir, "_generated")) ||
+    (!guessed && findFileNamed(dir, SCHEMA_NAMES) !== null)
+  );
+}
+
+/**
+ * The folder of the component `file` belongs to, when that component sits
+ * inside a bigger Convex project: its nearest `convex.config.ts` folder lies
+ * within another functions directory. A component has tables of its own, so
+ * options that describe the app around it (`tables`, `schemaFile`,
+ * `cascadeFile`) do not describe it.
+ */
+function findNestedComponentDir(file: string): string | null {
   const own = findFunctionsDir(path.dirname(file));
   if (!own || "problem" in own || !findFileNamed(own.dir, CONFIG_NAMES))
-    return false;
+    return null;
   const outer = findFunctionsDir(path.dirname(own.dir));
-  return !!outer && !("problem" in outer) && isInside(own.dir, outer.dir);
+  return outer && !("problem" in outer) && isInside(own.dir, outer.dir)
+    ? own.dir
+    : null;
 }
 
 function createFailure(...reasons: string[]): DiscoveryResult {
@@ -612,22 +709,30 @@ function discover(
   }
 
   let functionsDir = schemaPath ? path.dirname(schemaPath) : null;
-  if (!functionsDir) {
-    const found = findFunctionsDir(path.dirname(cascadePath ?? file));
-    if (found && "problem" in found) return createFailure(found.problem);
-    functionsDir = found?.dir ?? null;
+  let guessed = false;
+  // From the rules file first, since the schema is usually next to it. A rules
+  // file kept outside the functions directory has none above it, and then the
+  // linted file's own functions directory is the one.
+  const starts = cascadePath ? [cascadePath, file] : [file];
+  for (const start of starts) {
+    if (functionsDir) break;
+    const found = findFunctionsDir(path.dirname(start));
+    if (!found) continue;
+    if ("problem" in found) return createFailure(found.problem);
+    functionsDir = found.dir;
+    guessed = found.guessed ?? false;
   }
   if (!functionsDir) {
     return {
       status: "none",
       tables: new Set(),
       reasons: [
-        `no Convex functions directory was found above ${describePath(cascadePath ?? file, cwd)} (looked for convex.config.ts, convex.json, or a convex/ folder with schema.ts next to package.json); set { schemaFile: "path/to/schema.ts" }`,
+        `no Convex functions directory was found above ${starts.map((start) => describePath(start, cwd)).join(" or ")} (looked for convex.config.ts, convex.json, or a convex/ folder with schema.ts next to package.json); set { schemaFile: "path/to/schema.ts" }`,
       ],
     };
   }
 
-  const key = [functionsDir, schemaPath, cascadePath, cwd].join("\0");
+  const key = [functionsDir, guessed, schemaPath, cascadePath, cwd].join("\0");
   const cached = resultCache.get(key);
   if (cached && Date.now() - cached.at < CACHE_MS) return cached.value;
   const remember = (value: DiscoveryResult) => {
@@ -641,6 +746,7 @@ function discover(
       search = {
         modules: [getSourceModule(compiler, cascadePath, cwd)],
         searched: 1,
+        mentions: 1,
         problems: [],
       };
     } catch (error) {
@@ -660,14 +766,29 @@ function discover(
   } else {
     search = findCascadeModules(compiler, functionsDir, cwd);
     if (search.modules.length === 0 && search.problems.length === 0) {
-      if (isWithoutCascadeDelete(compiler, functionsDir, cwd)) {
+      // No rules were found. That is only fine for a project that cannot have any.
+      const configPath = findFileNamed(functionsDir, CONFIG_NAMES);
+      const install = configPath
+        ? readCascadeInstall(compiler, configPath, cwd)
+        : null;
+      // `schemaFile` set, or the word defineCascade in a file, says rules are meant to be here.
+      const withoutRules = configPath
+        ? install === "no"
+        : schemaPath === null &&
+          search.mentions === 0 &&
+          isAppWithoutComponents(functionsDir, guessed);
+      if (withoutRules) {
         return remember({ status: "ok", tables: new Set(), reasons: [] });
       }
+      const unsettled =
+        configPath && install !== null && typeof install === "object"
+          ? `; ${describePath(configPath, cwd)} does not rule ${PACKAGE_NAME} out either: ${install.problem}`
+          : "";
       return remember({
         status: "none",
         tables: new Set(),
         reasons: [
-          `no defineCascade(...) call was found in the ${search.searched} source file(s) under ${describePath(functionsDir, cwd)}/; if the call is somewhere else, set { cascadeFile: "path/to/file.ts" }`,
+          `no defineCascade(...) call was found in the ${search.searched} source file(s) under ${describePath(functionsDir, cwd)}/; if the call is somewhere else, set { cascadeFile: "path/to/file.ts" }${unsettled}`,
         ],
       });
     }
@@ -725,19 +846,32 @@ export function discoverProtectedTablesDetailed(
   const cwd = path.resolve(opts.cwd ?? process.cwd());
   const file = path.resolve(cwd, fromFile);
   try {
-    const describesApp =
-      opts.tables !== undefined ||
-      opts.schemaFile !== undefined ||
-      opts.cascadeFile !== undefined;
-    // A component inside the app is looked at on its own, as without options.
+    // A component inside the app is looked at on its own: options written for
+    // the app do not describe it. Only ones that point into it do.
+    const component = findNestedComponentDir(file);
+    const describesComponent =
+      component !== null &&
+      [opts.schemaFile, opts.cascadeFile].some(
+        (each) =>
+          each !== undefined && isInside(path.resolve(cwd, each), component),
+      );
     const options: DiscoveryOptions =
-      describesApp && isInNestedComponent(file) ? {} : opts;
+      component === null || describesComponent ? opts : {};
     if (options.tables) {
       return { status: "ok", tables: new Set(options.tables), reasons: [] };
     }
     const loaded = loadTypeScript(cwd);
-    if ("problem" in loaded) return createFailure(loaded.problem);
-    return discover(loaded.compiler, file, cwd, options);
+    const result =
+      "problem" in loaded
+        ? createFailure(loaded.problem)
+        : discover(loaded.compiler, file, cwd, options);
+    if (result.status === "ok" || component === null || describesComponent)
+      return result;
+    const folder = describePath(component, cwd);
+    return {
+      ...result,
+      advice: `This file belongs to the component in ${folder}/, inside another functions directory, so the "tables", "schemaFile" and "cascadeFile" options set for the app are not used for it. Fix that, point "schemaFile" or "cascadeFile" at the component's own files in a config block for that folder, or switch the rule off there: { files: ["${folder}/**"], rules: { "${RULE_NAME}": "off" } }.`,
+    };
   } catch (error) {
     return createFailure(
       `reading the schema and rules failed (${describeError(error)})`,
