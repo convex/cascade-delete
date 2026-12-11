@@ -5,10 +5,12 @@ import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { Linter } from "eslint";
 import tseslint from "typescript-eslint";
+import { createRequire } from "node:module";
 import cascadePlugin, {
   analyzeProtectedTables,
   discoverProtectedTablesDetailed,
 } from "./index.js";
+import * as analyze from "./analyze.js";
 
 const RULE = "@convex-dev/cascade-delete/no-direct-delete";
 const SOURCE_GLOB = "**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}";
@@ -119,13 +121,23 @@ describe("finding the Convex functions directory", () => {
   });
 
   test("F14 neighbour: nested schema.ts two levels down, with no package.json or convex.json", () => {
-    const root = createProject({
+    // The project is a repository one folder down from a decoy Convex project:
+    // the search must stop at the repository root (the folder with `.git`) and
+    // never pick up whatever sits above it, here or on the machine running this.
+    const outer = createProject({
+      "project/.git/HEAD": "ref: refs/heads/main\n",
+      "package.json": "{}",
       "convex/schema.ts": SCHEMA,
-      "convex/cascade.ts": CASCADE,
-      "convex/billing/schema.ts": `export const a = 1;\n`,
-      "convex/billing/eu/schema.ts": `export const b = 2;\n`,
+      "convex/cascade.ts": CASCADE.replace(`"cascade"`, `"noAction"`).replace(
+        `userId: "noAction"`,
+        `userId: "cascade"`,
+      ),
+      "project/convex/schema.ts": SCHEMA,
+      "project/convex/cascade.ts": CASCADE,
+      "project/convex/billing/schema.ts": `export const a = 1;\n`,
+      "project/convex/billing/eu/schema.ts": `export const b = 2;\n`,
     });
-    expectRuleWorks(root, "convex/billing/eu/invoices.ts");
+    expectRuleWorks(path.join(outer, "project"), "convex/billing/eu/invoices.ts");
   });
 
   test("F14 neighbour: convex.json `functions` names the functions directory", () => {
@@ -220,6 +232,124 @@ describe("finding the Convex functions directory", () => {
         lintCode(root, "convex/counters/public.ts", PROTECTED_DELETE),
       ),
     ).toEqual(["discovery-incomplete"]);
+  });
+
+  test("a sibling Convex app that does not install cascade-delete has no rules, so its deletes pass", () => {
+    const root = createProject({
+      "package.json": "{}",
+      "apps/shop/package.json": "{}",
+      "apps/shop/convex/convex.config.ts": `
+        import { defineApp } from "convex/server";
+        import cascadeDelete from "@convex-dev/cascade-delete/convex.config";
+        const app = defineApp();
+        app.use(cascadeDelete);
+        export default app;
+      `,
+      "apps/shop/convex/schema.ts": SCHEMA,
+      "apps/shop/convex/cascade.ts": CASCADE,
+      "apps/blog/package.json": "{}",
+      "apps/blog/convex/convex.config.ts": `
+        import { defineApp } from "convex/server";
+        import workpool from "@convex-dev/workpool/convex.config";
+        const app = defineApp();
+        app.use(workpool);
+        export default app;
+      `,
+      "apps/blog/convex/schema.ts": SCHEMA,
+      "apps/blog/convex/posts.ts": `export const a = 1;\n`,
+    });
+    expectRuleWorks(root, "apps/shop/convex/workspaces.ts");
+    expect(lintCode(root, "apps/blog/convex/posts.ts", PROTECTED_DELETE)).toEqual([]);
+    expect(lintCode(root, "apps/blog/convex/posts.ts", LEAF_DELETE)).toEqual([]);
+
+    // Without a convex.config.ts, or with one that does not parse, nothing says the app has no rules.
+    fs.rmSync(path.join(root, "apps/blog/convex/convex.config.ts"));
+    vi.useFakeTimers({ now: Date.now() + 5_000 });
+    expect(listMessageIds(lintCode(root, "apps/blog/convex/posts.ts", LEAF_DELETE))).toEqual([
+      "discovery-incomplete",
+    ]);
+    fs.writeFileSync(
+      path.join(root, "apps/blog/convex/convex.config.ts"),
+      `import { defineApp } from "convex/server";\nexport default defineApp(;\n`,
+    );
+    vi.setSystemTime(Date.now() + 5_000);
+    expect(listMessageIds(lintCode(root, "apps/blog/convex/posts.ts", LEAF_DELETE))).toEqual([
+      "discovery-incomplete",
+    ]);
+
+    // An app that does install it, with no defineCascade call found, is not known to be safe.
+    fs.rmSync(path.join(root, "apps/shop/convex/cascade.ts"));
+    vi.setSystemTime(Date.now() + 5_000);
+    expect(
+      listMessageIds(lintCode(root, "apps/shop/convex/workspaces.ts", LEAF_DELETE)),
+    ).toEqual(["discovery-incomplete"]);
+  });
+
+  test("files in a local component are not checked against the app's tables, whatever the options", () => {
+    const root = createProject({
+      "package.json": "{}",
+      "convex/convex.config.ts": `
+        import { defineApp } from "convex/server";
+        import cascadeDelete from "@convex-dev/cascade-delete/convex.config";
+        import counters from "./counters/convex.config";
+        const app = defineApp();
+        app.use(cascadeDelete);
+        app.use(counters);
+        export default app;
+      `,
+      "convex/schema.ts": SCHEMA,
+      "convex/cascade.ts": CASCADE,
+      "convex/counters/convex.config.ts": `
+        import { defineComponent } from "convex/server";
+        export default defineComponent("counters");
+      `,
+      "convex/counters/schema.ts": `export default defineSchema({ workspaces: defineTable({ n: v.number() }) });\n`,
+    });
+    for (const options of [
+      { cascadeFile: "convex/cascade.ts" },
+      { schemaFile: "convex/schema.ts" },
+      { schemaFile: "convex/schema.ts", cascadeFile: "convex/cascade.ts" },
+      { tables: ["workspaces"] },
+    ]) {
+      const label = JSON.stringify(options);
+      // "workspaces" in the component is its own table, which nothing protects.
+      expect(lintCode(root, "convex/counters/public.ts", PROTECTED_DELETE, options), label).toEqual([]);
+      // The app's own files are still checked with the same options.
+      expectRuleWorks(root, "convex/workspaces.ts", options);
+    }
+  });
+
+  test("a plain JavaScript project is read too", () => {
+    const root = createProject({
+      "package.json": JSON.stringify({ type: "module" }),
+      "convex/convex.config.js": `
+        import { defineApp } from "convex/server";
+        import cascadeDelete from "@convex-dev/cascade-delete/convex.config";
+        const app = defineApp();
+        app.use(cascadeDelete);
+        export default app;
+      `,
+      "convex/schema.js": SCHEMA,
+      "convex/tables.js": `export const leave = "noAction";\n`,
+      "convex/cascade.js": `
+        import { defineCascade } from "@convex-dev/cascade-delete";
+        import { components } from "./_generated/api.js";
+        import schema from "./schema.js";
+        import { leave } from "./tables.js";
+
+        export const rules = defineCascade(components.cascadeDelete, schema, {
+          users: { workspaceId: "cascade" },
+          reactions: { userId: leave },
+        });
+      `,
+    });
+    expect(
+      discoverProtectedTablesDetailed(path.join(root, "convex/workspaces.js"), { cwd: root }),
+    ).toEqual({ status: "ok", tables: new Set(["workspaces"]), reasons: [] });
+    const untypedDelete = `export async function remove(ctx, id) { await ctx.db.delete("workspaces", id); }\n`;
+    expect(listMessageIds(lintCode(root, "convex/workspaces.js", untypedDelete))).toEqual([
+      "no-direct-delete",
+    ]);
   });
 
   test("a convex.json that points at a missing folder is an error", () => {
@@ -501,6 +631,40 @@ describe("finding the file that calls defineCascade", () => {
     },
   );
 
+  test("a link that points at itself is named, and the tables already found are kept", () => {
+    const root = createProject({
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/rules.ts": CASCADE,
+    });
+    fs.symlinkSync("loop.ts", path.join(root, "convex/loop.ts"));
+    const result = discoverProtectedTablesDetailed(path.join(root, "convex/workspaces.ts"), {
+      cwd: root,
+    });
+    expect(result.status).toBe("incomplete");
+    expect([...result.tables]).toEqual(["workspaces"]);
+    expect(result.reasons).toHaveLength(1);
+    expect(result.reasons[0]).toContain("convex/loop.ts");
+  });
+
+  test("a folder with too many files to search fails closed and says how to point at the rules", () => {
+    const files: Record<string, string> = {
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/zz/cascade.ts": CASCADE.replace("./schema", "../schema"),
+    };
+    for (let i = 0; i < 5001; i++) files[`convex/aa/f${i}.ts`] = "";
+    const root = createProject(files);
+    const messages = lintCode(root, "convex/workspaces.ts", LEAF_DELETE);
+    expect(listMessageIds(messages)).toEqual(["discovery-incomplete"]);
+    expect(messages[0].message).toContain("convex/");
+    expect(messages[0].message).toContain("more than 5000");
+    expect(messages[0].message).toContain("cascadeFile");
+    expect(messages[0].message).toContain("schemaFile");
+    // Pointing at the file skips the search.
+    expectRuleWorks(root, "convex/workspaces.ts", { cascadeFile: "convex/zz/cascade.ts" });
+  });
+
   test("an edit to the rules is picked up after the one-second cache", () => {
     const root = createProject({
       "package.json": "{}",
@@ -555,10 +719,84 @@ describe("finding the file that calls defineCascade", () => {
       );
       expect(discovery.status).toBe("incomplete");
       expect(discovery.reasons.join("\n")).toContain('"typescript" package');
+      expect(discovery.reasons.join("\n")).toContain("install");
+
+      // The rule itself reports the delete it can no longer check.
+      const linter = new Linter({ configType: "flat", cwd: root });
+      const messages = linter.verify(
+        LEAF_DELETE,
+        [
+          {
+            files: [SOURCE_GLOB],
+            languageOptions: { parser: tseslint.parser },
+            plugins: { "@convex-dev/cascade-delete": fresh.default as any },
+            rules: { [RULE]: "error" },
+          },
+        ] as any,
+        path.join(root, "convex/workspaces.ts"),
+      );
+      expect(listMessageIds(messages)).toEqual(["discovery-incomplete"]);
+      expect(messages[0].message).toContain('"typescript" package');
     } finally {
       vi.doUnmock("node:module");
       vi.resetModules();
     }
+  });
+
+  test("a typescript package without a parser API is named as such, and a later install is picked up", async () => {
+    const real = await vi.importActual<typeof import("node:module")>("node:module");
+    let installed: "unusual" | "missing" | "real" = "unusual";
+    vi.resetModules();
+    vi.doMock("node:module", () => ({
+      createRequire: (base: string) => {
+        const actual = real.createRequire(base);
+        const load = (id: string) => {
+          if (id !== "typescript" || installed === "real") return actual(id);
+          if (installed === "missing") throw new Error("Cannot find module 'typescript'");
+          return { version: "7.0.0-native" };
+        };
+        return Object.assign(load, { resolve: (id: string) => actual.resolve(id) });
+      },
+    }));
+    try {
+      const fresh = await import("./index.js");
+      const root = createProject({
+        "package.json": "{}",
+        "convex/schema.ts": SCHEMA,
+        "convex/cascade.ts": CASCADE,
+      });
+      const discover = () =>
+        fresh.discoverProtectedTablesDetailed(path.join(root, "convex/a.ts"), { cwd: root });
+
+      const unusual = discover();
+      expect(unusual.status).toBe("incomplete");
+      expect(unusual.reasons.join("\n")).toContain("createSourceFile");
+      expect(unusual.reasons.join("\n")).toContain("7.0.0-native");
+      expect(unusual.reasons.join("\n")).not.toContain("install it as a devDependency");
+
+      installed = "missing";
+      vi.useFakeTimers({ now: Date.now() + 60_000 });
+      expect(discover().reasons.join("\n")).toContain("could not be found");
+
+      // A failed lookup is not remembered for the life of the process.
+      installed = "real";
+      vi.setSystemTime(Date.now() + 60_000);
+      expect(discover()).toEqual({ status: "ok", tables: new Set(["workspaces"]), reasons: [] });
+    } finally {
+      vi.doUnmock("node:module");
+      vi.resetModules();
+    }
+  });
+
+  test("the linted project's typescript is preferred over the one next to the plugin", () => {
+    const realPath = createRequire(import.meta.url).resolve("typescript");
+    const root = createProject({
+      "package.json": "{}",
+      "node_modules/typescript/package.json": JSON.stringify({ name: "typescript", main: "index.js" }),
+      "node_modules/typescript/index.js": `const real = require(${JSON.stringify(realPath)});\nmodule.exports = Object.assign(Object.create(real), { fromLintedProject: true });\n`,
+    });
+    const loaded = analyze.loadTypeScript(root);
+    expect("compiler" in loaded && (loaded.compiler as any).fromLintedProject).toBe(true);
   });
 
   test("fails closed when no defineCascade call exists, and `tables: []` opts out", () => {
@@ -952,3 +1190,486 @@ describe("reading schema.ts and the rules", () => {
     expect(analysis.reasons.join("\n")).toContain("users.workspaceId");
   });
 });
+
+/** A stand-in for Convex Auth's built `authTables` (`dist/server/implementation/types.js`). */
+const AUTH_TABLES_JS = `
+import { defineTable } from "convex/server";
+import { v } from "convex/values";
+export const authTables = {
+    users: defineTable({
+        name: v.optional(v.string()),
+        email: v.optional(v.string()),
+    }).index("email", ["email"]),
+    authSessions: defineTable({
+        userId: v.id("users"),
+        expirationTime: v.number(),
+    }).index("userId", ["userId"]),
+    authAccounts: defineTable({
+        userId: v.id("users"),
+        provider: v.string(),
+    }).index("userIdAndProvider", ["userId", "provider"]),
+    authRefreshTokens: defineTable({
+        sessionId: v.id("authSessions"),
+        parentRefreshTokenId: v.optional(v.id("authRefreshTokens")),
+    }).index("sessionId", ["sessionId"]),
+    authVerificationCodes: defineTable({
+        accountId: v.id("authAccounts"),
+        code: v.string(),
+    }).index("accountId", ["accountId"]),
+    authVerifiers: defineTable({
+        sessionId: v.optional(v.id("authSessions")),
+    }),
+    authRateLimits: defineTable({
+        identifier: v.string(),
+    }),
+};
+`;
+
+/** The package laid out like its published build: `exports` -> `dist/server/index.js` -> re-exports. */
+function createAuthPackage(
+  packageJson: object,
+  dir = "node_modules/@convex-dev/auth",
+): Record<string, string> {
+  return {
+    [`${dir}/package.json`]: JSON.stringify({ name: "@convex-dev/auth", type: "module", ...packageJson }),
+    [`${dir}/dist/server/index.d.ts`]: `export declare const authTables: Record<string, unknown>;\n`,
+    [`${dir}/dist/server/index.js`]: `export { authTables, convexAuth } from "./implementation/index.js";\n`,
+    [`${dir}/dist/server/implementation/index.js`]: `import { authTables } from "./types.js";\nexport { authTables };\nexport function convexAuth(config) { return config; }\n`,
+    [`${dir}/dist/server/implementation/types.js`]: AUTH_TABLES_JS,
+  };
+}
+
+const AUTH_APP = {
+  "convex/convex.config.ts": `
+    import { defineApp } from "convex/server";
+    import cascadeDelete from "@convex-dev/cascade-delete/convex.config";
+    const app = defineApp();
+    app.use(cascadeDelete);
+    export default app;
+  `,
+  "convex/schema.ts": `
+    import { authTables } from "@convex-dev/auth/server";
+    import { defineSchema, defineTable } from "convex/server";
+    import { v } from "convex/values";
+
+    export default defineSchema({
+      ...authTables,
+      workspaces: defineTable({ ownerId: v.id("users") }).index("by_ownerId", ["ownerId"]),
+      notes: defineTable({ workspaceId: v.id("workspaces") }).index("by_workspaceId", ["workspaceId"]),
+    });
+  `,
+  "convex/cascade.ts": `
+    import { defineCascade } from "@convex-dev/cascade-delete";
+    import { components } from "./_generated/api";
+    import schema from "./schema";
+
+    export const rules = defineCascade(components.cascadeDelete, schema, {
+      authSessions: { userId: "cascade" },
+      authAccounts: { userId: "cascade" },
+      authRefreshTokens: { sessionId: "cascade", parentRefreshTokenId: "noAction" },
+      authVerificationCodes: { accountId: "cascade" },
+      authVerifiers: { sessionId: "setNull" },
+      workspaces: { ownerId: "restrict" },
+      notes: { workspaceId: "cascade" },
+    });
+  `,
+};
+const AUTH_PROTECTED = ["authAccounts", "authSessions", "users", "workspaces"];
+const AUTH_EXPORTS = {
+  exports: {
+    "./server": { types: "./dist/server/index.d.ts", import: "./dist/server/index.js" },
+    "./react": { types: "./dist/react/index.d.ts", import: "./dist/react/index.js" },
+  },
+};
+
+describe("following imports from packages", () => {
+  test("tables spread from Convex Auth's authTables are read through the package's exports", () => {
+    const root = createProject({
+      "package.json": "{}",
+      ...createAuthPackage(AUTH_EXPORTS),
+      ...AUTH_APP,
+    });
+    const result = discoverProtectedTablesDetailed(path.join(root, "convex/notes.ts"), { cwd: root });
+    expect(result.reasons).toEqual([]);
+    expect(result.status).toBe("ok");
+    expect([...result.tables].sort()).toEqual(AUTH_PROTECTED);
+
+    const remove = (table: string) =>
+      `export async function remove(ctx: any, id: any) { await ctx.db.delete("${table}", id); }\n`;
+    expect(lintCode(root, "convex/notes.ts", remove("notes"))).toEqual([]);
+    expect(lintCode(root, "convex/notes.ts", remove("authRefreshTokens"))).toEqual([]);
+    expect(listMessageIds(lintCode(root, "convex/notes.ts", remove("users")))).toEqual([
+      "no-direct-delete",
+    ]);
+    expect(listMessageIds(lintCode(root, "convex/notes.ts", remove("authSessions")))).toEqual([
+      "no-direct-delete",
+    ]);
+  });
+
+  test("other package layouts resolve the way Node resolves them", () => {
+    const layouts: Record<string, Record<string, string>> = {
+      "import and require conditions, nested": createAuthPackage({
+        exports: {
+          "./server": {
+            require: { types: "./dist/server/index.d.cts", default: "./dist/server/index.cjs" },
+            import: { types: "./dist/server/index.d.ts", default: "./dist/server/index.js" },
+          },
+        },
+      }),
+      "only a default condition": createAuthPackage({
+        exports: { "./server": { types: "./dist/server/index.d.ts", default: "./dist/server/index.js" } },
+      }),
+      "a subpath pattern": createAuthPackage({ exports: { "./*": "./dist/*/index.js" } }),
+      "a fallback array": createAuthPackage({
+        exports: { "./server": ["./dist/server/missing.js", "./dist/server/index.js"] },
+      }),
+      "no exports field, so the path is the file": {
+        ...createAuthPackage({}),
+        "node_modules/@convex-dev/auth/server.js": `export * from "./dist/server/index.js";\n`,
+      },
+    };
+    for (const [label, packageFiles] of Object.entries(layouts)) {
+      const root = createProject({ "package.json": "{}", ...packageFiles, ...AUTH_APP });
+      const result = discoverProtectedTablesDetailed(path.join(root, "convex/notes.ts"), { cwd: root });
+      expect(result.reasons, label).toEqual([]);
+      expect([...result.tables].sort(), label).toEqual(AUTH_PROTECTED);
+    }
+  });
+
+  test("a package entry point (main, module, bare exports) and a hoisted node_modules are found", () => {
+    const entry = (packageJson: object) => ({
+      "node_modules/shared-tables/package.json": JSON.stringify({ name: "shared-tables", ...packageJson }),
+      "node_modules/shared-tables/lib/entry.js": `export { authTables } from "./tables.js";\n`,
+      "node_modules/shared-tables/lib/tables.js": AUTH_TABLES_JS,
+    });
+    const app = (prefix: string) =>
+      Object.fromEntries(
+        Object.entries(AUTH_APP).map(([file, text]) => [
+          prefix + file,
+          text.replace("@convex-dev/auth/server", "shared-tables"),
+        ]),
+      );
+    for (const packageJson of [
+      { main: "./lib/entry.js" },
+      { module: "lib/entry.js", main: "lib/missing.cjs" },
+      { exports: "./lib/entry.js" },
+      { exports: { ".": { import: "./lib/entry.js" } } },
+      { exports: { import: "./lib/entry.js", require: "./lib/entry.cjs" } },
+    ]) {
+      const label = JSON.stringify(packageJson);
+      // The app is two folders below the node_modules that holds the package.
+      const root = createProject({
+        "package.json": "{}",
+        "apps/web/package.json": "{}",
+        ...entry(packageJson),
+        ...app("apps/web/"),
+      });
+      const result = discoverProtectedTablesDetailed(path.join(root, "apps/web/convex/notes.ts"), {
+        cwd: root,
+      });
+      expect(result.reasons, label).toEqual([]);
+      expect([...result.tables].sort(), label).toEqual(AUTH_PROTECTED);
+    }
+  });
+
+  test("a namespace import, and a package that node_modules only links to, are followed", () => {
+    const store = createAuthPackage(AUTH_EXPORTS, "store/auth");
+    const root = createProject({
+      "package.json": "{}",
+      ...store,
+      ...AUTH_APP,
+      "convex/schema.ts": AUTH_APP["convex/schema.ts"]
+        .replace(`import { authTables } from`, `import * as auth from`)
+        .replace(`...authTables`, `...auth.authTables`),
+    });
+    fs.mkdirSync(path.join(root, "node_modules/@convex-dev"), { recursive: true });
+    fs.symlinkSync(path.join(root, "store/auth"), path.join(root, "node_modules/@convex-dev/auth"));
+    const result = discoverProtectedTablesDetailed(path.join(root, "convex/notes.ts"), { cwd: root });
+    expect(result.reasons).toEqual([]);
+    expect([...result.tables].sort()).toEqual(AUTH_PROTECTED);
+  });
+
+  test("a package import that cannot be followed is incomplete and names the import", () => {
+    const broken: Record<string, Record<string, string>> = {
+      "the package is not installed": {},
+      "the subpath is not exported": createAuthPackage({
+        exports: { "./react": { import: "./dist/react/index.js" } },
+      }),
+      "the export points at a missing file": createAuthPackage({
+        exports: { "./server": { import: "./dist/server/gone.js" } },
+      }),
+      "the build is CommonJS, which is not read": {
+        ...createAuthPackage({ exports: { "./server": { require: "./dist/server/index.cjs" } } }),
+        "node_modules/@convex-dev/auth/dist/server/index.cjs": `exports.authTables = require("./implementation/types.cjs").authTables;\n`,
+      },
+    };
+    for (const [label, packageFiles] of Object.entries(broken)) {
+      const root = createProject({ "package.json": "{}", ...packageFiles, ...AUTH_APP });
+      const result = discoverProtectedTablesDetailed(path.join(root, "convex/notes.ts"), { cwd: root });
+      expect(result.status, label).toBe("incomplete");
+      expect(result.reasons.join("\n"), label).toContain("authSessions.userId");
+      expect(result.reasons.join("\n"), label).toContain("@convex-dev/auth/server");
+      // What could be read is still reported as protected.
+      expect([...result.tables], label).toContain("workspaces");
+    }
+  });
+});
+
+describe("names are resolved by scope, and only when nothing can have changed them", () => {
+  const leaveAll = `{ users: { workspaceId: "noAction" }, reactions: { userId: "noAction" } }`;
+  const protectWorkspaces = `{ users: { workspaceId: "cascade" }, reactions: { userId: "noAction" } }`;
+
+  test("a parameter or a local name that shadows a top-level const is not read as that const", () => {
+    const shadowed: Record<string, string> = {
+      "a parameter": `
+        const rules = ${leaveAll};
+        export function setup(rules) {
+          return defineCascade(components.cascadeDelete, schema, rules);
+        }`,
+      "a destructured parameter": `
+        const rules = ${leaveAll};
+        export const setup = ({ rules }) => defineCascade(components.cascadeDelete, schema, rules);`,
+      "a local let": `
+        const rules = ${leaveAll};
+        export function setup() {
+          let rules = loadRules();
+          return defineCascade(components.cascadeDelete, schema, rules);
+        }`,
+      "a local const set from a call": `
+        const rules = ${leaveAll};
+        export function setup() {
+          const rules = loadRules();
+          return defineCascade(components.cascadeDelete, schema, rules);
+        }`,
+      "a var hoisted from a nested block": `
+        const rules = ${leaveAll};
+        export function setup(strict) {
+          if (strict) { var rules = loadRules(); }
+          return defineCascade(components.cascadeDelete, schema, rules);
+        }`,
+      "a catch variable": `
+        const rules = ${leaveAll};
+        export function setup() {
+          try { load(); } catch (rules) { return defineCascade(components.cascadeDelete, schema, rules); }
+        }`,
+      "a loop variable": `
+        const rules = ${leaveAll};
+        for (const rules of allRuleSets) defineCascade(components.cascadeDelete, schema, rules);`,
+    };
+    for (const [label, cascadeSource] of Object.entries(shadowed)) {
+      const analysis = analyzeProtectedTables(SCHEMA, cascadeSource);
+      expect(analysis.status, label).toBe("incomplete");
+      expect(analysis.reasons.join("\n"), label).toContain('"rules"');
+    }
+  });
+
+  test("the innermost const wins over an outer one of the same name", () => {
+    const analysis = analyzeProtectedTables(
+      SCHEMA,
+      `
+      const rules = ${leaveAll};
+      const action = "noAction";
+      export function setup() {
+        const rules = ${protectWorkspaces};
+        {
+          const action = "cascade";
+          return defineCascade(components.cascadeDelete, schema, { ...rules, reactions: { userId: action } });
+        }
+      }`,
+    );
+    expect(analysis.reasons).toEqual([]);
+    expect([...analysis.tables].sort()).toEqual(["users", "workspaces"]);
+  });
+
+  test("an object that is written to, or handed to other code, is not read as final", () => {
+    const changed: Record<string, string> = {
+      "a property is assigned": `myRules.users = { workspaceId: "cascade" };`,
+      "a nested property is assigned": `myRules.users.workspaceId = "cascade";`,
+      "a computed property is assigned": `myRules["users"]["workspaceId"] = "cascade";`,
+      "a property is deleted": `delete myRules.users;`,
+      "Object.assign writes to it": `Object.assign(myRules, { users: { workspaceId: "cascade" } });`,
+      "it is passed to a function": `tighten(myRules);`,
+      "a part of it is passed to a function": `tighten(myRules.users);`,
+      "it is changed through an alias": `const alias = myRules;\nalias.users = { workspaceId: "cascade" };`,
+      "it is changed inside a function": `export function tighten() { myRules.users.workspaceId = "cascade"; }`,
+      "it is changed through a copy": `const copy = { ...myRules };\ncopy.users.workspaceId = "cascade";`,
+      "it is changed through a destructured part": `const { users } = myRules;\nusers.workspaceId = "cascade";`,
+      "it is changed in a loop over its values": `for (const table of Object.values(myRules)) table.workspaceId = "cascade";`,
+      "it is changed in a loop over its keys": `for (const table in myRules) myRules[table].workspaceId = "cascade";`,
+      "it is handed to a callback": `Object.values(myRules).forEach((table) => { table.workspaceId = "cascade"; });`,
+      "it is handed to a callback from a list": `[myRules].forEach((rules) => { rules.users = { workspaceId: "cascade" }; });`,
+      "it is stored on something else": `globalThis.rules = myRules;`,
+      "it is defined a property on": `Object.defineProperty(myRules, "users", { value: { workspaceId: "cascade" } });`,
+    };
+    for (const [label, statement] of Object.entries(changed)) {
+      const analysis = analyzeProtectedTables(
+        SCHEMA,
+        `
+        const myRules = ${leaveAll};
+        ${statement}
+        export const rules = defineCascade(components.cascadeDelete, schema, myRules);`,
+      );
+      expect(analysis.status, label).toBe("incomplete");
+      expect(analysis.reasons.join("\n"), label).toContain('"myRules"');
+    }
+
+    // The same for the schema's tables.
+    const schemaSource = `
+      const tables = {
+        workspaces: defineTable({ name: v.string() }),
+        teams: defineTable({ name: v.string() }),
+        users: defineTable({ workspaceId: v.id("teams") }),
+        reactions: defineTable({ userId: v.id("users") }),
+      };
+      tables.users = defineTable({ workspaceId: v.id("workspaces") });
+      export default defineSchema(tables);
+    `;
+    const analysis = analyzeProtectedTables(schemaSource, CASCADE);
+    expect(analysis.status).toBe("incomplete");
+    expect(analysis.reasons.join("\n")).toContain('"tables"');
+  });
+
+  test("an imported object that its own file writes to is not read as final", () => {
+    const root = createProject({
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/ruleSet.ts": `
+        export const myRules = ${leaveAll};
+        myRules.users = { workspaceId: "cascade" };
+      `,
+      "convex/cascade.ts": `
+        import { myRules } from "./ruleSet";
+        export const rules = defineCascade(components.cascadeDelete, schema, myRules);
+      `,
+    });
+    const result = discoverProtectedTablesDetailed(path.join(root, "convex/a.ts"), { cwd: root });
+    expect(result.status).toBe("incomplete");
+    expect(result.reasons.join("\n")).toContain('"myRules"');
+    expect(result.reasons.join("\n")).toContain("convex/ruleSet.ts:3");
+  });
+
+  test("an imported object that the importing file writes to is not read as final", () => {
+    const files = (statement: string) => ({
+      "package.json": "{}",
+      "convex/schema.ts": SCHEMA,
+      "convex/ruleSet.ts": `export const myRules = ${leaveAll};\nexport const action = "noAction";\n`,
+      "convex/cascade.ts": `
+        import { myRules, action } from "./ruleSet";
+        ${statement}
+        export const rules = defineCascade(components.cascadeDelete, schema, {
+          ...myRules,
+          reactions: { userId: action },
+        });
+      `,
+    });
+    const changed = createProject(files(`myRules.users = { workspaceId: "cascade" };`));
+    const result = discoverProtectedTablesDetailed(path.join(changed, "convex/a.ts"), {
+      cwd: changed,
+    });
+    expect(result.status).toBe("incomplete");
+    expect(result.reasons.join("\n")).toContain('"myRules" is written to at convex/cascade.ts:3');
+
+    // Only reading it, and handing a string to other code, changes nothing.
+    const untouched = createProject(files(`console.log(myRules.users); track(action);`));
+    expect(
+      discoverProtectedTablesDetailed(path.join(untouched, "convex/a.ts"), { cwd: untouched }),
+    ).toEqual({ status: "ok", tables: new Set(), reasons: [] });
+  });
+
+  test("everyday ways of sharing fields and rules across a project stay readable", () => {
+    const root = createProject({
+      "package.json": "{}",
+      "convex/schema.ts": `
+        import { defineSchema, defineTable } from "convex/server";
+        import { v } from "convex/values";
+        import { partial, typedV } from "convex-helpers/validators";
+        import { mutation } from "./_generated/server";
+
+        export const userFields = { workspaceId: v.id("workspaces"), name: v.string() };
+        export const userPatch = partial(userFields);
+        export const createUser = mutation({ args: userFields, handler: async () => null });
+        const schema = defineSchema({
+          workspaces: defineTable({ name: v.string() }),
+          users: defineTable(userFields).index("by_workspaceId", ["workspaceId"]),
+          reactions: defineTable({ userId: v.id("users") }),
+        });
+        export const vv = typedV(schema);
+        export default schema;
+      `,
+      "convex/cascade.ts": `
+        import { defineCascade } from "@convex-dev/cascade-delete";
+        import { components } from "./_generated/api";
+        import schema from "./schema";
+
+        const rules = {
+          users: { workspaceId: "cascade" },
+          reactions: { userId: "noAction" },
+        } satisfies Record<string, Record<string, string>>;
+        export type Rules = typeof rules;
+        export const cascade = defineCascade(components.cascadeDelete, schema, rules);
+        export function listRuledTables() {
+          return Object.keys(rules);
+        }
+      `,
+    });
+    expect(
+      discoverProtectedTablesDetailed(path.join(root, "convex/a.ts"), { cwd: root }),
+    ).toEqual({ status: "ok", tables: new Set(["workspaces"]), reasons: [] });
+  });
+
+  test("reading, spreading, freezing and passing to Convex builders leaves an object readable", () => {
+    const schemaSource = `
+      import { defineSchema, defineTable } from "convex/server";
+      import { v as values } from "convex/values";
+      const userRef = values.id("users");
+      const userFields = { workspaceId: values.id("workspaces") };
+      export const vUser = values.object(userFields);
+      const users = defineTable(userFields);
+      const tables = {
+        workspaces: defineTable({ name: values.string() }),
+        users: users.index("by_workspaceId", ["workspaceId"]),
+        reactions: defineTable({ userId: values.optional(userRef) }),
+      };
+      console.log(Object.keys(tables), JSON.stringify(userFields));
+      export const tableNames = Object.keys(tables);
+      export const tableCount = Object.values(tables).length;
+      for (const name of Object.keys(tables)) console.log(name);
+      export default defineSchema(tables);
+    `;
+    const cascadeSource = `
+      const base = Object.freeze(${protectWorkspaces});
+      const myRules = { ...base };
+      export const usersRules = myRules.users;
+      if (myRules.users.workspaceId === "cascade") console.log("strict", myRules);
+      export const rules = defineCascade(components.cascadeDelete, schema, myRules);
+      export const again = defineCascade(components.cascadeDelete, schema, myRules);
+      export default myRules;
+    `;
+    const analysis = analyzeProtectedTables(schemaSource, cascadeSource);
+    expect(analysis).toEqual({ status: "ok", tables: new Set(["workspaces"]), reasons: [] });
+  });
+});
+
+describe("syntax errors", () => {
+  test("a broken file is never read as fine, even if the parser stops listing its errors", () => {
+    const loaded = analyze.loadTypeScript();
+    if (!("compiler" in loaded)) throw new Error(loaded.problem);
+    const broken = `export const rules = defineCascade(components.cascadeDelete, schema, { users: { workspaceId: "noAction" }, `;
+    expect(analyze.parseSourceModule(loaded.compiler, broken, "cascade.ts", null).syntaxError).not.toBeNull();
+
+    // A compiler whose source files do not carry `parseDiagnostics` (an internal field).
+    const withoutDiagnostics: typeof loaded.compiler = Object.create(loaded.compiler, {
+      createSourceFile: {
+        value: (...args: Parameters<typeof loaded.compiler.createSourceFile>) => {
+          const sourceFile = loaded.compiler.createSourceFile(...args);
+          delete (sourceFile as any).parseDiagnostics;
+          return sourceFile;
+        },
+      },
+    });
+    expect(analyze.parseSourceModule(withoutDiagnostics, broken, "cascade.ts", null).syntaxError).not.toBeNull();
+    expect(analyze.parseSourceModule(withoutDiagnostics, CASCADE, "cascade.ts", null).syntaxError).toBeNull();
+    expect(analyze.parseSourceModule(withoutDiagnostics, SCHEMA, "schema.js", null).syntaxError).toBeNull();
+  });
+});
+

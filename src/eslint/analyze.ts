@@ -21,7 +21,24 @@ export type DiscoveryResult = {
   reasons: string[];
 };
 
-/** One parsed source file, and what its top-level names stand for. */
+/** One declaration of a name, in one scope. */
+type Declaration =
+  /** `const name = <initializer>`: the only kind whose value can be read. */
+  | { kind: "const"; name: ts.Identifier; initializer: ts.Expression }
+  /** A parameter, `let`, `var`, function and so on: the value is not known from the source. */
+  | { kind: "opaque"; name: ts.Identifier; what: string };
+
+/** Where every name in a file is declared and used. Built on first use. */
+type ModuleIndex = {
+  /** Name -> the scope node it is declared in -> the declaration. */
+  declarations: Map<string, Map<ts.Node, Declaration>>;
+  /** Name -> every identifier in the file with that text. */
+  identifiers: Map<string, ts.Identifier[]>;
+  /** A const's or import's name -> why its value cannot be trusted, or null when it can. */
+  changes: Map<ts.Identifier, string | null>;
+};
+
+/** One parsed source file, and what its imports and exports stand for. */
 export type SourceModule = {
   compiler: TypeScript;
   /** The name used in messages, such as `convex/schema.ts`. */
@@ -31,10 +48,15 @@ export type SourceModule = {
   sourceFile: ts.SourceFile;
   /** The first syntax error, if the file does not parse. */
   syntaxError: string | null;
-  /** Top-level `const name = <initializer>`. */
-  consts: Map<string, ts.Expression>;
-  /** Local name -> where it was imported from. `imported` is a name, `"default"` or `"*"`. */
-  imports: Map<string, { specifier: string; imported: string }>;
+  index: ModuleIndex | null;
+  /**
+   * Local name -> where it was imported from. `imported` is a name, `"default"`
+   * or `"*"`, and `name` is the identifier that declares the local name.
+   */
+  imports: Map<
+    string,
+    { specifier: string; imported: string; name: ts.Identifier }
+  >;
   /** Exported name -> the expression it stands for in this file. */
   exports: Map<string, ts.Expression>;
   /** Exported name -> `export { imported as name } from specifier`. */
@@ -44,11 +66,14 @@ export type SourceModule = {
   defaultExport: ts.Expression | null;
 };
 
-/** Finds the module a relative import points at, or null when it cannot be read. */
+/**
+ * Finds the module an import points at. `problem` says why it could not be
+ * read, worded to follow `"x" is imported from "y", ...`.
+ */
 export type ModuleLoader = (
   fromFile: string,
   specifier: string,
-) => SourceModule | null;
+) => SourceModule | { problem: string };
 
 type Located<N extends ts.Node = ts.Expression> = {
   node: N;
@@ -60,51 +85,88 @@ type Hops = { left: number };
 /** How many references one lookup may follow before it gives up (guards against cycles). */
 const MAX_HOPS = 200;
 
-export const TYPESCRIPT_MISSING =
-  'the "typescript" package could not be loaded, and it is needed to read schema.ts and the defineCascade(...) rules; install it as a devDependency';
+const TYPESCRIPT_USE =
+  "needed to read schema.ts and the defineCascade(...) rules";
+/** How long a failed lookup is reused, so an install is picked up without a restart. */
+const FAILURE_CACHE_MS = 1000;
 
-const compilers = new Map<string, TypeScript | null>();
+const compilers = new Map<string, TypeScript>();
+const failures = new Map<string, { at: number; problem: string }>();
 
 /**
- * Loads the TypeScript compiler, from next to this package or from the linted
- * project. Returns null when neither has one with a parser API.
+ * Loads the TypeScript compiler, used here as a parser only: the linted
+ * project's own copy first, then the one next to this package. `problem` says
+ * what is wrong when neither has a parser API.
  */
-export function findTypeScript(cwd: string = process.cwd()): TypeScript | null {
-  const cached = compilers.get(cwd);
-  if (cached !== undefined) return cached;
-  let found: TypeScript | null = null;
+export function loadTypeScript(
+  cwd: string = process.cwd(),
+): { compiler: TypeScript } | { problem: string } {
+  const loaded = compilers.get(cwd);
+  if (loaded) return { compiler: loaded };
+  const failed = failures.get(cwd);
+  if (failed && Date.now() - failed.at < FAILURE_CACHE_MS)
+    return { problem: failed.problem };
+
+  let unusable: string | null = null;
   for (const base of [
-    import.meta.url,
     pathToFileURL(path.join(cwd, "package.json")).href,
+    import.meta.url,
   ]) {
+    let candidate: any;
     try {
-      const candidate = createRequire(base)("typescript");
-      if (typeof candidate?.createSourceFile === "function") {
-        found = candidate;
-        break;
-      }
+      candidate = createRequire(base)("typescript");
     } catch {
-      // Not installed here: try the next place.
+      continue; // Not installed here: try the next place.
     }
+    if (typeof candidate?.createSourceFile === "function") {
+      compilers.set(cwd, candidate);
+      failures.delete(cwd);
+      return { compiler: candidate };
+    }
+    unusable ??= String(candidate?.version ?? "unknown");
   }
-  compilers.set(cwd, found);
-  return found;
+  const problem =
+    unusable === null
+      ? `the "typescript" package could not be found from ${cwd} or next to this plugin, and it is ${TYPESCRIPT_USE}; install it as a devDependency`
+      : `the "typescript" package that was found (version ${unusable}) has no createSourceFile(...) parser API, which is ${TYPESCRIPT_USE}; add a typescript release that has it (5.x or 6.x) to the project's devDependencies`;
+  failures.set(cwd, { at: Date.now(), problem });
+  return { problem };
 }
 
+/**
+ * The first syntax error in a parsed file. The parser keeps its errors in an
+ * internal field, so when that is not there the public transpile API is asked
+ * instead, and when neither answers the file counts as broken: a file that
+ * does not parse must never be read as fine.
+ */
 function findSyntaxError(
   compiler: TypeScript,
   sourceFile: ts.SourceFile,
+  text: string,
 ): string | null {
-  const diagnostics: ts.DiagnosticWithLocation[] | undefined = (
-    sourceFile as any
-  ).parseDiagnostics;
-  const first = diagnostics?.[0];
+  let diagnostics: readonly ts.Diagnostic[] | undefined = (sourceFile as any)
+    .parseDiagnostics;
+  if (!Array.isArray(diagnostics)) {
+    try {
+      diagnostics = compiler
+        .transpileModule(text, {
+          fileName: sourceFile.fileName,
+          reportDiagnostics: true,
+        })
+        .diagnostics?.filter((each) => each.file !== undefined);
+    } catch {
+      diagnostics = undefined;
+    }
+    if (!Array.isArray(diagnostics))
+      return "this version of typescript does not say whether the file parsed";
+  }
+  const first = diagnostics[0];
   if (!first) return null;
-  const { line } = sourceFile.getLineAndCharacterOfPosition(first.start);
+  const { line } = sourceFile.getLineAndCharacterOfPosition(first.start ?? 0);
   return `line ${line + 1}: ${compiler.flattenDiagnosticMessageText(first.messageText, " ")}`;
 }
 
-/** Parses `text` and indexes its top-level consts, imports and exports. */
+/** Parses `text` and indexes its imports and exports. */
 export function parseSourceModule(
   compiler: TypeScript,
   text: string,
@@ -115,15 +177,15 @@ export function parseSourceModule(
     filePath ?? label,
     text,
     compiler.ScriptTarget.Latest,
-    false,
+    true, // parent pointers, which scope lookups walk
   );
   const module: SourceModule = {
     compiler,
     label,
     filePath,
     sourceFile,
-    syntaxError: findSyntaxError(compiler, sourceFile),
-    consts: new Map(),
+    syntaxError: findSyntaxError(compiler, sourceFile, text),
+    index: null,
     imports: new Map(),
     exports: new Map(),
     reexports: new Map(),
@@ -140,34 +202,33 @@ export function parseSourceModule(
         module.imports.set(clause.name.text, {
           specifier,
           imported: "default",
+          name: clause.name,
         });
       const bindings = clause?.namedBindings;
       if (bindings && compiler.isNamespaceImport(bindings)) {
-        module.imports.set(bindings.name.text, { specifier, imported: "*" });
+        module.imports.set(bindings.name.text, {
+          specifier,
+          imported: "*",
+          name: bindings.name,
+        });
       } else if (bindings) {
         for (const element of bindings.elements) {
           module.imports.set(element.name.text, {
             specifier,
             imported: (element.propertyName ?? element.name).text,
+            name: element.name,
           });
         }
       }
     } else if (compiler.isVariableStatement(statement)) {
-      // Only `const`: a `let` or `var` can be reassigned, so its initializer proves nothing.
-      if ((statement.declarationList.flags & compiler.NodeFlags.Const) === 0)
-        continue;
       const exported = statement.modifiers?.some(
         (modifier) => modifier.kind === compiler.SyntaxKind.ExportKeyword,
       );
+      if (!exported) continue;
+      // The name, not its initializer: what it holds is decided like any other name.
       for (const declaration of statement.declarationList.declarations) {
-        if (
-          !compiler.isIdentifier(declaration.name) ||
-          !declaration.initializer
-        )
-          continue;
-        module.consts.set(declaration.name.text, declaration.initializer);
-        if (exported)
-          module.exports.set(declaration.name.text, declaration.initializer);
+        if (compiler.isIdentifier(declaration.name))
+          module.exports.set(declaration.name.text, declaration.name);
       }
     } else if (compiler.isExportAssignment(statement)) {
       if (!statement.isExportEquals)
@@ -216,48 +277,555 @@ function isObjectLiteral(
   return value.module.compiler.isObjectLiteralExpression(value.node);
 }
 
+function listBoundNames(
+  compiler: TypeScript,
+  name: ts.BindingName,
+): ts.Identifier[] {
+  if (compiler.isIdentifier(name)) return [name];
+  const names: ts.Identifier[] = [];
+  for (const element of name.elements) {
+    if (compiler.isBindingElement(element))
+      names.push(...listBoundNames(compiler, element.name));
+  }
+  return names;
+}
+
+/** Indexes every declaration and identifier in the file, once. */
+function getIndex(module: SourceModule): ModuleIndex {
+  if (module.index) return module.index;
+  const compiler = module.compiler;
+  const index: ModuleIndex = {
+    declarations: new Map(),
+    identifiers: new Map(),
+    changes: new Map(),
+  };
+  module.index = index;
+
+  const isFunctionScope = (node: ts.Node) =>
+    compiler.isSourceFile(node) ||
+    compiler.isFunctionLike(node) ||
+    compiler.isModuleBlock(node) ||
+    compiler.isClassStaticBlockDeclaration(node);
+  const isBlockScope = (node: ts.Node) =>
+    isFunctionScope(node) ||
+    compiler.isBlock(node) ||
+    compiler.isCaseBlock(node) ||
+    compiler.isCatchClause(node) ||
+    compiler.isForStatement(node) ||
+    compiler.isForInStatement(node) ||
+    compiler.isForOfStatement(node);
+  const findScope = (from: ts.Node, isScope: (node: ts.Node) => boolean) => {
+    let scope = from;
+    while (scope.parent && !isScope(scope)) scope = scope.parent;
+    return scope;
+  };
+  const declare = (scope: ts.Node, declaration: Declaration) => {
+    const name = declaration.name.text;
+    let scopes = index.declarations.get(name);
+    if (!scopes) index.declarations.set(name, (scopes = new Map()));
+    // Declared twice in one scope (`var`, or a function and a var): not a plain const.
+    const earlier = scopes.get(scope);
+    scopes.set(
+      scope,
+      earlier && declaration.kind === "const"
+        ? { kind: "opaque", name: earlier.name, what: "declared twice" }
+        : declaration,
+    );
+  };
+  const declareOpaque = (
+    scope: ts.Node,
+    names: ts.Identifier[],
+    what: string,
+  ) => {
+    for (const name of names) declare(scope, { kind: "opaque", name, what });
+  };
+
+  const declareVariable = (node: ts.VariableDeclaration) => {
+    const names = listBoundNames(compiler, node.name);
+    const list = node.parent;
+    if (compiler.isCatchClause(list)) {
+      declareOpaque(list, names, "a catch variable");
+      return;
+    }
+    if (!compiler.isVariableDeclarationList(list)) return;
+    const blockFlags = list.flags & compiler.NodeFlags.BlockScoped;
+    const scope = findScope(
+      list.parent,
+      blockFlags !== 0 ? isBlockScope : isFunctionScope,
+    );
+    const inLoopHead =
+      compiler.isForInStatement(list.parent) ||
+      compiler.isForOfStatement(list.parent);
+    if (inLoopHead) {
+      declareOpaque(scope, names, "a loop variable");
+    } else if (!compiler.isIdentifier(node.name)) {
+      declareOpaque(scope, names, "destructured from another value");
+    } else if (blockFlags !== compiler.NodeFlags.Const) {
+      // A `let` or `var` can be reassigned, so its initializer proves nothing.
+      declareOpaque(scope, names, "declared with let or var");
+    } else if (!node.initializer) {
+      declareOpaque(scope, names, "declared without a value");
+    } else {
+      declare(scope, {
+        kind: "const",
+        name: node.name,
+        initializer: node.initializer,
+      });
+    }
+  };
+
+  const visit = (node: ts.Node) => {
+    if (compiler.isIdentifier(node)) {
+      const same = index.identifiers.get(node.text);
+      if (same) same.push(node);
+      else index.identifiers.set(node.text, [node]);
+    } else if (compiler.isVariableDeclaration(node)) {
+      declareVariable(node);
+    } else if (compiler.isParameter(node)) {
+      declareOpaque(
+        node.parent,
+        listBoundNames(compiler, node.name),
+        "a parameter",
+      );
+    } else if (
+      (compiler.isFunctionDeclaration(node) ||
+        compiler.isClassDeclaration(node) ||
+        compiler.isEnumDeclaration(node) ||
+        compiler.isModuleDeclaration(node)) &&
+      node.name &&
+      compiler.isIdentifier(node.name)
+    ) {
+      declareOpaque(
+        findScope(node.parent, isBlockScope),
+        [node.name],
+        compiler.isFunctionDeclaration(node)
+          ? "a function"
+          : "a class, enum or namespace",
+      );
+    } else if (
+      (compiler.isFunctionExpression(node) ||
+        compiler.isClassExpression(node)) &&
+      node.name
+    ) {
+      declareOpaque(node, [node.name], "a function or class");
+    }
+    compiler.forEachChild(node, visit);
+  };
+  visit(module.sourceFile);
+  return index;
+}
+
+/** The declaration an identifier refers to: the innermost one in scope, as JavaScript resolves it. */
+function findDeclaration(
+  identifier: ts.Identifier,
+  module: SourceModule,
+): Declaration | null {
+  const scopes = getIndex(module).declarations.get(identifier.text);
+  if (!scopes) return null;
+  for (let node: ts.Node = identifier.parent; node; node = node.parent) {
+    const declaration = scopes.get(node);
+    if (declaration) return declaration;
+  }
+  return null;
+}
+
+/** Imports whose functions only read what they are given. */
+const READ_ONLY_PACKAGES =
+  /^(convex|convex-helpers|@convex-dev\/cascade-delete)(\/|$)/;
+/** `./_generated/server`, where `query`, `mutation` and the like come from. */
+const GENERATED_SERVER = /(^|\/)_generated\/server(\.[cm]?js)?$/;
+const BUILDER_NAMES = new Set(["defineSchema", "defineTable", "defineCascade"]);
+const READ_ONLY_GLOBALS = new Set(["structuredClone", "String", "Boolean"]);
+const OBJECT_READERS = new Set([
+  "getOwnPropertyNames",
+  "getPrototypeOf",
+  "hasOwn",
+  "isFrozen",
+  "isSealed",
+  "keys",
+]);
+/** These hand back a new list or object that holds the same inner objects. */
+const OBJECT_HOLDERS = new Set(["entries", "fromEntries", "values"]);
+/** `Object.freeze(x)` and friends hand back `x` itself. */
+const OBJECT_IDENTITIES = new Set(["freeze", "seal", "preventExtensions"]);
+
+function isReadOnlyImport(module: SourceModule, name: string): boolean {
+  const specifier = module.imports.get(name)?.specifier;
+  return (
+    specifier !== undefined &&
+    (READ_ONLY_PACKAGES.test(specifier) || GENERATED_SERVER.test(specifier))
+  );
+}
+
+/** A name that is neither declared nor imported in the file, such as `Object`. */
+function isGlobalName(identifier: ts.Identifier, module: SourceModule) {
+  return (
+    !module.imports.has(identifier.text) &&
+    findDeclaration(identifier, module) === null
+  );
+}
+
+/** `Object.<method>(...)` on the real `Object`: the method name, else null. */
+function readObjectMethod(
+  call: ts.CallExpression,
+  module: SourceModule,
+): string | null {
+  const compiler = module.compiler;
+  const callee = call.expression;
+  return compiler.isPropertyAccessExpression(callee) &&
+    compiler.isIdentifier(callee.expression) &&
+    callee.expression.text === "Object" &&
+    isGlobalName(callee.expression, module)
+    ? callee.name.text
+    : null;
+}
+
+/**
+ * What a call does with its argument number `position`: only "reads" it,
+ * "returns" that very object, "holds" it in what it returns, "writes" to it,
+ * or "unknown" for any function this reader has no knowledge of.
+ */
+function readCallEffect(
+  call: ts.CallExpression | ts.NewExpression,
+  position: number,
+  module: SourceModule,
+): "reads" | "returns" | "holds" | "writes" | "unknown" {
+  const compiler = module.compiler;
+  if (!compiler.isCallExpression(call)) return "unknown";
+  const callee = call.expression;
+  if (compiler.isIdentifier(callee)) {
+    if (findDeclaration(callee, module)) return "unknown";
+    if (isReadOnlyImport(module, callee.text)) return "reads";
+    if (BUILDER_NAMES.has(readCalleeName(call, module) ?? "")) return "reads";
+    return isGlobalName(callee, module) && READ_ONLY_GLOBALS.has(callee.text)
+      ? "reads"
+      : "unknown";
+  }
+  if (!compiler.isPropertyAccessExpression(callee)) return "unknown";
+  const method = callee.name.text;
+  if (BUILDER_NAMES.has(method)) return "reads";
+  const objectMethod = readObjectMethod(call, module);
+  if (objectMethod !== null) {
+    if (OBJECT_IDENTITIES.has(objectMethod)) return "returns";
+    if (objectMethod === "assign") return position === 0 ? "writes" : "reads";
+    if (OBJECT_HOLDERS.has(objectMethod)) return "holds";
+    return OBJECT_READERS.has(objectMethod) ? "reads" : "unknown";
+  }
+  const owner = callee.expression;
+  if (!compiler.isIdentifier(owner)) return "unknown";
+  if (isReadOnlyImport(module, owner.text)) return "reads";
+  if (!isGlobalName(owner, module)) return "unknown";
+  // `v` with no import is the validator builder in a pasted snippet.
+  if (owner.text === "v" || owner.text === "console" || owner.text === "JSON")
+    return "reads";
+  return owner.text === "Array" && method === "isArray" ? "reads" : "unknown";
+}
+
+type Change = { node: ts.Node; what: string };
+
+/**
+ * Follows one use of a value outward and says whether it can change the value
+ * or hand it to code that might: an assignment through it, a `delete`, or being
+ * passed to a function that is not known to only read. Reading, spreading into
+ * another object and passing to the Convex builders are fine. An alias
+ * (`const copy = value`, `const { users } = value`, a `for...of` variable) is
+ * checked the same way.
+ */
+function findChangeThrough(
+  reference: ts.Node,
+  module: SourceModule,
+  visiting: Set<ts.Identifier>,
+): Change | null {
+  const compiler = module.compiler;
+  const kinds = compiler.SyntaxKind;
+  const findAliasChange = (names: ts.Identifier[]) => {
+    for (const alias of names) {
+      const change = findChange(alias, module, visiting);
+      if (change) return change;
+    }
+    return null;
+  };
+  let top = reference;
+  // True once `top` is a list or object that holds the value, not the value itself.
+  let held = false;
+  for (;;) {
+    const parent = top.parent;
+    if (!parent) return null;
+    if (
+      compiler.isParenthesizedExpression(parent) ||
+      compiler.isAsExpression(parent) ||
+      compiler.isNonNullExpression(parent) ||
+      compiler.isTypeAssertionExpression(parent) ||
+      compiler.isSatisfiesExpression?.(parent) ||
+      compiler.isSpreadElement(parent)
+    ) {
+      top = parent;
+    } else if (compiler.isArrayLiteralExpression(parent)) {
+      top = parent;
+      held = true;
+    } else if (
+      compiler.isPropertyAccessExpression(parent) ||
+      compiler.isElementAccessExpression(parent)
+    ) {
+      if (parent.expression !== top) return null; // used as a key
+      top = parent;
+    } else if (
+      compiler.isCallExpression(parent) ||
+      compiler.isNewExpression(parent)
+    ) {
+      const position = parent.arguments?.indexOf(top as ts.Expression) ?? -1;
+      if (position < 0) {
+        // `value.method(...)` reads the value. A method of a list that holds it
+        // (`[value].forEach(...)`) hands it to the callback.
+        return held ? { node: parent, what: "passed to other code" } : null;
+      }
+      const effect = readCallEffect(parent, position, module);
+      if (effect === "reads") return null;
+      if (effect === "writes" || effect === "unknown") {
+        return {
+          node: parent,
+          what: effect === "writes" ? "written to" : "passed to other code",
+        };
+      }
+      top = parent;
+      held ||= effect === "holds";
+    } else if (compiler.isBinaryExpression(parent)) {
+      const operator = parent.operatorToken.kind;
+      if (operator >= kinds.FirstAssignment && operator <= kinds.LastAssignment)
+        return {
+          node: parent,
+          what: parent.left === top ? "written to" : "stored somewhere else",
+        };
+      if (
+        operator !== kinds.BarBarToken &&
+        operator !== kinds.AmpersandAmpersandToken &&
+        operator !== kinds.QuestionQuestionToken &&
+        operator !== kinds.CommaToken
+      )
+        return null; // compared or computed with
+      top = parent;
+    } else if (compiler.isConditionalExpression(parent)) {
+      if (parent.condition === top) return null;
+      top = parent;
+    } else if (compiler.isDeleteExpression(parent)) {
+      return { node: parent, what: "written to" };
+    } else if (
+      (compiler.isPrefixUnaryExpression(parent) ||
+        compiler.isPostfixUnaryExpression(parent)) &&
+      (parent.operator === kinds.PlusPlusToken ||
+        parent.operator === kinds.MinusMinusToken)
+    ) {
+      return { node: parent, what: "written to" };
+    } else if (compiler.isPropertyAssignment(parent)) {
+      if (parent.initializer !== top) return null;
+      top = parent.parent; // the object it is placed in
+      held = true;
+    } else if (
+      compiler.isShorthandPropertyAssignment(parent) ||
+      compiler.isSpreadAssignment(parent)
+    ) {
+      top = parent.parent;
+      held = true;
+    } else if (
+      compiler.isVariableDeclaration(parent) &&
+      parent.initializer === top
+    ) {
+      return findAliasChange(listBoundNames(compiler, parent.name));
+    } else if (compiler.isForOfStatement(parent) && parent.expression === top) {
+      // `for (const each of Object.values(value))`: the loop variable is an alias.
+      return compiler.isVariableDeclarationList(parent.initializer)
+        ? findAliasChange(
+            parent.initializer.declarations.flatMap((declaration) =>
+              listBoundNames(compiler, declaration.name),
+            ),
+          )
+        : null;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Is this identifier a use of a variable, rather than a property name or the declaration itself? */
+function isValueReference(
+  identifier: ts.Identifier,
+  module: SourceModule,
+): boolean {
+  const compiler = module.compiler;
+  const parent = identifier.parent as ts.Node & {
+    name?: ts.Node;
+    propertyName?: ts.Node;
+  };
+  if (compiler.isShorthandPropertyAssignment(parent)) return true;
+  return parent.name !== identifier && parent.propertyName !== identifier;
+}
+
+/** The first place anywhere in the file where the variable declared at `name` may be changed. */
+function findChange(
+  name: ts.Identifier,
+  module: SourceModule,
+  visiting: Set<ts.Identifier>,
+): Change | null {
+  if (visiting.has(name)) return null;
+  visiting.add(name);
+  for (const reference of getIndex(module).identifiers.get(name.text) ?? []) {
+    // Only uses of this very variable: not a property of the same name, and
+    // not another variable that shadows it.
+    const declared =
+      findDeclaration(reference, module)?.name ??
+      module.imports.get(reference.text)?.name;
+    if (
+      reference === name ||
+      declared !== name ||
+      !isValueReference(reference, module)
+    )
+      continue;
+    const change = findChangeThrough(reference, module, visiting);
+    if (change) return change;
+  }
+  return null;
+}
+
+/** Strings, numbers and the like cannot be changed in place. */
+function isFixedValue(compiler: TypeScript, node: ts.Expression): boolean {
+  const kinds = compiler.SyntaxKind;
+  return (
+    compiler.isStringLiteralLike(node) ||
+    compiler.isNumericLiteral(node) ||
+    compiler.isTemplateExpression(node) ||
+    node.kind === kinds.TrueKeyword ||
+    node.kind === kinds.FalseKeyword ||
+    node.kind === kinds.NullKeyword
+  );
+}
+
+/**
+ * Why the value a const or an import was given is not proof of what it holds,
+ * or null when it is: the object is written to, or reaches code that could
+ * write to it, anywhere in the file. `value` is what the name was given.
+ */
+function findNameChange(
+  name: ts.Identifier,
+  value: ts.Expression,
+  module: SourceModule,
+): string | null {
+  const index = getIndex(module);
+  const known = index.changes.get(name);
+  if (known !== undefined) return known;
+  const change = isFixedValue(module.compiler, value)
+    ? null
+    : findChange(name, module, new Set());
+  const why = change
+    ? `"${name.text}" is ${change.what} at ${describeLocation(change.node, module)}, so it may no longer hold what it was declared with`
+    : null;
+  index.changes.set(name, why);
+  return why;
+}
+
+type Found = Located | { problem: string };
+
+/** Follows `specifier` from `from` to what it exports as `name`. */
 function findExport(
   from: SourceModule,
   specifier: string,
   name: string,
   context: Context,
   hops: Hops,
-): Located | null {
-  if (hops.left-- <= 0 || !context.loader || !from.filePath) return null;
+): Found {
+  if (hops.left-- <= 0)
+    return { problem: "which took too many steps to follow" };
+  if (!context.loader || !from.filePath)
+    return { problem: "and imports are only followed for files on disk" };
   const target = context.loader(from.filePath, specifier);
-  if (!target) return null;
+  if ("problem" in target) return target;
+  if (target.syntaxError) {
+    return {
+      problem: `which has a syntax error (${target.label}, ${target.syntaxError})`,
+    };
+  }
   const local =
     (name === "default" ? target.defaultExport : null) ??
     target.exports.get(name);
   if (local) return { node: local, module: target };
   const reexport = target.reexports.get(name);
-  if (reexport)
-    return findExport(
+  if (reexport) {
+    const found = findExport(
       target,
       reexport.specifier,
       reexport.imported,
       context,
       hops,
     );
+    return "problem" in found
+      ? {
+          problem: `which re-exports it from "${reexport.specifier}" (${target.label}), ${found.problem}`,
+        }
+      : found;
+  }
   for (const star of target.starReexports) {
     const found = findExport(target, star, name, context, hops);
-    if (found) return found;
+    if (!("problem" in found)) return found;
   }
-  return null;
+  return {
+    problem: `where no ${name === "default" ? "default export" : `"${name}" export`} could be read (${target.label})`,
+  };
 }
 
-/** What `name` stands for at the top level of `module`: a const's initializer or an import. */
+type Binding =
+  | { kind: "value"; value: Located }
+  /** The name is known, and what it holds is not: `why` says so. */
+  | { kind: "blocked"; why: string }
+  /** Not declared or imported here, such as a global. */
+  | { kind: "unknown" };
+
+/**
+ * What an identifier stands for where it is used: the initializer of the
+ * innermost `const` in scope, or an import. Anything else in scope (a
+ * parameter, a `let`), and a const whose object is changed somewhere, blocks.
+ */
 function findBinding(
-  module: SourceModule,
-  name: string,
+  identifier: Located<ts.Identifier>,
   context: Context,
   hops: Hops,
-): Located | null {
-  const initializer = module.consts.get(name);
-  if (initializer) return { node: initializer, module };
-  const binding = module.imports.get(name);
-  if (!binding || binding.imported === "*") return null;
-  return findExport(module, binding.specifier, binding.imported, context, hops);
+): Binding {
+  const { node, module } = identifier;
+  const declaration = findDeclaration(node, module);
+  if (declaration?.kind === "opaque") {
+    return {
+      kind: "blocked",
+      why: `"${node.text}" is ${declaration.what} (${describeLocation(declaration.name, module)}), so its value is not known`,
+    };
+  }
+  if (declaration) {
+    const why = findNameChange(
+      declaration.name,
+      declaration.initializer,
+      module,
+    );
+    return why
+      ? { kind: "blocked", why }
+      : { kind: "value", value: { node: declaration.initializer, module } };
+  }
+  const imported = module.imports.get(node.text);
+  // A namespace import only means something with a member name: see findMember.
+  if (!imported || imported.imported === "*") return { kind: "unknown" };
+  const found = findExport(
+    module,
+    imported.specifier,
+    imported.imported,
+    context,
+    hops,
+  );
+  if ("problem" in found) {
+    return {
+      kind: "blocked",
+      why: `"${node.text}" is imported from "${imported.specifier}", ${found.problem}`,
+    };
+  }
+  // The importing file can write to the object too.
+  const settled = resolveExpression(found, context, hops);
+  const why = findNameChange(imported.name, settled.node, module);
+  return why ? { kind: "blocked", why } : { kind: "value", value: found };
 }
 
 /** What `object.name` stands for, when `object` is a namespace import or an object literal. */
@@ -268,10 +836,20 @@ function findMember(
   hops: Hops,
 ): Located | null {
   const compiler = object.module.compiler;
-  if (compiler.isIdentifier(object.node)) {
+  if (
+    compiler.isIdentifier(object.node) &&
+    findDeclaration(object.node, object.module) === null
+  ) {
     const binding = object.module.imports.get(object.node.text);
     if (binding?.imported === "*") {
-      return findExport(object.module, binding.specifier, name, context, hops);
+      const found = findExport(
+        object.module,
+        binding.specifier,
+        name,
+        context,
+        hops,
+      );
+      return "problem" in found ? null : found;
     }
   }
   const target = resolveExpression(object, context, hops);
@@ -281,9 +859,9 @@ function findMember(
 
 /**
  * Follows an expression to the value it stands for: through parentheses and
- * type-only wrappers (`as`, `satisfies`, `!`, `<T>x`), `const` names, relative
- * imports, and members of object literals. Stops at the first thing it cannot
- * follow and returns that.
+ * type-only wrappers (`as`, `satisfies`, `!`, `<T>x`), `Object.freeze(...)`,
+ * `const` names, imports, and members of object literals. Stops at the first
+ * thing it cannot follow and returns that.
  */
 function resolveExpression(
   value: Located,
@@ -303,9 +881,19 @@ function resolveExpression(
       node = (node as ts.ParenthesizedExpression).expression;
       continue;
     }
+    if (
+      compiler.isCallExpression(node) &&
+      node.arguments.length === 1 &&
+      !compiler.isSpreadElement(node.arguments[0]) &&
+      OBJECT_IDENTITIES.has(readObjectMethod(node, module) ?? "")
+    ) {
+      node = node.arguments[0];
+      continue;
+    }
     let next: Located | null = null;
     if (compiler.isIdentifier(node)) {
-      next = findBinding(module, node.text, context, hops);
+      const binding = findBinding({ node, module }, context, hops);
+      if (binding.kind === "value") next = binding.value;
     } else if (compiler.isPropertyAccessExpression(node)) {
       next = findMember(
         { node: node.expression, module },
@@ -333,6 +921,46 @@ function resolveExpression(
   return { node, module };
 }
 
+/**
+ * Why `resolveExpression` stopped at `stuck`, when a name is the cause: it is
+ * a parameter, an import that could not be read, an object that is changed.
+ * Comes back as text to add to a reason (`: "x" is a parameter ...`), or "".
+ */
+function describeBlocker(stuck: Located, context: Context, depth = 0): string {
+  let { node } = stuck;
+  const { module } = stuck;
+  const compiler = module.compiler;
+  // Down to the name the expression starts from: `x` in `x.users`, `x["a"]`, `x.index(...)`.
+  for (;;) {
+    if (
+      compiler.isParenthesizedExpression(node) ||
+      compiler.isAsExpression(node) ||
+      compiler.isNonNullExpression(node) ||
+      compiler.isPropertyAccessExpression(node) ||
+      compiler.isElementAccessExpression(node) ||
+      compiler.isSpreadElement(node)
+    ) {
+      node = node.expression;
+    } else if (
+      compiler.isCallExpression(node) &&
+      compiler.isPropertyAccessExpression(node.expression)
+    ) {
+      node = node.expression.expression;
+    } else {
+      break;
+    }
+  }
+  if (!compiler.isIdentifier(node)) return "";
+  const binding = findBinding({ node, module }, context, { left: MAX_HOPS });
+  if (binding.kind === "blocked") return `: ${binding.why}`;
+  if (binding.kind !== "value" || depth >= 5) return "";
+  return describeBlocker(
+    resolveExpression(binding.value, context),
+    context,
+    depth + 1,
+  );
+}
+
 /** The string an expression stands for, or null when it is not a plain string. */
 function readString(
   value: Located,
@@ -352,9 +980,11 @@ type ObjectShape = {
   certain: Map<string, Located | null>;
   /** Keys written before a hole, which that hole may replace. */
   shadowed: Map<string, Located | null>;
-  /** Source text of spreads and computed keys that could not be read. */
-  holes: string[];
+  /** Spreads and computed keys that could not be read. */
+  holes: Hole[];
 };
+/** `text` is the source of the unread part, `why` what stopped the reader (or ""). */
+type Hole = { text: string; why: string };
 
 /**
  * Reads an object literal's keys in order, following spreads of readable
@@ -377,7 +1007,7 @@ function readObject(
     shape.shadowed.delete(key);
     shape.certain.set(key, value);
   };
-  const addHoles = (holes: string[]) => {
+  const addHoles = (holes: Hole[]) => {
     for (const [key, value] of shape.certain) shape.shadowed.set(key, value);
     shape.certain.clear();
     shape.holes.push(...holes);
@@ -391,7 +1021,12 @@ function readObject(
         hops,
       );
       if (!isObjectLiteral(spread)) {
-        addHoles([describeNode(property, module)]);
+        addHoles([
+          {
+            text: describeNode(property, module),
+            why: describeBlocker(spread, context),
+          },
+        ]);
         continue;
       }
       const inner = readObject(spread, context, hops);
@@ -414,7 +1049,17 @@ function readObject(
           ? readString({ node: name.expression, module }, context, hops)
           : null;
     if (key === null) {
-      addHoles([describeNode(name, module)]);
+      addHoles([
+        {
+          text: describeNode(name, module),
+          why: compiler.isComputedPropertyName(name)
+            ? describeBlocker(
+                resolveExpression({ node: name.expression, module }, context),
+                context,
+              )
+            : "",
+        },
+      ]);
     } else if (compiler.isPropertyAssignment(property)) {
       setKey(key, { node: property.initializer, module });
     } else if (compiler.isShorthandPropertyAssignment(property)) {
@@ -428,7 +1073,7 @@ function readObject(
 
 type Lookup =
   | { kind: "found"; value: Located | null }
-  | { kind: "uncertain"; hole: string }
+  | { kind: "uncertain"; hole: Hole }
   | { kind: "missing" };
 
 function lookUpKey(shape: ObjectShape, key: string): Lookup {
@@ -459,10 +1104,7 @@ function readCalleeName(
 }
 
 /** Every call to `name` in the file's code (never one in a comment or a string). */
-export function listCalls(
-  module: SourceModule,
-  name: string,
-): ts.CallExpression[] {
+function listCalls(module: SourceModule, name: string): ts.CallExpression[] {
   const compiler = module.compiler;
   const calls: ts.CallExpression[] = [];
   const visit = (node: ts.Node) => {
@@ -537,7 +1179,7 @@ function readSchema(module: SourceModule, context: Context): SchemaModel {
     context,
   );
   if (!isObjectLiteral(tables)) {
-    schema.problem = `could not resolve schema tables expression "${describeNode(tablesArgument, call.module)}" in ${label}`;
+    schema.problem = `could not resolve schema tables expression "${describeNode(tablesArgument, call.module)}" in ${label}${describeBlocker(tables, context)}`;
     return schema;
   }
   schema.tables = readObject(tables, context);
@@ -571,7 +1213,7 @@ function readTableFields(
     );
   }
   if (!definition)
-    return `could not resolve table definition for "${name}" in ${label}`;
+    return `could not resolve table definition for "${name}" in ${label}${describeBlocker(current, context)}`;
 
   const { module } = definition;
   const compiler = module.compiler;
@@ -594,7 +1236,7 @@ function readTableFields(
     );
   }
   if (!isObjectLiteral(fields))
-    return `could not statically parse fields of table "${name}" in ${label}`;
+    return `could not statically parse fields of table "${name}" in ${label}${describeBlocker(fields, context)}`;
   return readObject(fields, context, hops);
 }
 
@@ -639,7 +1281,7 @@ function collectIdTables(
     !compiler.isPropertyAccessExpression(node.expression) ||
     !compiler.isIdentifier(node.expression.expression)
   ) {
-    found.unknown ??= describeNode(node, module);
+    found.unknown ??= `"${describeNode(node, module)}"${describeBlocker(resolved, context)}`;
     return;
   }
   const kind = node.expression.name.text;
@@ -656,19 +1298,21 @@ function collectIdTables(
     kind !== "union"
   ) {
     // Not a validator this reader knows, such as a helper that builds one.
-    found.unknown ??= describeNode(node, module);
+    found.unknown ??= `"${describeNode(node, module)}"`;
     return;
   }
   if (
     members.length === 0 ||
     members.some((member) => compiler.isSpreadElement(member))
   ) {
-    found.unknown ??= describeNode(node, module);
+    found.unknown ??= `"${describeNode(node, module)}"`;
     return;
   }
   if (kind === "id") {
-    const table = readString({ node: members[0], module }, context, hops);
-    if (table === null) found.unknown ??= describeNode(node, module);
+    const name = resolveExpression({ node: members[0], module }, context, hops);
+    const table = readString(name, context, hops);
+    if (table === null)
+      found.unknown ??= `"${describeNode(node, module)}"${describeBlocker(name, context)}`;
     else found.tables.add(table);
     return;
   }
@@ -698,7 +1342,7 @@ function findIdTarget(
   if (tableLookup.kind === "uncertain") {
     return {
       kind: "unknown",
-      why: `table "${table}" may be set by "${tableLookup.hole}", which could not be read`,
+      why: `table "${table}" may be set by "${tableLookup.hole.text}", which could not be read${tableLookup.hole.why}`,
     };
   }
   if (!tableLookup.value) {
@@ -725,7 +1369,7 @@ function findIdTarget(
   if (fieldLookup.kind === "uncertain") {
     return {
       kind: "unknown",
-      why: `the field may be set by "${fieldLookup.hole}", which could not be read`,
+      why: `the field may be set by "${fieldLookup.hole.text}", which could not be read${fieldLookup.hole.why}`,
     };
   }
   if (!fieldLookup.value)
@@ -740,7 +1384,7 @@ function findIdTarget(
   if (found.unknown !== null) {
     return {
       kind: "unknown",
-      why: `could not read the validator "${found.unknown}"`,
+      why: `could not read the validator ${found.unknown}`,
     };
   }
   const [target] = found.tables;
@@ -767,14 +1411,22 @@ type RuleSet = {
   reasons: string[];
 };
 
-/** The action of one rule: `"cascade"`, or `{ action: "cascade", ... }`. */
-function readRuleAction(rule: Located, context: Context): string | null {
-  const resolved = resolveExpression(rule, context);
-  if (!isObjectLiteral(resolved)) return readString(resolved, context);
-  const action = lookUpKey(readObject(resolved, context), "action");
-  return action.kind === "found" && action.value
-    ? readString(action.value, context)
-    : null;
+/** The action of one rule: `"cascade"`, or `{ action: "cascade", ... }`. Else why it could not be read. */
+function readRuleAction(
+  rule: Located,
+  context: Context,
+): { action: string } | { why: string } {
+  let resolved = resolveExpression(rule, context);
+  if (isObjectLiteral(resolved)) {
+    const action = lookUpKey(readObject(resolved, context), "action");
+    if (action.kind === "uncertain") return { why: action.hole.why };
+    if (action.kind !== "found" || !action.value) return { why: "" };
+    resolved = resolveExpression(action.value, context);
+  }
+  const action = readString(resolved, context);
+  return action === null
+    ? { why: describeBlocker(resolved, context) }
+    : { action };
 }
 
 /** Reads the rules argument of every `defineCascade(...)` call in a file. */
@@ -803,14 +1455,14 @@ function readRules(module: SourceModule, context: Context): RuleSet {
     const tables = resolveExpression({ node: argument, module }, context);
     if (!isObjectLiteral(tables)) {
       rules.reasons.push(
-        `could not resolve rules argument "${describeNode(argument, module)}" in defineCascade(...) (${where})`,
+        `could not resolve rules argument "${describeNode(argument, module)}" in defineCascade(...) (${where})${describeBlocker(tables, context)}`,
       );
       continue;
     }
     const tableShape = readObject(tables, context);
     for (const hole of tableShape.holes) {
       rules.reasons.push(
-        `could not statically parse rules entry "${hole}" in defineCascade(...) (${where})`,
+        `could not statically parse rules entry "${hole.text}" in defineCascade(...) (${where})${hole.why}`,
       );
     }
     // A shadowed entry is most likely still in force, and counting it can only protect more.
@@ -821,26 +1473,26 @@ function readRules(module: SourceModule, context: Context): RuleSet {
       const fields = value ? resolveExpression(value, context) : null;
       if (!fields || !isObjectLiteral(fields)) {
         rules.reasons.push(
-          `could not resolve rules for table "${table}" in defineCascade(...) (${where})`,
+          `could not resolve rules for table "${table}" in defineCascade(...) (${where})${fields ? describeBlocker(fields, context) : ""}`,
         );
         continue;
       }
       const fieldShape = readObject(fields, context);
       for (const hole of fieldShape.holes) {
         rules.reasons.push(
-          `could not statically parse rule "${hole}" on table "${table}" (${where})`,
+          `could not statically parse rule "${hole.text}" on table "${table}" (${where})${hole.why}`,
         );
       }
       for (const [field, rule] of [
         ...fieldShape.shadowed,
         ...fieldShape.certain,
       ]) {
-        const action = rule ? readRuleAction(rule, context) : null;
-        if (action === null) {
+        const read = rule ? readRuleAction(rule, context) : { why: "" };
+        if ("why" in read) {
           rules.reasons.push(
-            `could not statically determine rule action for "${table}.${field}" (${where})`,
+            `could not statically determine rule action for "${table}.${field}" (${where})${read.why}`,
           );
-        } else if (action !== "noAction") {
+        } else if (read.action !== "noAction") {
           rules.active.push({ table, field });
         }
       }
@@ -892,7 +1544,7 @@ export function analyzeModules(
     if (schema.problem) reasons.add(schema.problem);
     for (const hole of schema.tables?.holes ?? []) {
       reasons.add(
-        `could not statically parse schema entry "${hole}" in ${schema.label}`,
+        `could not statically parse schema entry "${hole.text}" in ${schema.label}${hole.why}`,
       );
     }
   }
@@ -914,13 +1566,14 @@ export function analyzeProtectedTables(
   schemaSource: string,
   cascadeSource: string,
 ): DiscoveryResult {
-  const compiler = findTypeScript();
-  if (!compiler)
+  const loaded = loadTypeScript();
+  if ("problem" in loaded)
     return {
       status: "incomplete",
       tables: new Set(),
-      reasons: [TYPESCRIPT_MISSING],
+      reasons: [loaded.problem],
     };
+  const { compiler } = loaded;
   return analyzeModules(
     parseSourceModule(compiler, schemaSource, "schema.ts", null),
     [parseSourceModule(compiler, cascadeSource, "cascade.ts", null)],
