@@ -18,7 +18,10 @@ export type CascadeProgress = {
    */
   state: State | "loading" | "skipped" | "idle";
   isLoading: boolean;
-  /** You passed `"skip"`: the query is not running, and never will with these args. */
+  /**
+   * You passed `"skip"`, so the query was not asked. (Not the `isSkipped` of
+   * `useCascadeDelete`, which means there was nothing to delete.)
+   */
   isSkipped: boolean;
   isIdle: boolean;
   isRunning: boolean;
@@ -92,32 +95,19 @@ export function deriveCascadeProgress(result: QueryResult<Status | null>): Casca
  * - `"restricted"`: a restrict rule stopped the delete in its first
  *   transaction. Nothing was deleted and there is no job.
  * - `"error"`: the mutation threw something else, so this call deleted
- *   nothing. (Or it did not return `cascade.delete`'s result, which `error`
- *   then says.) A job that failed in the background is `"failed"`, with a
- *   `jobId`.
- * - `"busy"`: this call did nothing, because an earlier `remove` from the same
- *   hook is still in flight. The hook shows that earlier call.
+ *   nothing; or it returned something that is not a delete result, and then
+ *   the delete may have run (`error` says which). A job that failed in the
+ *   background is `"failed"`, with a `jobId`.
  */
 export type CascadeRemoveOutcome =
   | DeleteResult
   | { status: "restricted"; blockedBy: BlockedBy }
-  | { status: "error"; error: string }
-  | { status: "busy" };
+  | { status: "error"; error: string };
 
 type Counts = { deleted: number; nulled: number; byTable: Record<string, number> };
 
-/**
- * Where one `useCascadeDelete` hook stands. A hook follows one delete at a time.
- *
- * - `job`: a background job owns the delete. `start` is what the delete result
- *   said. `seen` is the last status the app's status query returned for it.
- *   `isGone` is true while that query answers `null` (no such job), and for a
- *   job the result named without a `jobId` (`jobId: null`), which can't be
- *   asked about at all.
- */
-export type LocalDeletePhase =
-  | { kind: "idle" }
-  | { kind: "submitting" }
+/** What a settled `remove` call has to show, before the hook says which call it was. */
+type Settled =
   | ({ kind: "inlineDone" } & Counts)
   | { kind: "skipped" }
   | { kind: "restricted"; blockedBy: BlockedBy }
@@ -130,11 +120,41 @@ export type LocalDeletePhase =
       isGone: boolean;
     };
 
+/**
+ * The call a phase is about.
+ * - `call`: the latest `remove` call started. The hook numbers calls 1, 2, 3...
+ * - `args`: what that call was called with.
+ * - `run`: the first of the unbroken run of calls with these same arguments
+ *   that `call` ends. `reset()` and a call with other arguments end a run.
+ */
+type Latest = { call: number; args: unknown; run: number };
+
+/** A delete that did something: finished in the call, or handed to a job. */
+type Success = Extract<Settled, { kind: "inlineDone" | "job" }> & Latest;
+
+/**
+ * Where one `useCascadeDelete` hook stands. It shows the latest call started.
+ *
+ * - `submitting`: that call is in flight. `kept` is the success the hook showed
+ *   before, or one an older call of the same run has come back with since:
+ *   what a `skipped` result must not replace, and the job whose counts a
+ *   result naming the same job must not reset.
+ * - `job`: a background job owns the delete. `start` is what the delete result
+ *   said. `seen` is the last status the app's status query returned for it.
+ *   `isGone` is true while that query answers `null` (no such job), and for a
+ *   job the result named without a `jobId` (`jobId: null`), which can't be
+ *   asked about at all.
+ */
+export type LocalDeletePhase =
+  | { kind: "idle" }
+  | ({ kind: "submitting"; kept: Success | null } & Latest)
+  | (Settled & Latest);
+
 export type LocalDeleteEvent =
-  /** `remove` was called. */
-  | { type: "removeStarted" }
-  /** The delete mutation returned or threw. */
-  | { type: "removeSettled"; outcome: CascadeRemoveOutcome }
+  /** `remove` was called: `call` is its number, one more than the call before it. */
+  | { type: "removeStarted"; call: number; args: unknown }
+  /** The delete mutation of call number `call` returned or threw. */
+  | { type: "removeSettled"; call: number; outcome: CascadeRemoveOutcome }
   /** The status query answered for `jobId`: its status, or `null` for "no such job". */
   | { type: "statusChanged"; jobId: string; status: Status | null }
   /** `reset` was called. */
@@ -173,8 +193,28 @@ export function parseDeleteResult(value: unknown): DeleteResult {
   };
 }
 
-function settle(outcome: CascadeRemoveOutcome): LocalDeletePhase | null {
-  if (outcome.status === "busy") return null;
+/**
+ * True if two `remove` calls were given the same arguments, compared by value:
+ * key order does not matter, and a field set to `undefined` is the same as a
+ * field left out (Convex drops it).
+ */
+export function isSameArgs(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (a instanceof ArrayBuffer || b instanceof ArrayBuffer) {
+    if (!(a instanceof ArrayBuffer && b instanceof ArrayBuffer)) return false;
+    const [x, y] = [new Uint8Array(a), new Uint8Array(b)];
+    return x.length === y.length && x.every((byte, i) => byte === y[i]);
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!(Array.isArray(a) && Array.isArray(b))) return false;
+    return a.length === b.length && a.every((item, i) => isSameArgs(item, b[i]));
+  }
+  const [x, y] = [a as Record<string, unknown>, b as Record<string, unknown>];
+  return [...new Set([...Object.keys(x), ...Object.keys(y)])].every((key) => isSameArgs(x[key], y[key]));
+}
+
+function settle(outcome: CascadeRemoveOutcome): Settled {
   if (outcome.status === "restricted") return { kind: "restricted", blockedBy: outcome.blockedBy };
   if (outcome.status === "error") return { kind: "error", error: outcome.error };
   const counts = { deleted: outcome.deleted, nulled: outcome.nulled, byTable: outcome.byTable };
@@ -191,26 +231,60 @@ function settle(outcome: CascadeRemoveOutcome): LocalDeletePhase | null {
   };
 }
 
+function isSuccess<P extends { kind: string }>(phase: P): phase is Extract<P, { kind: "inlineDone" | "job" }> {
+  return phase.kind === "inlineDone" || phase.kind === "job";
+}
+
+/** True if `result` names the job that `kept` already follows. */
+function isSameJob(kept: Success | null, result: Settled): kept is Extract<Success, { kind: "job" }> {
+  return kept?.kind === "job" && result.kind === "job" && kept.jobId !== null && kept.jobId === result.jobId;
+}
+
 /**
  * Every move a `useCascadeDelete` hook can make, in one place. An event that
  * is not an allowed move returns the same `phase` object.
  *
- * - any but submitting → submitting: `remove` was called.
- * - submitting → inlineDone / skipped / restricted / error / job: the call settled.
+ * - any → submitting: `remove` was called. Every call runs; the hook shows
+ *   the latest one started.
+ * - submitting → inlineDone / skipped / restricted / error / job: the latest
+ *   call settled. Two results do not replace a success the hook already has:
+ *   - `skipped` ("nothing to delete") after a success of the same run of calls
+ *     with the same arguments: this hook deleted it, so the success stays;
+ *   - a result that names the job the hook was already following: that job
+ *     stays as it is, with the counts and blocker seen so far.
+ * - submitting → submitting, skipped → inlineDone / job: an older call of the
+ *   same run came back with a success. It is kept for the rule above (in
+ *   whichever order the calls settle). No other result of an older call is a
+ *   move: it belongs to its caller only.
  * - job → job: the status query answered for that job (`seen` and `isGone` change).
- * - any but submitting → idle: `reset` was called.
- *
- * While submitting, `removeStarted` and `reset` are not moves: one delete is in
- * flight, it cannot be un-sent, and the hook shows it until it settles. That is
- * what keeps the phase equal to what happened: every settled phase is the
- * result of the one call that ran.
+ * - any → idle: `reset` was called. Calls still in flight then settle with no move.
  */
 export function moveLocalDelete(phase: LocalDeletePhase, event: LocalDeleteEvent): LocalDeletePhase {
   switch (event.type) {
-    case "removeStarted":
-      return phase.kind === "submitting" ? phase : { kind: "submitting" };
-    case "removeSettled":
-      return phase.kind === "submitting" ? (settle(event.outcome) ?? phase) : phase;
+    case "removeStarted": {
+      const { call, args } = event;
+      if (phase.kind === "idle") return { kind: "submitting", call, args, run: call, kept: null };
+      if (call <= phase.call) return phase;
+      const kept = phase.kind === "submitting" ? phase.kept : isSuccess(phase) ? phase : null;
+      const run = isSameArgs(phase.args, args) ? phase.run : call;
+      return { kind: "submitting", call, args, run, kept };
+    }
+    case "removeSettled": {
+      if (phase.kind === "idle" || event.call < phase.run || event.call > phase.call) return phase;
+      const latest = { call: phase.call, args: phase.args, run: phase.run };
+      const result = settle(event.outcome);
+      if (event.call === phase.call) {
+        if (phase.kind !== "submitting") return phase;
+        const { kept } = phase;
+        if (isSameJob(kept, result)) return { ...kept, ...latest };
+        if (kept?.run === phase.run && result.kind === "skipped") return { ...kept, ...latest };
+        return { ...result, ...latest };
+      }
+      if (!isSuccess(result)) return phase;
+      if (phase.kind === "skipped") return { ...result, ...latest };
+      if (phase.kind !== "submitting" || isSameJob(phase.kept, result)) return phase;
+      return { ...phase, kept: { ...result, ...latest } };
+    }
     case "statusChanged":
       if (phase.kind !== "job" || phase.jobId !== event.jobId) return phase;
       if (event.status === null) return phase.isGone ? phase : { ...phase, isGone: true };
@@ -218,13 +292,14 @@ export function moveLocalDelete(phase: LocalDeletePhase, event: LocalDeleteEvent
         ? phase
         : { ...phase, seen: event.status, isGone: false };
     case "reset":
-      return phase.kind === "submitting" || phase.kind === "idle" ? phase : { kind: "idle" };
+      return phase.kind === "idle" ? phase : { kind: "idle" };
   }
 }
 
 export type CascadeDeleteState = {
   /**
-   * Exactly where the delete stands.
+   * Exactly where the delete stands. The hook shows the latest `remove` call
+   * started.
    *
    * Without a job (`jobId` is `null`):
    * - `"idle"`: nothing asked yet, or `reset()` was called.
@@ -233,8 +308,9 @@ export type CascadeDeleteState = {
    * - `"skipped"`: there was nothing to delete.
    * - `"restricted"`: a restrict rule stopped the delete in its first
    *   transaction. Nothing was deleted. `blockedBy` names the row in the way.
-   * - `"error"`: the delete mutation threw. `error` is its message. Nothing
-   *   was deleted.
+   * - `"error"`: the delete mutation threw (`error` is its message), and then
+   *   nothing was deleted; or it returned something that is not the result of
+   *   `cascade.delete`, and then the delete may have run and `error` says so.
    *
    * With a background job:
    * - `"running"`, `"blocked"`, `"failed"`, `"canceled"`, `"done"`: the job's
@@ -245,7 +321,8 @@ export type CascadeDeleteState = {
    *   job without a `jobId`. Finished jobs are cleaned up after a week, so it
    *   has most likely finished; the hook does not know how, so it does not say
    *   `"done"`, and it never says `"running"` for a job it can't see. The
-   *   counts are the last ones seen.
+   *   counts are the last ones seen. None of `isActive`, `isDone`, `isFailed`,
+   *   `canRetry` and `canCancel` is true: only `isMissing`.
    *
    * A job seen `"done"` or `"canceled"` stays that way, with its last counts,
    * after its record is cleaned up.
@@ -255,17 +332,38 @@ export type CascadeDeleteState = {
   jobId: string | null;
   /** The status query's latest answer for the job: `undefined` before it answers (or with no job), `null` for "no such job". */
   status: Status | null | undefined;
+  /**
+   * `retry()` has something to do. Show a retry button on this, not on
+   * `isBlocked` / `isFailed`: it is true for `restricted` and `error` (the
+   * delete is sent again) and for a `blocked` / `failed` job when you passed
+   * `api.retry`.
+   */
+  canRetry: boolean;
+  /**
+   * `cancel()` has something to do. Show a cancel button on this: it is true
+   * for a `running`, `blocked` or `failed` job when you passed `api.cancel`,
+   * and false for `restricted` and `error`, where there is no job.
+   */
+  canCancel: boolean;
   /** Work is in progress: `submitting` or `running`. */
   isActive: boolean;
   isSubmitting: boolean;
   isRunning: boolean;
-  /** A restrict rule is in the way: `restricted` (nothing deleted, no job) or a `blocked` job. */
+  /**
+   * A restrict rule is in the way. This covers two states: a `blocked` job,
+   * and `restricted`, where nothing was deleted and there is no job, so
+   * `cancel()` rejects. `isRestricted` and `canCancel` tell them apart.
+   */
   isBlocked: boolean;
   /** `restricted`: the restrict rule stopped the delete before anything was deleted. */
   isRestricted: boolean;
-  /** The delete did not go through: the mutation threw (`error`) or the job `failed`. */
+  /**
+   * The delete did not go through. This covers two states: a `failed` job, and
+   * `error`, where the mutation itself failed and there is no job, so
+   * `cancel()` rejects. `isError` and `canCancel` tell them apart.
+   */
   isFailed: boolean;
-  /** `error`: the delete mutation threw, so there is no job. */
+  /** `error`: the delete mutation threw or returned no delete result, so there is no job to follow. */
   isError: boolean;
   isCanceled: boolean;
   isDone: boolean;
@@ -273,10 +371,6 @@ export type CascadeDeleteState = {
   isSkipped: boolean;
   /** `missing`: a job owns the delete but its record can't be seen. */
   isMissing: boolean;
-  /** `retry()` has something to do: `restricted`, `error`, or a `blocked` / `failed` job. */
-  canRetry: boolean;
-  /** `cancel()` has something to do: a `running`, `blocked` or `failed` job. */
-  canCancel: boolean;
   deleted: number;
   nulled: number;
   /** `deleted`, split by table. */
@@ -292,8 +386,13 @@ export function deriveCascadeDeleteState(phase: LocalDeletePhase): CascadeDelete
   switch (phase.kind) {
     case "idle":
       return describe("idle");
-    case "submitting":
-      return describe("submitting");
+    case "submitting": {
+      // While the same delete is sent again, what it has deleted so far still counts.
+      const { kept } = phase;
+      if (kept?.run !== phase.run) return describe("submitting");
+      const { deleted, nulled, byTable } = deriveCascadeDeleteState(kept);
+      return { ...describe("submitting"), deleted, nulled, byTable };
+    }
     case "inlineDone":
       return {
         ...describe("done"),
@@ -370,7 +469,7 @@ export function deriveCascadeJobsSummary(result: QueryResult<ReadonlyArray<Statu
     /** The query's result: `undefined` while loading or skipped. */
     jobs,
     isLoading: result === undefined,
-    /** You passed `"skip"`: the query is not running. */
+    /** You passed `"skip"`, so the query was not asked. */
     isSkipped: result === "skip",
     running,
     blocked,
