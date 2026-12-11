@@ -62,7 +62,19 @@
  * neither changes the error it is shown nor throws, whatever that is
  * (Decision made for Mike Cann, GitHub mikecann, by his agent, 2026-12-11; he
  * delegated these calls and they are listed in PR #5: schema details are not
- * sent to clients). For every wrapper stack (single guard, double
+ * sent to clients). A copy of the guarded `db` (a spread, `Object.assign`, or
+ * its property descriptors) keeps every property the guard does not override
+ * as the wrapped writer holds it, a non-configurable getter and a setter with
+ * no getter included, and making it does not throw. Where a writer holds a
+ * property the guard does override (`delete`, `normalizeId`, `table`) behind a
+ * non-configurable getter, no `Proxy` may answer for it with another getter,
+ * and the writer's own would hand a copy the unguarded delete: the guard
+ * refuses to wrap such a `db`, and `db.table(name)` refuses such a table
+ * writer, with an error of its own that names the property and the fix
+ * (Decision made for Mike Cann, GitHub mikecann, by his agent, 2026-12-11; he
+ * delegated these calls and they are listed in PR #5: the guarded view
+ * rewrites only the descriptors of the properties it overrides, and fails
+ * closed with a clear error where it cannot). For every wrapper stack (single guard, double
  * guard, outer class-based wrapper, outer `Proxy` wrapper, or sandwiched
  * guard), whether each of its wrappers passes on the whole `ctx` or only
  * `db`, `stepDBFor(ctx).delete(table, id)` runs through every outer wrapper
@@ -147,10 +159,18 @@ type DeleteRoute = "table" | "descriptor" | "spread" | "descriptorCopy" | "table
 
 /**
  * How the underlying writer and its table writers hold their methods: as
- * plain properties (the table writer's on its prototype, like Convex's), or
- * each behind an own getter (`{ get delete() { ... } }`).
+ * plain properties (the table writer's on its prototype, like Convex's),
+ * each behind an own getter (`{ get delete() { ... } }`), or each behind an
+ * own getter that is not configurable (`Object.defineProperty(db, "delete",
+ * { get })`): the writer's and its table writers', or the table writers'
+ * alone. Every underlying writer also has two properties no guard overrides:
+ * `system`, behind a non-configurable getter, and `sink`, a setter with no
+ * getter.
  */
-type WriterShape = "methods" | "accessors";
+type WriterShape = "methods" | "accessors" | "lockedAccessors" | "lockedTableAccessors";
+
+/** A way of copying a whole `db`: a spread, `Object.assign`, or reading all its property descriptors. */
+type CopyHow = "spread" | "assign" | "descriptors";
 
 /** What a caller passed where the table name goes, when it isn't a name. Convex then finds the row by its id alone. */
 type NoTable = "undefined" | "null" | "number";
@@ -164,6 +184,7 @@ type DirectOp =
   | { kind: "deleteNonString"; argCount: 1 | 2 }
   | { kind: "get"; id: string }
   | { kind: "tableGet"; table: string; id: string }
+  | { kind: "copy"; how: CopyHow }
   | { kind: "prop" };
 
 type GuardDirectHistory = {
@@ -276,6 +297,10 @@ const directOpArb: fc.Arbitrary<DirectOp> = fc.oneof(
     id: fc.constantFrom<string>("users:1", "posts:1"),
   }),
   fc.record({
+    kind: fc.constant("copy" as const),
+    how: fc.constantFrom<CopyHow>("spread", "assign", "descriptors"),
+  }),
+  fc.record({
     kind: fc.constant("prop" as const),
   }),
 );
@@ -291,7 +316,12 @@ const guardDirectHistoryArb: fc.Arbitrary<GuardDirectHistory> = fc.record({
     "sandwiched",
   ),
   dbOnly: fc.boolean(),
-  writer: fc.constantFrom<WriterShape>("methods", "accessors"),
+  writer: fc.constantFrom<WriterShape>(
+    "methods",
+    "accessors",
+    "lockedAccessors",
+    "lockedTableAccessors",
+  ),
   hasEmptyRelTable: fc.boolean(),
   ops: fc.array(directOpArb, { minLength: 1, maxLength: 8 }),
 });
@@ -507,18 +537,58 @@ function observeFarSide(err: unknown): FarSide {
  * The same object with each method behind an own getter, the way a writer
  * written as `{ get delete() { ... } }` holds them.
  */
-function holdMethodsBehindGetters(writer: object): any {
+function holdMethodsBehindGetters(writer: object, configurable: boolean): any {
   const out = {};
   for (const [key, own] of Object.entries(Object.getOwnPropertyDescriptors(writer))) {
     Object.defineProperty(
       out,
       key,
-      typeof own.value === "function"
-        ? { get: () => own.value, enumerable: true, configurable: true }
-        : own,
+      typeof own.value === "function" ? { get: () => own.value, enumerable: true, configurable } : own,
     );
   }
   return out;
+}
+
+/**
+ * Adds the two properties no guard overrides, held the ways a careless view
+ * of the writer breaks: `system` behind a non-configurable getter, and `sink`
+ * as a setter with no getter.
+ */
+function addBystanders<T extends object>(writer: T): T {
+  Object.defineProperty(writer, "system", { get: () => "system-tag", enumerable: true });
+  Object.defineProperty(writer, "sink", { set: () => {}, enumerable: true, configurable: true });
+  return writer;
+}
+
+/** What a copy of `db` made `how` shows of the properties no guard overrides. */
+function describeCopy(db: object, how: CopyHow) {
+  if (how === "descriptors") {
+    const own: Record<string, PropertyDescriptor | undefined> = Object.getOwnPropertyDescriptors(db);
+    return {
+      system: own.system?.get?.call(undefined) ?? null,
+      systemConfigurable: own.system?.configurable ?? null,
+      sinkGetter: typeof own.sink?.get,
+      sinkSetter: typeof own.sink?.set,
+    };
+  }
+  const copy: any = how === "spread" ? { ...db } : Object.assign({}, db);
+  return { system: copy.system ?? null, hasSink: Object.hasOwn(copy, "sink") };
+}
+
+/**
+ * The guard's refusal to wrap a writer it can't stand in for, as
+ * `refused-wrap:<property>`: it says it is `cascade.wrapDB`'s, names the
+ * property, the cause and the fix. Null for any other error.
+ */
+function describeRefusal(err: unknown): string | null {
+  const message = String((err as { message?: unknown } | null)?.message ?? err);
+  const named = ["delete", "normalizeId", "table"].find((prop) => message.includes(`"${prop}"`));
+  return named !== undefined &&
+    message.startsWith("cascade.wrapDB can't guard") &&
+    message.includes("non-configurable getter") &&
+    message.includes("configurable: true")
+    ? `refused-wrap:${named}`
+    : null;
 }
 
 function buildHarness(
@@ -562,9 +632,10 @@ function buildHarness(
       deleted.push([String(this.tableName), String(id)]);
     }
   }
-  const shape = <T extends object>(writer: T): T =>
-    wrappers.writer === "accessors" ? holdMethodsBehindGetters(writer) : writer;
-  const rawDb: any = shape({
+  const behindGetters = wrappers.writer !== undefined && wrappers.writer !== "methods";
+  const shape = <T extends object>(writer: T, configurable: boolean): T =>
+    behindGetters ? holdMethodsBehindGetters(writer, configurable) : writer;
+  const rawDb: any = addBystanders(shape({
     tag: "base-db-tag",
     normalizeId: ownNormalizeId,
     async get(id: string) {
@@ -575,14 +646,17 @@ function buildHarness(
     },
     table(name: unknown) {
       const tableWriter = new RawTableWriter(name);
-      return wrappers.writer === "accessors"
-        ? holdMethodsBehindGetters({
-            get: (id: string) => tableWriter.get(id),
-            delete: (id: string) => tableWriter.delete(id),
-          })
+      return behindGetters
+        ? shape(
+            {
+              get: (id: string) => tableWriter.get(id),
+              delete: (id: string) => tableWriter.delete(id),
+            },
+            wrappers.writer === "accessors",
+          )
         : tableWriter;
     },
-  });
+  }, wrappers.writer !== "lockedAccessors"));
 
   async function runTriggerCallback(tctx: any, a: any, b?: any) {
     const attempt = hooks.getNextTriggerAttempt();
@@ -762,12 +836,32 @@ const isTableWriterRoute = (route: "db" | DeleteRoute) =>
   route === "table" || route === "tableDescriptorCopy";
 
 /**
+ * A guard can't stand in for a getter that isn't configurable, so it refuses
+ * to wrap a writer that holds a guarded property behind one, naming the first
+ * such property: `delete`. Every stack puts a guard straight on the writer
+ * but the one whose only guard is over a class-based wrapper, which holds its
+ * methods on its prototype.
+ */
+const refusesToWrapDb = (h: GuardDirectHistory) =>
+  h.writer === "lockedAccessors" && h.topology !== "guardOverTriggers";
+
+/** The same for a table writer, which the guard wraps when `db.table(name)` is called. */
+const refusesToWrapTableWriters = (h: GuardDirectHistory) => h.writer === "lockedTableAccessors";
+
+const refusedWrap = (prop: string): OpOutcome => ({
+  ok: false,
+  isDirect: false,
+  errorMessage: `refused-wrap:${prop}`,
+  deleted: [],
+});
+
+/**
  * Whether a stack has `route`: a table writer has a `delete` of its own to
  * copy only when it holds its methods behind getters.
  */
 function hasRoute(h: GuardDirectHistory, route: DeleteRoute): boolean {
   return (
-    exposesWriterRoutes(h.topology) && (route !== "tableDescriptorCopy" || h.writer === "accessors")
+    exposesWriterRoutes(h.topology) && (route !== "tableDescriptorCopy" || h.writer !== "methods")
   );
 }
 
@@ -810,6 +904,10 @@ function modelDirect(h: GuardDirectHistory): OpOutcome[] {
     h.topology === "guardOverTriggers" ||
     h.topology === "sandwiched";
 
+  // Decision 2026-12-11: no guarded db comes of a writer the guard can't
+  // stand in for, so nothing can be done through one.
+  if (refusesToWrapDb(h)) return h.ops.map(() => refusedWrap("delete"));
+
   const results: OpOutcome[] = [];
   for (const op of h.ops) {
     if (op.kind === "prop") {
@@ -828,6 +926,31 @@ function modelDirect(h: GuardDirectHistory): OpOutcome[] {
       });
       continue;
     }
+    if (op.kind === "copy") {
+      // Decision 2026-12-11: a copy keeps what the guard doesn't override as
+      // the writer holds it. A class-based wrapper's db has neither bystander
+      // of its own.
+      const isWriter = exposesWriterRoutes(h.topology);
+      if (op.how === "descriptors") {
+        results.push({
+          ok: true,
+          deleted: [],
+          val: {
+            system: isWriter ? "system-tag" : null,
+            systemConfigurable: isWriter ? false : null,
+            sinkGetter: "undefined",
+            sinkSetter: isWriter ? "function" : "undefined",
+          },
+        });
+      } else {
+        results.push({
+          ok: true,
+          deleted: [],
+          val: { system: isWriter ? "system-tag" : null, hasSink: isWriter },
+        });
+      }
+      continue;
+    }
     if (op.kind === "deleteNonString") {
       results.push({
         ok: true,
@@ -842,6 +965,10 @@ function modelDirect(h: GuardDirectHistory): OpOutcome[] {
       const viaWriter = op.route !== "db";
       if (op.route !== "db" && !hasRoute(h, op.route)) {
         results.push({ ok: false, isDirect: false, errorMessage: "no-such-route", deleted: [] });
+        continue;
+      }
+      if (isTableWriterRoute(op.route) && refusesToWrapTableWriters(h)) {
+        results.push(refusedWrap("delete"));
         continue;
       }
       const owner = tableOfId(op.id);
@@ -866,6 +993,11 @@ function modelDirect(h: GuardDirectHistory): OpOutcome[] {
       // writer doesn't have is the caller's TypeError, not the guard's.
       if (op.kind === "tableGet" ? !exposesWriterRoutes(h.topology) : !hasRoute(h, op.route)) {
         results.push({ ok: false, isDirect: false, errorMessage: "no-such-route", deleted: [] });
+      } else if (
+        refusesToWrapTableWriters(h) &&
+        (op.kind === "tableGet" || isTableWriterRoute(op.route))
+      ) {
+        results.push(refusedWrap("delete"));
       } else if (op.kind === "tableGet") {
         results.push({ ok: true, deleted: [], val: `table-tag:${op.table}:${op.id}` });
       } else if (isProtectedTable(op.table)) {
@@ -904,11 +1036,11 @@ oracleProperty({
   owns: ["src/client/guard.ts"],
   law: {
     statement:
-      "For every plan, wrapper stack and route to a delete (1-arg or 2-arg ctx.db.delete, ctx.db.table(name).delete(id), or a delete function copied off the writer or its table writer by property descriptor or spread, whether the writer holds its methods as plain properties or behind getters), and whether the call names the row's table or passes something that is not a name (undefined, null) so that the row is found by its id alone, deleting a row of a table with active ON DELETE rules through a guarded db throws DirectDeleteError (its message names the table, lists the rules that protect it and points to cascade.delete, and the instance has them as table and relations) without deleting from the underlying DB; isDirectDeleteError is true for that error in the mutation, after it crosses ctx.runMutation and on the client, where its data is the tag { kind: \"@convex-dev/cascade-delete:directDelete\" } and nothing else, is false for every other value (an app's own ConvexError with other data included), never changes the error it is shown and never throws; leaf tables, empty-relation tables, and non-delete properties/methods of the writer and its table writers pass through unchanged.",
+      "For every plan, wrapper stack and route to a delete (1-arg or 2-arg ctx.db.delete, ctx.db.table(name).delete(id), or a delete function copied off the writer or its table writer by property descriptor or spread, whether the writer holds its methods as plain properties or behind getters), and whether the call names the row's table or passes something that is not a name (undefined, null) so that the row is found by its id alone, deleting a row of a table with active ON DELETE rules through a guarded db throws DirectDeleteError (its message names the table, lists the rules that protect it and points to cascade.delete, and the instance has them as table and relations) without deleting from the underlying DB; isDirectDeleteError is true for that error in the mutation, after it crosses ctx.runMutation and on the client, where its data is the tag { kind: \"@convex-dev/cascade-delete:directDelete\" } and nothing else, is false for every other value (an app's own ConvexError with other data included), never changes the error it is shown and never throws; leaf tables, empty-relation tables, and non-delete properties/methods of the writer and its table writers pass through unchanged; a copy of the guarded db (a spread, Object.assign, or its property descriptors) keeps every property the guard does not override as the wrapped writer holds it (a non-configurable getter and a setter with no getter included) and making it does not throw; and where a writer holds a property the guard overrides (delete, normalizeId, table) behind a non-configurable getter, the guard refuses to wrap it (wrapDBWithGuard for the db, db.table(name) for a table writer) with its own error naming the property, the cause and the fix, so no guarded view exists whose copy could hand out the writer's unguarded getter.",
     authority:
-      "README.md 'Runtime guard (`cascade.wrapDB`)'; DESIGN.md 'Decided while building (2026-11-24)', bullet 'Direct-delete guard, real `Triggers`, ESLint rule & agent instructions'; Decision by Mike Cann (GitHub mikecann), 2026-12-10: every way of deleting a row of a protected table through a guarded db throws DirectDeleteError, including db.table(name).delete(id); Decision by Mike Cann (GitHub mikecann), 2026-12-10: isDirectDeleteError must be true for the guard's error wherever a user can catch it (inside the mutation, after it crosses ctx.runMutation, and on the client); Decision made for Mike Cann (GitHub mikecann) by his agent, 2026-12-11; he delegated these calls and they are listed in PR #5: schema details are not sent to clients, so the ConvexError data is only an opaque namespaced tag, the table, its rules and the fix stay in the message and on the DirectDeleteError instance in the function that made it, and isDirectDeleteError checks the exact tag, never changes the error and never throws",
+      "README.md 'Runtime guard (`cascade.wrapDB`)'; DESIGN.md 'Decided while building (2026-11-24)', bullet 'Direct-delete guard, real `Triggers`, ESLint rule & agent instructions'; Decision by Mike Cann (GitHub mikecann), 2026-12-10: every way of deleting a row of a protected table through a guarded db throws DirectDeleteError, including db.table(name).delete(id); Decision by Mike Cann (GitHub mikecann), 2026-12-10: isDirectDeleteError must be true for the guard's error wherever a user can catch it (inside the mutation, after it crosses ctx.runMutation, and on the client); Decision made for Mike Cann (GitHub mikecann) by his agent, 2026-12-11; he delegated these calls and they are listed in PR #5: schema details are not sent to clients, so the ConvexError data is only an opaque namespaced tag, the table, its rules and the fix stay in the message and on the DirectDeleteError instance in the function that made it, and isDirectDeleteError checks the exact tag, never changes the error and never throws; Decision made for Mike Cann (GitHub mikecann) by his agent, 2026-12-11; he delegated these calls and they are listed in PR #5: the guarded view rewrites only the descriptors of the properties it overrides and hands every other accessor back untouched, and for an overridden property behind a non-configurable getter, where a Proxy may not answer with another getter and the writer's own would let a delete through unguarded, it fails closed with a clear error of its own, at the wrap (an error thrown from the descriptor itself would also break every read of db.delete through a Proxy stacked on the guard, which reads that descriptor each time)",
     limits:
-      "Requires ctx.db to be wrapped via wrapDBWithGuard. A method taken from the wrapped writer's prototype (Object.getPrototypeOf(db).delete.call(db, ...)) is not covered. The function boundary is convex/values' serialization of ConvexError data, not a running backend or client: that a production deployment sends a client the data and a redacted message is the platform's doing, not checked here. Past a function boundary the error has no table or relations: they are on the DirectDeleteError instance only. A string table name that does not match the id's table is left to Convex, which rejects it. The guard is a safety net against mistakes, not a security boundary: code that reaches for the guards list on ctx or the listening slot can authorize its own delete.",
+      "Requires ctx.db to be wrapped via wrapDBWithGuard. A writer that holds delete, normalizeId or table as a non-configurable, non-writable data property (a frozen db) is refused the same way, which src/client/guard.test.ts pins, not this oracle. The step's own view of ctx.db is not a guard and refuses nothing. A method taken from the wrapped writer's prototype (Object.getPrototypeOf(db).delete.call(db, ...)) is not covered. The function boundary is convex/values' serialization of ConvexError data, not a running backend or client: that a production deployment sends a client the data and a redacted message is the platform's doing, not checked here. Past a function boundary the error has no table or relations: they are on the DirectDeleteError instance only. A string table name that does not match the id's table is left to Convex, which rejects it. The guard is a safety net against mistakes, not a security boundary: code that reaches for the guards list on ctx or the listening slot can authorize its own delete.",
   },
   histories: {
     arbitrary: guardDirectHistoryArb,
@@ -918,6 +1050,9 @@ oracleProperty({
       "blocked-table-writer",
       "blocked-copied-delete",
       "blocked-copy-of-a-getter",
+      "copy-keeps-bystanders",
+      "wrap-refused-for-locked-getter",
+      "table-writer-refused-for-locked-getter",
       "blocked-no-table-named",
       "allowed-leaf",
       "allowed-leaf-table-writer",
@@ -1172,6 +1307,209 @@ oracleProperty({
           ],
         }),
       },
+      {
+        // The reported regression: a spread, Object.assign or descriptor copy of
+        // a guarded db threw a Proxy TypeError for a non-configurable getter the
+        // guard has nothing to do with, and a setter-only property gained a getter.
+        name: "a-copy-of-a-guarded-db-keeps-what-the-guard-does-not-override",
+        enters: ["copy-keeps-bystanders", "blocked-copied-delete", "allowed-leaf"],
+        build: (): GuardDirectHistory => ({
+          topology: "guardOnly",
+          dbOnly: false,
+          writer: "methods",
+          hasEmptyRelTable: false,
+          ops: [
+            { kind: "copy", how: "spread" },
+            { kind: "copy", how: "assign" },
+            { kind: "copy", how: "descriptors" },
+            { kind: "routeDelete", route: "spread", table: "users", id: "users:1" },
+            { kind: "routeDelete", route: "descriptorCopy", table: "teams", id: "teams:1" },
+            { kind: "routeDelete", route: "descriptorCopy", table: "posts", id: "posts:1" },
+            { kind: "prop" },
+          ],
+        }),
+      },
+      {
+        // The same under two guards, with the methods behind configurable getters:
+        // those are still replaced, the bystanders still left alone.
+        name: "copies-keep-what-the-guard-does-not-override-when-methods-are-behind-getters",
+        enters: ["copy-keeps-bystanders", "blocked-copy-of-a-getter"],
+        build: (): GuardDirectHistory => ({
+          topology: "twoDifferentPlans",
+          dbOnly: true,
+          writer: "accessors",
+          hasEmptyRelTable: false,
+          ops: [
+            { kind: "copy", how: "descriptors" },
+            { kind: "copy", how: "spread" },
+            { kind: "copy", how: "assign" },
+            { kind: "routeDelete", route: "descriptorCopy", table: "users", id: "users:1" },
+            { kind: "routeDelete", route: "tableDescriptorCopy", table: "teams", id: "teams:1" },
+          ],
+        }),
+      },
+      {
+        name: "copies-through-an-outer-proxy-keep-what-the-guard-does-not-override",
+        enters: ["copy-keeps-bystanders", "allowed-leaf"],
+        build: (): GuardDirectHistory => ({
+          topology: "proxyOuter",
+          dbOnly: false,
+          writer: "accessors",
+          hasEmptyRelTable: false,
+          ops: [
+            { kind: "copy", how: "assign" },
+            { kind: "copy", how: "descriptors" },
+            { kind: "routeDelete", route: "spread", table: "posts", id: "posts:1" },
+          ],
+        }),
+      },
+      {
+        // A writer that holds its methods behind non-configurable getters: the
+        // guard can't answer for them with getters of its own, and the writer's
+        // would hand a copy the unguarded delete. So no guarded db comes of it:
+        // the wrap is refused, with the guard's own error.
+        name: "a-writer-whose-guarded-getters-cannot-be-replaced-is-refused-by-name",
+        enters: ["wrap-refused-for-locked-getter"],
+        build: (): GuardDirectHistory => ({
+          topology: "guardOnly",
+          dbOnly: false,
+          writer: "lockedAccessors",
+          hasEmptyRelTable: false,
+          ops: [
+            { kind: "copy", how: "spread" },
+            { kind: "copy", how: "descriptors" },
+            { kind: "routeDelete", route: "descriptor", table: "users", id: "users:1" },
+            { kind: "delete2", table: "users", id: "users:1" },
+            { kind: "delete2", table: "posts", id: "posts:1" },
+            { kind: "routeDelete", route: "table", table: "teams", id: "teams:1" },
+            { kind: "get", id: "users:1" },
+            { kind: "prop" },
+          ],
+        }),
+      },
+      {
+        name: "writers-that-cannot-be-guarded-are-refused-under-two-guards-and-in-a-sandwich",
+        enters: ["wrap-refused-for-locked-getter"],
+        build: (): GuardDirectHistory => ({
+          topology: "sandwiched",
+          dbOnly: true,
+          writer: "lockedAccessors",
+          hasEmptyRelTable: false,
+          ops: [
+            { kind: "copy", how: "assign" },
+            { kind: "delete1", id: "users:1" },
+            { kind: "tableGet", table: "users", id: "users:1" },
+          ],
+        }),
+      },
+      {
+        name: "writers-that-cannot-be-guarded-are-refused-behind-an-outer-proxy",
+        enters: ["wrap-refused-for-locked-getter"],
+        build: (): GuardDirectHistory => ({
+          topology: "proxyOuter",
+          dbOnly: false,
+          writer: "lockedAccessors",
+          hasEmptyRelTable: false,
+          ops: [
+            { kind: "routeDelete", route: "descriptorCopy", table: "posts", id: "posts:1" },
+            { kind: "delete2", table: "teams", id: "teams:1" },
+          ],
+        }),
+      },
+      {
+        // The same for table writers alone: db.table(name) is where the guard
+        // wraps one, so that is what is refused, and the db itself is guarded as ever.
+        name: "a-table-writer-whose-delete-cannot-be-replaced-is-refused-by-name",
+        enters: ["table-writer-refused-for-locked-getter", "blocked-2arg", "blocked-copied-delete", "copy-keeps-bystanders", "allowed-leaf"],
+        build: (): GuardDirectHistory => ({
+          topology: "guardOnly",
+          dbOnly: false,
+          writer: "lockedTableAccessors",
+          hasEmptyRelTable: false,
+          ops: [
+            { kind: "routeDelete", route: "table", table: "users", id: "users:1" },
+            { kind: "routeDelete", route: "tableDescriptorCopy", table: "posts", id: "posts:1" },
+            { kind: "tableGet", table: "users", id: "users:1" },
+            { kind: "deleteNoTable", route: "table", table: "undefined", id: "users:1" },
+            { kind: "delete2", table: "users", id: "users:1" },
+            { kind: "routeDelete", route: "descriptorCopy", table: "teams", id: "teams:1" },
+            { kind: "copy", how: "spread" },
+            { kind: "routeDelete", route: "spread", table: "posts", id: "posts:1" },
+          ],
+        }),
+      },
+      {
+        name: "table-writers-that-cannot-be-guarded-are-refused-under-two-guards",
+        enters: ["table-writer-refused-for-locked-getter", "blocked-1arg", "copy-keeps-bystanders"],
+        build: (): GuardDirectHistory => ({
+          topology: "twoDifferentPlans",
+          dbOnly: true,
+          writer: "lockedTableAccessors",
+          hasEmptyRelTable: false,
+          ops: [
+            { kind: "routeDelete", route: "table", table: "teams", id: "teams:1" },
+            { kind: "routeDelete", route: "table", table: "posts", id: "posts:1" },
+            { kind: "tableGet", table: "posts", id: "posts:1" },
+            { kind: "delete1", id: "users:1" },
+            { kind: "copy", how: "descriptors" },
+          ],
+        }),
+      },
+      {
+        name: "table-writers-that-cannot-be-guarded-are-refused-behind-an-outer-proxy",
+        enters: ["table-writer-refused-for-locked-getter", "allowed-leaf"],
+        build: (): GuardDirectHistory => ({
+          topology: "proxyOuter",
+          dbOnly: false,
+          writer: "lockedTableAccessors",
+          hasEmptyRelTable: false,
+          ops: [
+            { kind: "routeDelete", route: "tableDescriptorCopy", table: "users", id: "users:1" },
+            { kind: "deleteNoTable", route: "tableDescriptorCopy", table: "null", id: "teams:1" },
+            { kind: "delete2", table: "posts", id: "posts:1" },
+          ],
+        }),
+      },
+      {
+        // Nearby case that must keep passing: a guard over a class-based wrapper
+        // overrides nothing the wrapper holds behind a getter, whatever the writer
+        // beneath it does.
+        name: "a-class-based-wrapper-over-such-a-writer-is-guarded-as-ever",
+        enters: ["blocked-2arg", "allowed-leaf", "non-delete-passthrough"],
+        build: (): GuardDirectHistory => ({
+          topology: "guardOverTriggers",
+          dbOnly: false,
+          writer: "lockedAccessors",
+          hasEmptyRelTable: false,
+          ops: [
+            { kind: "delete2", table: "users", id: "users:1" },
+            { kind: "delete1", id: "teams:1" },
+            { kind: "delete2", table: "posts", id: "posts:1" },
+            { kind: "get", id: "users:1" },
+            { kind: "copy", how: "spread" },
+            { kind: "routeDelete", route: "table", table: "users", id: "users:1" },
+            { kind: "prop" },
+          ],
+        }),
+      },
+      {
+        // Nearby case that must keep passing: a class-based wrapper's db has no
+        // such properties of its own, guarded or not.
+        name: "copies-of-a-class-based-wrapper-are-left-as-they-are",
+        enters: ["non-delete-passthrough"],
+        build: (): GuardDirectHistory => ({
+          topology: "sandwiched",
+          dbOnly: false,
+          writer: "methods",
+          hasEmptyRelTable: false,
+          ops: [
+            { kind: "copy", how: "spread" },
+            { kind: "copy", how: "assign" },
+            { kind: "copy", how: "descriptors" },
+            { kind: "prop" },
+          ],
+        }),
+      },
     ],
   },
   model: modelDirect,
@@ -1181,6 +1519,7 @@ oracleProperty({
     let ctx: any;
     let deleted: Array<[string | null, string]> = [];
     let tableWriterDeletes = { count: 0 };
+    let refusedOps: OpOutcome[] | null = null;
     try {
       const built = buildHarness(
         h.topology,
@@ -1199,8 +1538,16 @@ oracleProperty({
       deleted = built.deleted;
       tableWriterDeletes = built.tableWriterDeletes;
     } catch (err) {
-      observe("direct", { crash: String(err) });
-      return;
+      const refusal = describeRefusal(err);
+      if (refusal === null) {
+        observe("direct", { crash: String(err) });
+        return;
+      }
+      // No guarded db came of the wrap, so there is nothing to do an op on.
+      observe("reach", "wrap-refused-for-locked-getter");
+      refusedOps = h.ops.map(
+        (): OpOutcome => ({ ok: false, isDirect: false, errorMessage: refusal, deleted: [] }),
+      );
     }
     const describeBlocked = (err: any) => ({
       ok: false as const,
@@ -1221,8 +1568,8 @@ oracleProperty({
       farSide: observeFarSide(err),
     });
 
-    const outcomes: OpOutcome[] = [];
-    for (const op of h.ops) {
+    const outcomes: OpOutcome[] = refusedOps ?? [];
+    for (const op of refusedOps === null ? h.ops : []) {
       const prevLen = deleted.length;
       const prevOuter = outerFired;
       if (op.kind === "prop") {
@@ -1244,6 +1591,16 @@ oracleProperty({
         observe("reach", "non-delete-passthrough");
         continue;
       }
+      if (op.kind === "copy") {
+        try {
+          const val = describeCopy(ctx.db, op.how);
+          if (val.system === "system-tag") observe("reach", "copy-keeps-bystanders");
+          outcomes.push({ ok: true, deleted: [], val });
+        } catch (err) {
+          outcomes.push({ ok: false, isDirect: false, errorMessage: String(err), deleted: [] });
+        }
+        continue;
+      }
       if (op.kind === "tableGet") {
         try {
           if (typeof ctx.db.table !== "function") throw new Error("no-such-route");
@@ -1251,7 +1608,14 @@ oracleProperty({
           outcomes.push({ ok: true, deleted: [], val });
           observe("reach", "non-delete-passthrough");
         } catch (err: any) {
-          outcomes.push({ ok: false, isDirect: false, errorMessage: err?.message, deleted: [] });
+          const refusal = describeRefusal(err);
+          if (refusal !== null) observe("reach", "table-writer-refused-for-locked-getter");
+          outcomes.push({
+            ok: false,
+            isDirect: false,
+            errorMessage: refusal ?? err?.message,
+            deleted: [],
+          });
         }
         continue;
       }
@@ -1277,7 +1641,14 @@ oracleProperty({
         try {
           viaRoute = findRoute(ctx.db, op.route as DeleteRoute);
         } catch (err) {
-          outcomes.push({ ok: false, isDirect: false, errorMessage: String(err), deleted: [] });
+          const refusal = describeRefusal(err);
+          if (refusal !== null) observe("reach", "table-writer-refused-for-locked-getter");
+          outcomes.push({
+            ok: false,
+            isDirect: false,
+            errorMessage: refusal ?? String(err),
+            deleted: [],
+          });
           continue;
         }
         if (viaRoute === null) {
@@ -1297,6 +1668,12 @@ oracleProperty({
             viaTableWriter: tableWriterDeletes.count - prevViaTable,
           });
         } catch (err) {
+          const refusal = describeRefusal(err);
+          if (refusal !== null) {
+            observe("reach", "table-writer-refused-for-locked-getter");
+            outcomes.push({ ok: false, isDirect: false, errorMessage: refusal, deleted: [] });
+            continue;
+          }
           const blocked = describeBlocked(err);
           if (blocked.isDirect && op.kind === "deleteNoTable") {
             observe("reach", "blocked-no-table-named");
@@ -1391,7 +1768,8 @@ oracleProperty({
       nullVal: safeCheck(null),
       primVal: safeCheck("DirectDeleteError"),
       plainObj: safeCheck({}),
-      ctxKeys: Object.keys(ctx),
+      // What the custom function's ctx has. A refused wrap leaves the ctx it was given.
+      ctxKeys: refusedOps === null ? Object.keys(ctx) : ["db"],
     };
     observe("direct", { outcomes, errChecks });
   },
@@ -1586,6 +1964,92 @@ oracleProperty({
                   ...(o.value as any),
                   outcomes: (o.value as any).outcomes.map((r: any, i: number) =>
                     i === 0 ? { ok: true, deleted: [["users", "users:1"]], viaTableWriter: 0 } : r,
+                  ),
+                },
+              }
+            : o,
+        ),
+    },
+    {
+      // The reported regression: a spread of the guarded db throws a Proxy TypeError.
+      name: "rejects-a-copy-that-throws-for-a-getter-the-guard-does-not-override",
+      law: "G1-direct-delete-blocking",
+      history: { constructed: "a-copy-of-a-guarded-db-keeps-what-the-guard-does-not-override" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "direct"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as any),
+                  outcomes: (o.value as any).outcomes.map((r: any, i: number) =>
+                    i === 0 ? {
+                          ok: false,
+                          isDirect: false,
+                          errorMessage:
+                            "TypeError: 'getOwnPropertyDescriptor' on proxy: trap returned descriptor for property 'system' that is incompatible with the existing property in the proxy target",
+                          deleted: [],
+                        } : r,
+                  ),
+                },
+              }
+            : o,
+        ),
+    },
+    {
+      // The other half of it: a setter-only property comes back with a getter.
+      name: "rejects-a-getter-made-up-for-a-setter-only-property",
+      law: "G1-direct-delete-blocking",
+      history: { constructed: "copies-keep-what-the-guard-does-not-override-when-methods-are-behind-getters" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "direct"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as any),
+                  outcomes: (o.value as any).outcomes.map((r: any, i: number) =>
+                    i === 0 ? { ...r, val: { ...r.val, sinkGetter: "function" } } : r,
+                  ),
+                },
+              }
+            : o,
+        ),
+    },
+    {
+      // The way not to fix it: wrap the writer anyway, and hand the copy its own getters, unguarded ones included.
+      name: "rejects-a-writer-that-cannot-be-guarded-wrapped-anyway",
+      law: "G1-direct-delete-blocking",
+      history: { constructed: "a-writer-whose-guarded-getters-cannot-be-replaced-is-refused-by-name" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "direct"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as any),
+                  outcomes: (o.value as any).outcomes.map((r: any, i: number) =>
+                    i === 0 ? { ok: true, deleted: [], val: { system: "system-tag", hasSink: true } } : r,
+                  ),
+                },
+              }
+            : o,
+        ),
+    },
+    {
+      // The same for a table writer: its unguarded delete, reached through db.table(name).
+      name: "rejects-a-table-writer-that-cannot-be-guarded-wrapped-anyway",
+      law: "G1-direct-delete-blocking",
+      history: { constructed: "a-table-writer-whose-delete-cannot-be-replaced-is-refused-by-name" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "direct"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as any),
+                  outcomes: (o.value as any).outcomes.map((r: any, i: number) =>
+                    i === 0 ? { ok: true, deleted: [["users", "users:1"]], viaTableWriter: 1 } : r,
                   ),
                 },
               }

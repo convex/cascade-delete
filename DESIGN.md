@@ -330,7 +330,11 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   optional `"noAction"` there. `resolvePlan` accepts the same `"noAction"`
   and nothing else, and adds the one thing the type can't: it asks for the
   rule when a `v.id` is beside the `v.any()`. A table `resolvePlan` always
-  rejects (ids in `v.record` rows) is a type no rules object satisfies. `rules.client(internal.cascade.step)` in the same file as
+  rejects (ids in `v.record` rows) is a type no rules object satisfies, also
+  when the record's key takes a literal beside its other keys. One limit: a
+  record whose keys are all literals is an object to TypeScript, so the type
+  asks for rules on it while `resolvePlan` rejects it; Convex refuses to
+  deploy any record table, so this only shows up in tests. `rules.client(internal.cascade.step)` in the same file as
   `export const step` compiles, but only because the client takes the step as a
   loose `FunctionReference<"mutation", "internal", any, any>`. The exact type was
   circular and came out as `unknown`.
@@ -395,7 +399,19 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   to the error and never throws. When a guard the step couldn't reach refuses
   the row the step was deleting, the step reports the hidden guard; a refusal
   of any other row (a trigger that wrapped its own `ctx` and deleted a sibling)
-  stays a `DirectDeleteError`. The
+  stays a `DirectDeleteError`. The guarded `db` is a `Proxy` over the one it
+  wraps, and it answers for the property descriptors of what it overrides
+  (`delete`, `normalizeId`, `table`) and nothing else, so a spread,
+  `Object.assign` or descriptor copy of it is as guarded as it is and keeps
+  every other property as the wrapped `db` holds it. The one thing a `Proxy`
+  can't do is stand in for a property that isn't configurable (a getter
+  defined without `configurable: true`, or a frozen method): a copy would get
+  the wrapped `db`'s own, and the unguarded `delete` with it. So
+  `cascade.wrapDB` refuses such a `db`, and `db.table(name)` such a table
+  writer, with an error that names the property and the fix. The refusal is at
+  the wrap, not in the descriptor: a `Proxy` stacked on the guard reads that
+  descriptor on every `db.delete`, so an error there would break ordinary
+  calls too. The
   guard is a safety net against mistakes, not a security boundary (see Risk 3).
   `example/convex/` now uses real `convex-helpers` `Triggers` (`triggers.ts` →
   `cascade.ts` → `functions.ts`, acyclic). `@convex-dev/cascade-delete/eslint` ships a
