@@ -269,3 +269,337 @@ describe("@convex-dev/cascade-delete/eslint no-direct-delete", () => {
     expect(messages.every((m) => m.message.includes('"workspaces"'))).toBe(true);
   });
 });
+
+const RULE = "@convex-dev/cascade-delete/no-direct-delete";
+const SOURCE_GLOB = "**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}";
+
+/** `[line, messageId]` for each report, so a test can say which statements were flagged. */
+function listReports(messages: Linter.LintMessage[]): Array<[number, string | undefined]> {
+  return messages.map((m) => [m.line, m.fatal ? `fatal: ${m.message}` : m.messageId]);
+}
+
+/** Lints `code` without type information, with explicit protected tables. */
+function lintUntyped(code: string, file = "convex/workspaces.ts", tables = ["workspaces", "users"]) {
+  const linter = new Linter({ configType: "flat" });
+  const config = [
+    {
+      files: [SOURCE_GLOB],
+      languageOptions: { parser: tseslint.parser },
+      plugins: { "@convex-dev/cascade-delete": cascadePlugin as any },
+      rules: { [RULE]: ["error", { tables }] },
+    },
+  ];
+  return linter.verify(code, config as any, file);
+}
+
+/**
+ * Lints `code` with type information, as if it were `example/convex/workspaces.ts`
+ * (a real path, so TypeScript resolves the example's generated data model).
+ * Protected there: channels, folders, fsFiles, fsFolders, messages, users, workspaces.
+ */
+function lintTyped(code: string) {
+  const linter = new Linter({ configType: "flat" });
+  const config = [
+    {
+      files: ["**/*.ts"],
+      languageOptions: {
+        parser: tseslint.parser,
+        parserOptions: {
+          project: "./example/convex/tsconfig.json",
+          tsconfigRootDir: REPO_ROOT,
+          disallowAutomaticSingleRunInference: true,
+        },
+      },
+    },
+    ...(cascadePlugin.configs.recommended as any),
+  ];
+  return linter.verify(code, config as any, path.join(EXAMPLE_CONVEX, "workspaces.ts"));
+}
+
+describe("no-direct-delete: which receivers count as the database", () => {
+  test("F43: a delete on a Set, a Map or another object is never reported, and this test can fail", () => {
+    // Every line below would be reported if the rule stopped checking the receiver:
+    // the two-argument calls name a protected table, and the one-argument calls
+    // cannot be tied to a table without type information.
+    const messages = lintUntyped(`
+      export async function ok(ctx: any, cascade: any, cache: any, id: any) {
+        await cascade.delete(ctx, "workspaces", id);
+        const s = new Set<string>();
+        s.delete("workspaces");
+        const m = new Map<string, number>();
+        m.delete("workspaces");
+        cache.delete("workspaces", id);
+        await ctx.storage.delete(id);
+        await ctx.db.delete("reactions", id);
+      }
+    `);
+    expect(listReports(messages)).toEqual([]);
+  });
+
+  test("F27: with type information, a ctx typed any is still checked", () => {
+    const messages = lintTyped(`
+      import type { Id } from "./_generated/dataModel";
+      export async function check(
+        ctx: any,
+        wsId: Id<"workspaces">,
+        reactionId: Id<"reactions">,
+        someId: any,
+      ) {
+        await ctx.db.delete("workspaces", wsId);      // line 9: protected table literal
+        await ctx.db.delete(wsId);                    // line 10: protected id type
+        await ctx.db.delete("reactions", reactionId); // leaf
+        await ctx.db.delete(reactionId);              // leaf id type
+        await ctx.db.delete(someId);                  // line 13: nothing says which table
+        const { db } = ctx;
+        await db.delete("users", someId);             // line 15: protected table literal
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [9, "no-direct-delete"],
+      [10, "no-direct-delete"],
+      [13, "unverifiable-delete"],
+      [15, "no-direct-delete"],
+    ]);
+  });
+
+  test("F27 neighbour: an unknown or asserted receiver named db is still checked", () => {
+    const messages = lintTyped(`
+      import type { Id } from "./_generated/dataModel";
+      import type { MutationCtx } from "./_generated/server";
+      export async function check(ctx: MutationCtx, loose: { db: unknown }, wsId: Id<"workspaces">) {
+        await (ctx.db as any).delete("workspaces", wsId); // line 5
+        await (loose.db as any).delete(wsId);             // line 6
+        await ctx.db["delete"](wsId);                     // line 7
+        await ctx.db?.delete(wsId);                       // line 8
+        await ctx.db!.delete("workspaces", wsId);         // line 9
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [5, "no-direct-delete"],
+      [6, "no-direct-delete"],
+      [7, "no-direct-delete"],
+      [8, "no-direct-delete"],
+      [9, "no-direct-delete"],
+    ]);
+  });
+
+  test("F41: .delete on a Map or Set whose type mentions DatabaseWriter is not reported", () => {
+    const messages = lintTyped(`
+      import type { Id } from "./_generated/dataModel";
+      import type { DatabaseWriter, MutationCtx } from "./_generated/server";
+      export async function check(ctx: MutationCtx, wsId: Id<"workspaces">) {
+        const writers = new Map<Id<"workspaces">, DatabaseWriter>();
+        writers.set(wsId, ctx.db);
+        writers.delete(wsId);
+        const seen = new Set<DatabaseWriter | Id<"workspaces">>();
+        seen.delete(wsId);
+        const weak = new WeakMap<DatabaseWriter, Id<"workspaces">>();
+        weak.delete(ctx.db);
+      }
+    `);
+    expect(listReports(messages)).toEqual([]);
+  });
+
+  test("F41 neighbour: a narrowed or wrapped database writer is still reported", () => {
+    const messages = lintTyped(`
+      import type { Id } from "./_generated/dataModel";
+      import type { DatabaseWriter, MutationCtx } from "./_generated/server";
+      type Deleter = Pick<DatabaseWriter, "delete">;
+      export async function check(
+        ctx: MutationCtx,
+        deleter: Deleter,
+        maybe: DatabaseWriter | undefined,
+        wsId: Id<"workspaces">,
+      ) {
+        await deleter.delete(wsId);                 // line 11
+        await maybe?.delete("workspaces", wsId);    // line 12
+        const writer = ctx.db;
+        await writer.delete(wsId);                  // line 14
+        const byName = new Map<string, DatabaseWriter>();
+        await byName.get("main")!.delete(wsId);     // line 16
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [11, "no-direct-delete"],
+      [12, "no-direct-delete"],
+      [14, "no-direct-delete"],
+      [16, "no-direct-delete"],
+    ]);
+  });
+});
+
+describe("no-direct-delete: which table a delete targets", () => {
+  test("F42: a delete with a generic table or id type is reported", () => {
+    const messages = lintTyped(`
+      import type { Id, TableNames } from "./_generated/dataModel";
+      import type { MutationCtx } from "./_generated/server";
+      export async function removeAny<T extends TableNames>(ctx: MutationCtx, table: T, id: Id<T>) {
+        await ctx.db.delete(table, id as any);   // line 5: T can be a protected table
+        await ctx.db.delete(id);                 // line 6: Id<T> can be a protected id
+      }
+      export async function removeSome<T extends "workspaces" | "reactions">(
+        ctx: MutationCtx,
+        table: T,
+        id: Id<T>,
+      ) {
+        await ctx.db.delete(table, id as any);   // line 13
+        await ctx.db.delete(id);                 // line 14
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [5, "no-direct-delete"],
+      [6, "no-direct-delete"],
+      [13, "no-direct-delete"],
+      [14, "no-direct-delete"],
+    ]);
+  });
+
+  test("F42 neighbour: generics limited to leaf tables pass; untyped table names are reported", () => {
+    const messages = lintTyped(`
+      import type { Id } from "./_generated/dataModel";
+      import type { MutationCtx } from "./_generated/server";
+      export async function removeLeaf<T extends "reactions" | "fsLocks">(
+        ctx: MutationCtx,
+        table: T,
+        id: Id<T>,
+        lockId: Id<"fsLocks"> | Id<"reactions">,
+      ) {
+        await ctx.db.delete(table, id as any);
+        await ctx.db.delete(id);
+        await ctx.db.delete(lockId);
+      }
+      export async function removeLoose(ctx: MutationCtx, table: string, id: string, wsId: Id<"workspaces">) {
+        await ctx.db.delete(table as any, id as any);  // line 15: nothing says which table
+        await ctx.db.delete(id as any);                // line 16: nothing says which table
+        await ctx.db.delete(table as any, wsId);       // line 17: the id type says workspaces
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [15, "unverifiable-delete"],
+      [16, "unverifiable-delete"],
+      [17, "no-direct-delete"],
+    ]);
+    expect(messages[0].message).toContain("cascade.delete");
+  });
+
+  test("without type information, a one-argument delete cannot be verified and is reported", () => {
+    const messages = lintUntyped(`
+      export async function remove(ctx: any, id: any, table: string) {
+        await ctx.db.delete(id);                 // line 3
+        await ctx.db.delete(table, id);          // line 4
+        await ctx.db.delete("reactions", id);
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [3, "unverifiable-delete"],
+      [4, "unverifiable-delete"],
+    ]);
+    // With no protected tables there is nothing to verify.
+    expect(
+      lintUntyped(`export const remove = (ctx: any, id: any) => ctx.db.delete(id);`, "convex/a.ts", []),
+    ).toEqual([]);
+  });
+
+  test("ctx.db.table(name).delete(id) is checked like ctx.db.delete", () => {
+    const untyped = lintUntyped(`
+      export async function remove(ctx: any, id: any, name: string) {
+        await ctx.db.table("workspaces").delete(id);   // line 3
+        await ctx.db.table("reactions").delete(id);
+        await ctx.db.table(name).delete(id);           // line 5
+        const users = ctx.db.table("users");
+        await users.delete(id);                        // not visible without types
+      }
+    `);
+    expect(listReports(untyped)).toEqual([
+      [3, "no-direct-delete"],
+      [5, "unverifiable-delete"],
+    ]);
+    expect(untyped[0].message).toContain('"workspaces"');
+
+    const typed = lintTyped(`
+      import type { GenericDatabaseWriterWithTable } from "convex/server";
+      import type { DataModel, Id } from "./_generated/dataModel";
+      export async function remove(
+        db: GenericDatabaseWriterWithTable<DataModel>,
+        wsId: Id<"workspaces">,
+        reactionId: Id<"reactions">,
+        name: "users" | "reactions",
+      ) {
+        await db.table("workspaces").delete(wsId);     // line 10
+        await db.table("reactions").delete(reactionId);
+        const users = db.table("users");
+        await users.delete(wsId as any);               // line 13: the writer's type says users
+        await db.table(name).delete(reactionId as any); // line 14: the name can be users
+      }
+    `);
+    expect(listReports(typed)).toEqual([
+      [10, "no-direct-delete"],
+      [13, "no-direct-delete"],
+      [14, "no-direct-delete"],
+    ]);
+    expect(typed[1].message).toContain('"users"');
+  });
+});
+
+describe("no-direct-delete: which files are checked", () => {
+  const protectedDelete = `
+    export async function remove(ctx, id) {
+      await ctx.db.delete("workspaces", id);
+    }
+  `;
+
+  test("F28: only a `_generated` path segment is skipped, not any path containing the text", () => {
+    for (const file of [
+      "convex/ai_generated.ts",
+      "convex/_generated_reports/cleanup.ts",
+      "convex/not_generated/cleanup.ts",
+    ]) {
+      expect(listReports(lintUntyped(protectedDelete, file)), file).toEqual([[3, "no-direct-delete"]]);
+    }
+    expect(listReports(lintUntyped(protectedDelete, "convex/_generated/server.ts"))).toEqual([]);
+  });
+
+  test("F29: the preset covers .js, .jsx, .tsx, .mts, .cts, .mjs and .cjs", () => {
+    const linter = new Linter({ configType: "flat" });
+    const config = [
+      { files: [SOURCE_GLOB], languageOptions: { parser: tseslint.parser } },
+      ...(cascadePlugin.recommended({ tables: ["workspaces"] }) as any),
+    ];
+    for (const extension of ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]) {
+      const file = `convex/workspaces.${extension}`;
+      expect(listReports(linter.verify(protectedDelete, config as any, file)), file).toEqual([
+        [3, "no-direct-delete"],
+      ]);
+    }
+    // Tests and generated code stay out of the preset.
+    for (const file of ["convex/workspaces.test.ts", "convex/workspaces.test.js", "convex/_generated/api.js"]) {
+      expect(listReports(linter.verify(protectedDelete, config as any, file)), file).toEqual([]);
+    }
+  });
+
+  test("F29: the preset's file globs can be pointed at a custom functions folder", () => {
+    const linter = new Linter({ configType: "flat" });
+    const custom = [
+      { files: [SOURCE_GLOB], languageOptions: { parser: tseslint.parser } },
+      ...(cascadePlugin.recommended({
+        tables: ["workspaces"],
+        files: ["backend/fns/**/*.{ts,js}"],
+        ignores: ["backend/fns/scripts/**"],
+      }) as any),
+    ];
+    const report = (file: string) => listReports(linter.verify(protectedDelete, custom as any, file));
+    expect(report("backend/fns/workspaces.ts")).toEqual([[3, "no-direct-delete"]]);
+    expect(report("backend/fns/workspaces.js")).toEqual([[3, "no-direct-delete"]]);
+    expect(report("backend/fns/scripts/wipe.ts")).toEqual([]);
+    expect(report("backend/fns/_generated/server.js")).toEqual([]);
+    expect(report("backend/fns/workspaces.test.ts")).toEqual([]);
+    // `files` replaces the default glob.
+    expect(report("convex/workspaces.ts")).toEqual([]);
+    // The default preset does not reach a custom folder.
+    const standard = [
+      { files: [SOURCE_GLOB], languageOptions: { parser: tseslint.parser } },
+      ...(cascadePlugin.recommended({ tables: ["workspaces"] }) as any),
+    ];
+    expect(linter.verify(protectedDelete, standard as any, "backend/fns/workspaces.ts")).toEqual([]);
+  });
+});
