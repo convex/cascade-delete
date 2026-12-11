@@ -285,9 +285,15 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   `example/convex/` now uses real `convex-helpers` `Triggers` (`triggers.ts` →
   `cascade.ts` → `functions.ts`, acyclic). `@convex-dev/cascade-delete/eslint` ships a
   `no-direct-delete` rule that auto-discovers protected tables from `schema.ts`
-  and `defineCascade(...)` (and errors loudly instead of silently disabling
-  itself if discovery is incomplete), and `llms.txt` ships copy-paste agent
-  instructions in the npm package.
+  and every `defineCascade(...)` call in the functions directory. It reads both
+  with the TypeScript parser (`src/eslint/analyze.ts`), never with regexes, and
+  finds the files in `src/eslint/discover.ts`. The rule fails closed: a
+  database delete it can't verify is reported, whether because the rules
+  couldn't be found or read (a wrong option path is an error, never "no
+  rules") or because nothing narrows the delete to specific tables (an
+  `any`-typed id, a generic table name, or the one-argument form without typed
+  linting). Only a discovery that read everything and found no protected table
+  is quiet. `llms.txt` ships copy-paste agent instructions in the npm package.
 
 - **React hooks (`@convex-dev/cascade-delete/react`):** `useCascadeProgress`,
   `useCascadeDelete`, and `useCascadeJobs` wrap Convex's `useQuery` /

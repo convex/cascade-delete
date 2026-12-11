@@ -135,7 +135,14 @@ export default [
 ];
 ```
 
-`recommended` auto-discovers protected tables from `convex/schema.ts` and `convex/cascade.ts`, and skips `**/_generated/**` and `**/*.test.ts` (so guard tests can test direct deletes). You can also pass explicit tables via `...cascadePlugin.recommended({ tables: ["workspaces", "users"] })`.
+`recommended` checks every source file under a `convex/` folder (`.ts`, `.tsx`, `.js`, `.mts`, ...) and skips `**/_generated/**` and `**/*.test.*` (so guard tests can test direct deletes). It discovers the protected tables itself: it reads `schema.ts` in the Convex functions directory and every `defineCascade(...)` call in that directory, subfolders included.
+
+The rule fails closed. It also reports a database delete it cannot check:
+
+- If it can't find or read the rules (no `defineCascade(...)` call, a wrong `schemaFile` / `cascadeFile` path, rules imported from a package), the message says what is missing. Fix that, or pass the tables: `...cascadePlugin.recommended({ tables: ["workspaces", "users"] })`.
+- If nothing says which table a delete hits (`ctx.db.delete(id)` without typed linting, a table name held in a variable, an id typed `any`), write the two-argument form with a string literal, `ctx.db.delete("reactions", id)`, or use `cascade.delete`.
+
+Options for `cascadePlugin.recommended({...})`: `tables` (explicit list; `[]` means no table has rules and turns the rule off), `schemaFile`, `cascadeFile`, `files` (globs to check when functions are not in `convex/`, e.g. `["backend/**/*.{ts,js}"]`) and `ignores`.
 
 ## 4. Deleting, validators, errors, and progress
 

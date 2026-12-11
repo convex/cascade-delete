@@ -1,711 +1,501 @@
 import fs from "node:fs";
 import path from "node:path";
+import {
+  analyzeModules,
+  findTypeScript,
+  listCalls,
+  listCascadeCalls,
+  parseSourceModule,
+  TYPESCRIPT_MISSING,
+  type DiscoveryResult,
+  type ModuleLoader,
+  type SourceModule,
+} from "./analyze.js";
 
-export type DiscoveryResult = {
-  /**
-   * - `"none"`: no `defineCascade(...)` call was found in the project's `convex/` directory.
-   * - `"ok"`: `schema.ts` and `defineCascade(...)` were statically resolved.
-   * - `"incomplete"`: `defineCascade(...)` exists, but some or all tables/rules
-   *   could not be statically resolved (see `reasons`).
-   */
-  status: "none" | "ok" | "incomplete";
-  tables: Set<string>;
-  reasons: string[];
+type TypeScript = NonNullable<ReturnType<typeof findTypeScript>>;
+
+type DiscoveryOptions = {
+  /** Path to `schema.ts` (absolute, or relative to `cwd`). */
+  schemaFile?: string;
+  /** Path to the file calling `defineCascade(...)` (absolute, or relative to `cwd`). */
+  cascadeFile?: string;
+  /** What relative paths resolve against. Defaults to `process.cwd()`. */
+  cwd?: string;
 };
 
-/** Strips JS/TS line and block comments while preserving string literals. */
-function stripComments(source: string): string {
-  let out = "";
-  let i = 0;
-  const len = source.length;
-  while (i < len) {
-    const ch = source[i];
-    const next = source[i + 1];
-
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out += ch;
-      i++;
-      while (i < len) {
-        const c = source[i];
-        out += c;
-        if (c === "\\" && i + 1 < len) {
-          out += source[i + 1];
-          i += 2;
-          continue;
-        }
-        i++;
-        if (c === quote) break;
-      }
-      continue;
-    }
-
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < len && source[i] !== "\n") i++;
-      continue;
-    }
-
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i + 1 < len && !(source[i] === "*" && source[i + 1] === "/")) {
-        if (source[i] === "\n") out += "\n";
-        i++;
-      }
-      i += 2;
-      continue;
-    }
-
-    out += ch;
-    i++;
-  }
-  return out;
-}
-
-function skipString(source: string, i: number): number {
-  const quote = source[i];
-  i++;
-  while (i < source.length) {
-    if (source[i] === "\\") {
-      i += 2;
-      continue;
-    }
-    if (source[i] === quote) return i + 1;
-    i++;
-  }
-  return source.length;
-}
-
-/** Finds the index of the matching closing bracket (`)`, `}`, `]`) starting at `openIndex`. */
-function findMatching(
-  source: string,
-  openIndex: number,
-  openChar: string,
-  closeChar: string,
-): number {
-  let depth = 0;
-  for (let i = openIndex; i < source.length; i++) {
-    const ch = source[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      i = skipString(source, i) - 1;
-      continue;
-    }
-    if (ch === openChar) depth++;
-    else if (ch === closeChar) {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
-}
-
-/** Splits a comma-separated list (arguments or object entries) at nesting depth 0. */
-function splitTopLevel(content: string): string[] {
-  const parts: string[] = [];
-  let start = 0;
-  let paren = 0;
-  let brace = 0;
-  let bracket = 0;
-  for (let i = 0; i < content.length; i++) {
-    const ch = content[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      i = skipString(sourceWithFallback(content), i) - 1;
-      continue;
-    }
-    if (ch === "(") paren++;
-    else if (ch === ")") paren--;
-    else if (ch === "{") brace++;
-    else if (ch === "}") brace--;
-    else if (ch === "[") bracket++;
-    else if (ch === "]") bracket--;
-    else if (ch === "," && paren === 0 && brace === 0 && bracket === 0) {
-      const slice = content.slice(start, i).trim();
-      if (slice) parts.push(slice);
-      start = i + 1;
-    }
-  }
-  const tail = content.slice(start).trim();
-  if (tail) parts.push(tail);
-  return parts;
-}
-
-function sourceWithFallback(s: string): string {
-  return s;
-}
-
-const STMT_START_RE =
-  /^(?:export\s+)?(?:const|let|var|function|class|type|interface|import|return)\b/;
-
-/**
- * Extracts top-level `const` / `let` / `var` variable initializers from a
- * comment-stripped TS/JS source file.
- */
-function extractLocalBindings(clean: string): Map<string, string> {
-  const bindings = new Map<string, string>();
-  const len = clean.length;
-  let i = 0;
-  let paren = 0;
-  let brace = 0;
-  let bracket = 0;
-
-  while (i < len) {
-    const ch = clean[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      i = skipString(clean, i);
-      continue;
-    }
-    if (ch === "(") {
-      paren++;
-      i++;
-      continue;
-    }
-    if (ch === ")") {
-      paren = Math.max(0, paren - 1);
-      i++;
-      continue;
-    }
-    if (ch === "{") {
-      brace++;
-      i++;
-      continue;
-    }
-    if (ch === "}") {
-      brace = Math.max(0, brace - 1);
-      i++;
-      continue;
-    }
-    if (ch === "[") {
-      bracket++;
-      i++;
-      continue;
-    }
-    if (ch === "]") {
-      bracket = Math.max(0, bracket - 1);
-      i++;
-      continue;
-    }
-
-    if (paren === 0 && brace === 0 && bracket === 0) {
-      const prev = i === 0 ? " " : clean[i - 1];
-      if (!/[A-Za-z0-9_$]/.test(prev)) {
-        const rest = clean.slice(i);
-        const declMatch = rest.match(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b/);
-        if (declMatch) {
-          const name = declMatch[1];
-          let cursor = i + declMatch[0].length;
-          // Skip optional whitespace and optional `: TypeAnnotation` until `=`.
-          let tParen = 0;
-          let tBrace = 0;
-          let tBracket = 0;
-          let tAngle = 0;
-          let eqIdx = -1;
-          while (cursor < len) {
-            const c = clean[cursor];
-            if (c === "'" || c === '"' || c === "`") {
-              cursor = skipString(clean, cursor);
-              continue;
-            }
-            if (c === "(") tParen++;
-            else if (c === ")") tParen = Math.max(0, tParen - 1);
-            else if (c === "{") tBrace++;
-            else if (c === "}") tBrace = Math.max(0, tBrace - 1);
-            else if (c === "[") tBracket++;
-            else if (c === "]") tBracket = Math.max(0, tBracket - 1);
-            else if (c === "<") tAngle++;
-            else if (c === ">" && clean[cursor - 1] !== "=") {
-              tAngle = Math.max(0, tAngle - 1);
-            } else if (
-              tParen === 0 &&
-              tBrace === 0 &&
-              tBracket === 0 &&
-              tAngle === 0
-            ) {
-              if (c === "=" && clean[cursor + 1] !== ">" && clean[cursor + 1] !== "=") {
-                eqIdx = cursor;
-                break;
-              }
-              if (c === ";") break;
-            }
-            cursor++;
-          }
-
-          if (eqIdx !== -1) {
-            const initStart = eqIdx + 1;
-            let j = initStart;
-            let eParen = 0;
-            let eBrace = 0;
-            let eBracket = 0;
-            while (j < len) {
-              const c = clean[j];
-              if (c === "'" || c === '"' || c === "`") {
-                j = skipString(clean, j);
-                continue;
-              }
-              if (c === "(") eParen++;
-              else if (c === ")") eParen = Math.max(0, eParen - 1);
-              else if (c === "{") eBrace++;
-              else if (c === "}") eBrace = Math.max(0, eBrace - 1);
-              else if (c === "[") eBracket++;
-              else if (c === "]") eBracket = Math.max(0, eBracket - 1);
-              else if (eParen === 0 && eBrace === 0 && eBracket === 0) {
-                if (c === ";") break;
-                if (c === "\n") {
-                  const afterNewline = clean.slice(j + 1).trimStart();
-                  if (STMT_START_RE.test(afterNewline)) break;
-                }
-              }
-              j++;
-            }
-            const expr = clean.slice(initStart, j).trim();
-            if (expr) bindings.set(name, expr);
-            i = j + 1;
-            continue;
-          }
-        }
-      }
-    }
-    i++;
-  }
-  return bindings;
-}
-
-/**
- * Strips outer parentheses and trailing TypeScript type assertions
- * (`satisfies ...`, `as ...`, `!`), and follows local variable references.
- */
-function resolveExpr(
-  rawExpr: string,
-  bindings: Map<string, string>,
-  visited = new Set<string>(),
-): { expr: string; unresolvedIdentifier?: string } {
-  let expr = rawExpr.trim();
-
-  while (true) {
-    // Strip outer balanced parentheses: `(expr)`
-    if (expr.startsWith("(")) {
-      const close = findMatching(expr, 0, "(", ")");
-      if (close === expr.length - 1) {
-        expr = expr.slice(1, -1).trim();
-        continue;
-      }
-      if (close !== -1) {
-        const tail = expr.slice(close + 1).trim();
-        if (isTypeAssertionTail(tail)) {
-          expr = expr.slice(1, close).trim();
-          continue;
-        }
-      }
-    }
-
-    // Object literal with trailing `satisfies ...` / `as ...` / `!`
-    if (expr.startsWith("{")) {
-      const close = findMatching(expr, 0, "{", "}");
-      if (close !== -1 && close < expr.length - 1) {
-        const tail = expr.slice(close + 1).trim();
-        if (isTypeAssertionTail(tail)) {
-          expr = expr.slice(0, close + 1).trim();
-          continue;
-        }
-      }
-      return { expr };
-    }
-
-    // String literal with trailing `as const` / `satisfies ...`
-    if (expr.startsWith('"') || expr.startsWith("'")) {
-      const end = skipString(expr, 0);
-      if (end < expr.length) {
-        const tail = expr.slice(end).trim();
-        if (isTypeAssertionTail(tail)) {
-          expr = expr.slice(0, end).trim();
-          continue;
-        }
-      }
-      return { expr };
-    }
-
-    // Plain identifier (optionally followed by `as ...` / `satisfies ...` / `!`)
-    const idMatch = expr.match(/^([A-Za-z_$][\w$]*)([\s\S]*)$/);
-    if (idMatch) {
-      const ident = idMatch[1];
-      const tail = idMatch[2].trim();
-      if (tail === "" || isTypeAssertionTail(tail)) {
-        if (bindings.has(ident) && !visited.has(ident)) {
-          visited.add(ident);
-          expr = bindings.get(ident)!.trim();
-          continue;
-        }
-        return { expr: ident, unresolvedIdentifier: ident };
-      }
-    }
-
-    return { expr };
-  }
-}
-
-function isTypeAssertionTail(tail: string): boolean {
-  if (!tail) return true;
-  if (tail === "!") return true;
-  return /^(?:as|satisfies)\b/.test(tail);
-}
-
-type ObjectEntry =
-  | { kind: "prop"; key: string; value: string }
-  | { kind: "spread"; raw: string }
-  | { kind: "unknown"; raw: string };
-
-/** Parses top-level entries inside an object literal body (without outer `{}`). */
-function parseObjectEntries(body: string): ObjectEntry[] {
-  const entries: ObjectEntry[] = [];
-  for (const part of splitTopLevel(body)) {
-    if (part.startsWith("...")) {
-      entries.push({ kind: "spread", raw: part });
-      continue;
-    }
-    const kv = part.match(/^(?:["']([^"']+)["']|([A-Za-z_$][\w$]*))\s*:\s*([\s\S]+)$/);
-    if (kv) {
-      const key = kv[1] ?? kv[2];
-      const value = kv[3].trim();
-      if (key) {
-        entries.push({ kind: "prop", key, value });
-        continue;
-      }
-    }
-    // Shorthand property: `{ channels }` -> key "channels", value "channels"
-    const shorthand = part.match(/^([A-Za-z_$][\w$]*)$/);
-    if (shorthand) {
-      entries.push({ kind: "prop", key: shorthand[1], value: shorthand[1] });
-      continue;
-    }
-    entries.push({ kind: "unknown", raw: part });
-  }
-  return entries;
-}
-
-/**
- * Extracts `"childTable.fieldName" -> "parentTable"` mappings from `schema.ts`.
- * Resolves local variables, shorthand properties, and `as` / `satisfies`
- * wrappers, and records any constructs that couldn't be statically parsed.
- */
-function extractSchemaIdTargets(
-  schemaSource: string,
-  reasons: string[] = [],
-): Map<string, string> {
-  const clean = stripComments(schemaSource);
-  const bindings = extractLocalBindings(clean);
-  const targets = new Map<string, string>();
-
-  const schemaCall = clean.match(/\bdefineSchema\s*\(/);
-  if (!schemaCall || schemaCall.index === undefined) {
-    reasons.push("could not find defineSchema(...) in schema.ts");
-    return targets;
-  }
-  const openParen = schemaCall.index + schemaCall[0].length - 1;
-  const closeParen = findMatching(clean, openParen, "(", ")");
-  if (closeParen === -1) {
-    reasons.push("could not parse defineSchema(...) in schema.ts");
-    return targets;
-  }
-
-  const args = splitTopLevel(clean.slice(openParen + 1, closeParen));
-  if (args.length === 0) {
-    reasons.push("defineSchema(...) has no arguments in schema.ts");
-    return targets;
-  }
-
-  const resolvedSchema = resolveExpr(args[0], bindings);
-  const schemaObj = resolvedSchema.expr;
-  if (!schemaObj.startsWith("{") || !schemaObj.endsWith("}")) {
-    reasons.push(
-      `could not resolve schema tables expression "${args[0].slice(0, 40)}" in schema.ts`,
-    );
-    return targets;
-  }
-
-  for (const entry of parseObjectEntries(schemaObj.slice(1, -1))) {
-    if (entry.kind !== "prop") {
-      reasons.push(`could not statically parse schema entry "${entry.raw.slice(0, 40)}"`);
-      continue;
-    }
-    const { key: tableName, value: rawTableExpr } = entry;
-    const resolvedTable = resolveExpr(rawTableExpr, bindings);
-    const tableExpr = resolvedTable.expr;
-
-    const dtMatch = tableExpr.match(/\bdefineTable\s*\(/);
-    if (!dtMatch || dtMatch.index === undefined) {
-      reasons.push(`could not resolve table definition for "${tableName}" in schema.ts`);
-      continue;
-    }
-    const dtOpen = dtMatch.index + dtMatch[0].length - 1;
-    const dtClose = findMatching(tableExpr, dtOpen, "(", ")");
-    if (dtClose === -1) {
-      reasons.push(`could not parse defineTable(...) for "${tableName}" in schema.ts`);
-      continue;
-    }
-
-    const dtArgRaw = tableExpr.slice(dtOpen + 1, dtClose).trim();
-    const resolvedFields = resolveExpr(dtArgRaw, bindings);
-    const dtArg = resolvedFields.expr;
-    // Also support `defineTable(v.object({ ... }))`
-    let fieldsBody: string | null = null;
-    if (dtArg.startsWith("{") && dtArg.endsWith("}")) {
-      fieldsBody = dtArg.slice(1, -1);
-    } else {
-      const vObjMatch = dtArg.match(/^v\.object\s*\(/);
-      if (vObjMatch) {
-        const vOpen = vObjMatch[0].length - 1;
-        const vClose = findMatching(dtArg, vOpen, "(", ")");
-        if (vClose !== -1) {
-          const inner = resolveExpr(dtArg.slice(vOpen + 1, vClose), bindings).expr;
-          if (inner.startsWith("{") && inner.endsWith("}")) {
-            fieldsBody = inner.slice(1, -1);
-          }
-        }
-      }
-    }
-
-    if (fieldsBody === null) {
-      reasons.push(`could not statically parse fields of table "${tableName}" in schema.ts`);
-      continue;
-    }
-
-    for (const fieldEntry of parseObjectEntries(fieldsBody)) {
-      if (fieldEntry.kind !== "prop") {
-        reasons.push(
-          `could not statically parse field "${fieldEntry.raw.slice(0, 40)}" in table "${tableName}"`,
-        );
-        continue;
-      }
-      const { key: fieldName, value: validatorExpr } = fieldEntry;
-      if (/\bv\.array\s*\([\s\S]*\bv\.id\s*\(/.test(validatorExpr)) continue;
-      const idMatches = [...validatorExpr.matchAll(/\bv\.id\s*\(\s*["']([^"']+)["']\s*\)/g)];
-      const distinct = new Set(idMatches.map((m) => m[1]));
-      if (distinct.size !== 1) continue;
-      const [parentTable] = distinct;
-      if (!parentTable || parentTable.startsWith("_")) continue;
-      targets.set(`${tableName}.${fieldName}`, parentTable);
-    }
-  }
-  return targets;
-}
-
-/**
- * Extracts `{ table, field }` pairs with active rules (anything other than
- * `"noAction"`) from a file containing `defineCascade(...)`.
- */
-function extractActiveCascadeFields(
-  cascadeSource: string,
-  reasons: string[] = [],
-): Array<{ table: string; field: string }> {
-  const clean = stripComments(cascadeSource);
-  const bindings = extractLocalBindings(clean);
-  const active: Array<{ table: string; field: string }> = [];
-
-  const callMatch = clean.match(/\bdefineCascade\s*\(/);
-  if (!callMatch || callMatch.index === undefined) {
-    reasons.push("could not find defineCascade(...)");
-    return active;
-  }
-  const openParen = callMatch.index + callMatch[0].length - 1;
-  const closeParen = findMatching(clean, openParen, "(", ")");
-  if (closeParen === -1) {
-    reasons.push("could not parse defineCascade(...) arguments");
-    return active;
-  }
-
-  const args = splitTopLevel(clean.slice(openParen + 1, closeParen));
-  const rawRulesArg = (args[2] ?? args[args.length - 1] ?? "").trim();
-  const resolvedRules = resolveExpr(rawRulesArg, bindings);
-  const rulesObj = resolvedRules.expr;
-
-  if (!rulesObj.startsWith("{") || !rulesObj.endsWith("}")) {
-    reasons.push(
-      `could not resolve rules argument "${rawRulesArg.slice(0, 40)}" in defineCascade(...)`,
-    );
-    return active;
-  }
-
-  for (const tableEntry of parseObjectEntries(rulesObj.slice(1, -1))) {
-    if (tableEntry.kind !== "prop") {
-      reasons.push(
-        `could not statically parse rules entry "${tableEntry.raw.slice(0, 40)}" in defineCascade(...)`,
-      );
-      continue;
-    }
-    const childTable = tableEntry.key;
-    const resolvedTableObj = resolveExpr(tableEntry.value, bindings);
-    const tableObj = resolvedTableObj.expr;
-    if (!tableObj.startsWith("{") || !tableObj.endsWith("}")) {
-      reasons.push(
-        `could not resolve rules for table "${childTable}" in defineCascade(...)`,
-      );
-      continue;
-    }
-
-    for (const fieldEntry of parseObjectEntries(tableObj.slice(1, -1))) {
-      if (fieldEntry.kind !== "prop") {
-        reasons.push(
-          `could not statically parse rule "${fieldEntry.raw.slice(0, 40)}" on table "${childTable}"`,
-        );
-        continue;
-      }
-      const resolvedSpec = resolveExpr(fieldEntry.value, bindings);
-      const spec = resolvedSpec.expr;
-      const actionMatch =
-        spec.match(/^["'](cascade|setNull|restrict|noAction)["']$/) ??
-        spec.match(/\baction\s*:\s*["'](cascade|setNull|restrict|noAction)["']/);
-      if (!actionMatch) {
-        reasons.push(
-          `could not statically determine rule action for "${childTable}.${fieldEntry.key}"`,
-        );
-        continue;
-      }
-      if (actionMatch[1] === "noAction") continue;
-      active.push({ table: childTable, field: fieldEntry.key });
-    }
-  }
-  return active;
-}
-
-/**
- * Analyzes `schema.ts` and `cascade.ts` source strings and returns both the
- * discovered protected tables and any constructs that could not be resolved.
- */
-export function analyzeProtectedTables(
-  schemaSource: string,
-  cascadeSource: string,
-): DiscoveryResult {
-  const reasons: string[] = [];
-  const targets = extractSchemaIdTargets(schemaSource, reasons);
-  const activeFields = extractActiveCascadeFields(cascadeSource, reasons);
-  const tables = new Set<string>();
-  for (const { table, field } of activeFields) {
-    const parent = targets.get(`${table}.${field}`);
-    if (parent) {
-      tables.add(parent);
-    } else {
-      reasons.push(`could not resolve target table for "${table}.${field}" in schema.ts`);
-    }
-  }
-  return {
-    status: reasons.length > 0 ? "incomplete" : "ok",
-    tables,
-    reasons,
-  };
-}
-
-export function computeProtectedTables(
-  schemaSource: string,
-  cascadeSource: string,
-): Set<string> {
-  return analyzeProtectedTables(schemaSource, cascadeSource).tables;
-}
-
-type CacheEntry = {
-  schemaMtime: number;
-  cascadeMtime: number;
-  result: DiscoveryResult;
+const SOURCE_EXTENSIONS = [
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+];
+const SCHEMA_NAMES = SOURCE_EXTENSIONS.map((extension) => `schema${extension}`);
+const CONFIG_NAMES = SOURCE_EXTENSIONS.map(
+  (extension) => `convex.config${extension}`,
+);
+const SKIPPED_DIRECTORIES = new Set(["_generated", "node_modules"]);
+/** The TypeScript source a compiled-style import (`./rules.js`) may really point at. */
+const TYPESCRIPT_TWINS: Record<string, string[]> = {
+  ".js": [".ts", ".tsx"],
+  ".jsx": [".tsx"],
+  ".mjs": [".mts"],
+  ".cjs": [".cts"],
 };
 
-const discoveryCache = new Map<string, CacheEntry>();
+/**
+ * How long a result is reused. One `eslint` run asks once per linted file, and
+ * an editor asks again on every keystroke: this keeps both from re-walking the
+ * functions directory each time, while an edit to the rules shows up within a second.
+ */
+const CACHE_MS = 1000;
 
-function findConvexDir(fromFile: string): string | null {
-  let dir = path.dirname(path.resolve(fromFile));
-  while (true) {
-    if (fs.existsSync(path.join(dir, "schema.ts"))) return dir;
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
+type Timed<T> = { at: number; value: T };
+type SourceEntry = {
+  mtimeMs: number;
+  size: number;
+  mentionsCascade: boolean;
+  module: SourceModule | null;
+};
+
+const resultCache = new Map<string, Timed<DiscoveryResult>>();
+const functionsDirCache = new Map<string, Timed<FunctionsDir | null>>();
+const sourceCache = new Map<string, SourceEntry>();
+
+function isFile(filePath: string): boolean {
+  return fs.statSync(filePath, { throwIfNoEntry: false })?.isFile() ?? false;
 }
 
-function findCascadeFile(convexDir: string): string | null {
-  const standard = path.join(convexDir, "cascade.ts");
-  if (fs.existsSync(standard)) return standard;
-  try {
-    for (const entry of fs.readdirSync(convexDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts")) {
-        continue;
-      }
-      const full = path.join(convexDir, entry.name);
-      const text = fs.readFileSync(full, "utf8");
-      if (/\bdefineCascade\s*\(/.test(text)) return full;
-    }
-  } catch {
-    return null;
+function isDirectory(filePath: string): boolean {
+  return (
+    fs.statSync(filePath, { throwIfNoEntry: false })?.isDirectory() ?? false
+  );
+}
+
+function findFileNamed(dir: string, names: string[]): string | null {
+  for (const name of names) {
+    const candidate = path.join(dir, name);
+    if (isFile(candidate)) return candidate;
   }
   return null;
 }
 
-/**
- * Discovers protected parent tables from `convex/schema.ts` and `convex/cascade.ts`,
- * returning `"incomplete"` with reasons whenever `defineCascade(...)` exists but
- * cannot be fully parsed statically.
- */
-export function discoverProtectedTablesDetailed(
-  fromFile: string,
-  opts?: { schemaFile?: string; cascadeFile?: string; cwd?: string },
-): DiscoveryResult {
-  const cwd = opts?.cwd ?? process.cwd();
-  const resolveOpt = (p: string) => (path.isAbsolute(p) ? p : path.resolve(cwd, p));
+function describeError(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === "string") return code;
+  return error instanceof Error ? error.message : String(error);
+}
 
-  let schemaPath = opts?.schemaFile ? resolveOpt(opts.schemaFile) : null;
-  let cascadePath = opts?.cascadeFile ? resolveOpt(opts.cascadeFile) : null;
+/** `filePath` as a short path for messages: relative to `cwd` when it is inside it. */
+function describePath(filePath: string, cwd: string): string {
+  const relative = path.relative(cwd, filePath);
+  const shown =
+    relative === "" ? "." : relative.startsWith("..") ? filePath : relative;
+  return shown.split(path.sep).join("/");
+}
 
-  if (!schemaPath || !cascadePath) {
-    const convexDir = schemaPath ? path.dirname(schemaPath) : findConvexDir(fromFile);
-    if (!convexDir) {
-      if (opts?.schemaFile || opts?.cascadeFile) {
-        return {
-          status: "incomplete",
-          tables: new Set(),
-          reasons: ["configured schemaFile or cascadeFile could not be found"],
-        };
-      }
-      return { status: "none", tables: new Set(), reasons: [] };
-    }
-    if (!schemaPath) schemaPath = path.join(convexDir, "schema.ts");
-    if (!cascadePath) cascadePath = findCascadeFile(convexDir);
-  }
+function isSourceFileName(name: string): boolean {
+  if (/\.d\.[cm]?ts$/.test(name) || /\.(test|spec)\.[^.]+$/.test(name))
+    return false;
+  return SOURCE_EXTENSIONS.includes(path.extname(name));
+}
 
-  if (!cascadePath || !fs.existsSync(cascadePath)) {
-    if (opts?.cascadeFile) {
-      return {
-        status: "incomplete",
-        tables: new Set(),
-        reasons: [`cascadeFile "${opts.cascadeFile}" does not exist`],
-      };
-    }
-    return { status: "none", tables: new Set(), reasons: [] };
-  }
+type FunctionsDir = { dir: string } | { problem: string };
 
-  if (!schemaPath || !fs.existsSync(schemaPath)) {
+function readConvexJsonFunctionsDir(convexJson: string): FunctionsDir {
+  let functions: unknown;
+  try {
+    functions = JSON.parse(fs.readFileSync(convexJson, "utf8"))?.functions;
+  } catch (error) {
     return {
-      status: "incomplete",
+      problem: `could not read ${convexJson} to find the functions directory (${describeError(error)}); fix it, or set { schemaFile: "path/to/schema.ts" }`,
+    };
+  }
+  const dir = path.resolve(
+    path.dirname(convexJson),
+    typeof functions === "string" ? functions : "convex",
+  );
+  if (isDirectory(dir)) return { dir };
+  return {
+    problem: `${convexJson} points the functions directory at "${dir}", which does not exist; fix it, or set { schemaFile: "path/to/schema.ts" }`,
+  };
+}
+
+/**
+ * Finds the directory whose `schema.ts` and `defineCascade(...)` rules apply
+ * to code in `startDir`. Walking up from it, the first of these wins:
+ *
+ * 1. a directory with `convex.config.ts`: an app's functions directory, or a
+ *    component, which has a data model of its own;
+ * 2. a `convex.json`, whose `functions` setting names the directory (`convex/` by default);
+ * 3. a `package.json` with a `convex/` folder next to it that holds a schema.
+ *
+ * A `schema.ts` alone does not mark the directory, because a subfolder can have
+ * a file of that name. Only when none of the above exists is the outermost
+ * directory with a `schema.ts` used.
+ */
+function findFunctionsDir(startDir: string): FunctionsDir | null {
+  const cached = functionsDirCache.get(startDir);
+  if (cached && Date.now() - cached.at < CACHE_MS) return cached.value;
+
+  let found: FunctionsDir | null = null;
+  let outermostSchemaDir: string | null = null;
+  for (let dir = startDir; ; dir = path.dirname(dir)) {
+    if (findFileNamed(dir, CONFIG_NAMES)) {
+      found = { dir };
+      break;
+    }
+    const convexJson = path.join(dir, "convex.json");
+    if (isFile(convexJson)) {
+      found = readConvexJsonFunctionsDir(convexJson);
+      break;
+    }
+    const conventional = path.join(dir, "convex");
+    if (
+      isFile(path.join(dir, "package.json")) &&
+      (findFileNamed(conventional, SCHEMA_NAMES) ||
+        findFileNamed(conventional, CONFIG_NAMES))
+    ) {
+      found = { dir: conventional };
+      break;
+    }
+    if (findFileNamed(dir, SCHEMA_NAMES)) outermostSchemaDir = dir;
+    if (path.dirname(dir) === dir) break;
+  }
+  found ??= outermostSchemaDir ? { dir: outermostSchemaDir } : null;
+  functionsDirCache.set(startDir, { at: Date.now(), value: found });
+  return found;
+}
+
+/** Reads a source file, reusing the last read while its size and mtime are unchanged. Throws if unreadable. */
+function getSourceEntry(filePath: string): SourceEntry {
+  const stat = fs.statSync(filePath);
+  const cached = sourceCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size)
+    return cached;
+  const entry: SourceEntry = {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    // A cheap first pass: only files with the word are parsed to look for a real call.
+    mentionsCascade: fs
+      .readFileSync(filePath, "utf8")
+      .includes("defineCascade"),
+    module: null,
+  };
+  sourceCache.set(filePath, entry);
+  return entry;
+}
+
+/** Parses a source file from disk. Throws if it cannot be read. */
+function getSourceModule(
+  compiler: TypeScript,
+  filePath: string,
+  cwd: string,
+): SourceModule {
+  const entry = getSourceEntry(filePath);
+  entry.module ??= parseSourceModule(
+    compiler,
+    fs.readFileSync(filePath, "utf8"),
+    describePath(filePath, cwd),
+    filePath,
+  );
+  return entry.module;
+}
+
+function listImportCandidates(base: string): string[] {
+  const extension = path.extname(base);
+  const candidates: string[] = [];
+  if (SOURCE_EXTENSIONS.includes(extension)) {
+    for (const twin of TYPESCRIPT_TWINS[extension] ?? []) {
+      candidates.push(base.slice(0, -extension.length) + twin);
+    }
+    candidates.push(base);
+  }
+  for (const each of SOURCE_EXTENSIONS) candidates.push(base + each);
+  for (const each of SOURCE_EXTENSIONS)
+    candidates.push(path.join(base, `index${each}`));
+  return candidates;
+}
+
+/** Follows relative imports (`./rules`, `../tables/users.js`). Package imports are not followed. */
+function createModuleLoader(compiler: TypeScript, cwd: string): ModuleLoader {
+  return (fromFile, specifier) => {
+    if (!specifier.startsWith(".")) return null;
+    const base = path.resolve(path.dirname(fromFile), specifier);
+    const target = listImportCandidates(base).find(isFile);
+    if (!target) return null;
+    try {
+      return getSourceModule(compiler, target, cwd);
+    } catch {
+      return null;
+    }
+  };
+}
+
+type CascadeSearch = {
+  /** The files with at least one `defineCascade(...)` call in code. */
+  modules: SourceModule[];
+  /** How many source files were looked at. */
+  searched: number;
+  /** Files and folders that could not be read, so a call may have been missed. */
+  problems: string[];
+};
+
+/**
+ * Searches `functionsDir` and its subfolders for every file that calls
+ * `defineCascade(...)`. Skips generated code, tests, and nested components
+ * (a subfolder with its own `convex.config.ts` has its own rules).
+ */
+function findCascadeModules(
+  compiler: TypeScript,
+  functionsDir: string,
+  cwd: string,
+): CascadeSearch {
+  const search: CascadeSearch = { modules: [], searched: 0, problems: [] };
+  const visited = new Set<string>();
+
+  const visitDirectory = (dir: string) => {
+    let entries: fs.Dirent[];
+    try {
+      const real = fs.realpathSync(dir);
+      if (visited.has(real)) return;
+      visited.add(real);
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      search.problems.push(
+        `could not list ${describePath(dir, cwd)} (${describeError(error)})`,
+      );
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.name.startsWith(".") || SKIPPED_DIRECTORIES.has(entry.name))
+        continue;
+      let directory = entry.isDirectory();
+      if (entry.isSymbolicLink()) {
+        const target = fs.statSync(full, { throwIfNoEntry: false });
+        if (!target && isSourceFileName(entry.name)) {
+          search.problems.push(
+            `could not read ${describePath(full, cwd)} (broken link)`,
+          );
+        }
+        if (!target) continue;
+        directory = target.isDirectory();
+      }
+      if (directory) {
+        if (!findFileNamed(full, CONFIG_NAMES)) visitDirectory(full);
+        continue;
+      }
+      if (!isSourceFileName(entry.name)) continue;
+      search.searched++;
+      try {
+        if (!getSourceEntry(full).mentionsCascade) continue;
+        const module = getSourceModule(compiler, full, cwd);
+        if (listCascadeCalls(module).length > 0) {
+          search.modules.push(module);
+        } else if (module.syntaxError) {
+          search.problems.push(
+            `${module.label} mentions defineCascade but has a syntax error (${module.syntaxError})`,
+          );
+        }
+      } catch (error) {
+        search.problems.push(
+          `could not read ${describePath(full, cwd)} (${describeError(error)})`,
+        );
+      }
+    }
+  };
+
+  visitDirectory(functionsDir);
+  return search;
+}
+
+/**
+ * True when `dir` is a Convex component that does not install
+ * `@convex-dev/cascade-delete`. Such a component has its own tables and no way
+ * to call `defineCascade`, so it has no ON DELETE rules to bypass.
+ */
+function isComponentWithoutCascade(
+  compiler: TypeScript,
+  dir: string,
+  cwd: string,
+): boolean {
+  const configPath = findFileNamed(dir, CONFIG_NAMES);
+  if (!configPath) return false;
+  try {
+    const config = getSourceModule(compiler, configPath, cwd);
+    if (config.syntaxError || listCalls(config, "defineComponent").length === 0)
+      return false;
+    return ![...config.imports.values()].some(({ specifier }) =>
+      specifier.includes("cascade-delete"),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function createFailure(...reasons: string[]): DiscoveryResult {
+  return { status: "incomplete", tables: new Set(), reasons };
+}
+
+function discover(
+  compiler: TypeScript,
+  file: string,
+  cwd: string,
+  opts: DiscoveryOptions,
+): DiscoveryResult {
+  // A path the user configured must exist: a typo is an error, never "no rules".
+  let schemaPath: string | null = null;
+  let cascadePath: string | null = null;
+  if (opts.schemaFile !== undefined) {
+    schemaPath = path.resolve(cwd, opts.schemaFile);
+    if (!isFile(schemaPath)) {
+      return createFailure(
+        `the schemaFile option "${opts.schemaFile}" is not a file (looked at ${schemaPath}); fix the path`,
+      );
+    }
+  }
+  if (opts.cascadeFile !== undefined) {
+    cascadePath = path.resolve(cwd, opts.cascadeFile);
+    if (!isFile(cascadePath)) {
+      return createFailure(
+        `the cascadeFile option "${opts.cascadeFile}" is not a file (looked at ${cascadePath}); fix the path`,
+      );
+    }
+  }
+
+  let functionsDir = schemaPath ? path.dirname(schemaPath) : null;
+  if (!functionsDir) {
+    const found = findFunctionsDir(path.dirname(cascadePath ?? file));
+    if (found && "problem" in found) return createFailure(found.problem);
+    functionsDir = found?.dir ?? null;
+  }
+  if (!functionsDir) {
+    return {
+      status: "none",
       tables: new Set(),
-      reasons: [`schema.ts not found alongside "${path.basename(cascadePath)}"`],
+      reasons: [
+        `no Convex functions directory was found above ${describePath(cascadePath ?? file, cwd)} (looked for convex.config.ts, convex.json, or a convex/ folder with schema.ts next to package.json); set { schemaFile: "path/to/schema.ts" }`,
+      ],
     };
   }
 
-  const schemaMtime = fs.statSync(schemaPath).mtimeMs;
-  const cascadeMtime = fs.statSync(cascadePath).mtimeMs;
-  const key = `${schemaPath}\0${cascadePath}`;
-  const cached = discoveryCache.get(key);
-  if (cached && cached.schemaMtime === schemaMtime && cached.cascadeMtime === cascadeMtime) {
-    return cached.result;
+  const key = [functionsDir, schemaPath, cascadePath, cwd].join("\0");
+  const cached = resultCache.get(key);
+  if (cached && Date.now() - cached.at < CACHE_MS) return cached.value;
+  const remember = (value: DiscoveryResult) => {
+    resultCache.set(key, { at: Date.now(), value });
+    return value;
+  };
+
+  let search: CascadeSearch;
+  if (cascadePath) {
+    try {
+      search = {
+        modules: [getSourceModule(compiler, cascadePath, cwd)],
+        searched: 1,
+        problems: [],
+      };
+    } catch (error) {
+      return remember(
+        createFailure(
+          `could not read the cascadeFile "${opts.cascadeFile}" (${describeError(error)})`,
+        ),
+      );
+    }
+    if (listCascadeCalls(search.modules[0]).length === 0) {
+      return remember(
+        createFailure(
+          `the cascadeFile "${opts.cascadeFile}" does not call defineCascade(...); point the option at the file that does`,
+        ),
+      );
+    }
+  } else {
+    search = findCascadeModules(compiler, functionsDir, cwd);
+    if (search.modules.length === 0 && search.problems.length === 0) {
+      if (isComponentWithoutCascade(compiler, functionsDir, cwd)) {
+        return remember({ status: "ok", tables: new Set(), reasons: [] });
+      }
+      return remember({
+        status: "none",
+        tables: new Set(),
+        reasons: [
+          `no defineCascade(...) call was found in the ${search.searched} source file(s) under ${describePath(functionsDir, cwd)}/; if the call is somewhere else, set { cascadeFile: "path/to/file.ts" }`,
+        ],
+      });
+    }
+    if (search.modules.length === 0)
+      return remember(createFailure(...search.problems));
   }
 
-  const result = analyzeProtectedTables(
-    fs.readFileSync(schemaPath, "utf8"),
-    fs.readFileSync(cascadePath, "utf8"),
+  schemaPath ??= findFileNamed(functionsDir, SCHEMA_NAMES);
+  if (!schemaPath) {
+    return remember(
+      createFailure(
+        `schema.ts was not found in ${describePath(functionsDir, cwd)}/; set { schemaFile: "path/to/schema.ts" }`,
+        ...search.problems,
+      ),
+    );
+  }
+  let schemaModule: SourceModule;
+  try {
+    schemaModule = getSourceModule(compiler, schemaPath, cwd);
+  } catch (error) {
+    return remember(
+      createFailure(
+        `could not read ${describePath(schemaPath, cwd)} (${describeError(error)})`,
+        ...search.problems,
+      ),
+    );
+  }
+
+  const result = analyzeModules(
+    schemaModule,
+    search.modules,
+    createModuleLoader(compiler, cwd),
   );
-  discoveryCache.set(key, { schemaMtime, cascadeMtime, result });
-  return result;
+  if (search.problems.length === 0) return remember(result);
+  return remember({
+    status: "incomplete",
+    tables: result.tables,
+    reasons: [...search.problems, ...result.reasons],
+  });
+}
+
+/**
+ * Discovers the protected parent tables for the code in `fromFile`: finds the
+ * Convex functions directory it belongs to, reads that directory's `schema.ts`,
+ * and reads every `defineCascade(...)` call in it.
+ *
+ * Only `status: "ok"` means the tables are known. Anything that could not be
+ * found or read comes back as `"incomplete"` or `"none"` with `reasons` that say
+ * what and how to fix it: a misconfigured option is never treated as "no rules".
+ */
+export function discoverProtectedTablesDetailed(
+  fromFile: string,
+  opts: DiscoveryOptions = {},
+): DiscoveryResult {
+  const cwd = path.resolve(opts.cwd ?? process.cwd());
+  const compiler = findTypeScript(cwd);
+  if (!compiler) return createFailure(TYPESCRIPT_MISSING);
+  try {
+    return discover(compiler, path.resolve(cwd, fromFile), cwd, opts);
+  } catch (error) {
+    return createFailure(
+      `reading the schema and rules failed (${describeError(error)})`,
+    );
+  }
 }
 
 /** Convenience wrapper returning only the set of discovered protected tables. */
 export function discoverProtectedTables(
   fromFile: string,
-  opts?: { schemaFile?: string; cascadeFile?: string; cwd?: string },
+  opts?: DiscoveryOptions,
 ): Set<string> {
   return discoverProtectedTablesDetailed(fromFile, opts).tables;
 }

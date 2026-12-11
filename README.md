@@ -195,12 +195,62 @@ export default [
 ];
 ```
 
-`recommended` auto-discovers protected parent tables from `convex/schema.ts` and
-`convex/cascade.ts`, flags direct `ctx.db.delete(...)` calls on them (both
-two-arg `ctx.db.delete("workspaces", id)` and, with typed linting, one-arg
-`ctx.db.delete(id)`), and skips `**/_generated/**` and `**/*.test.ts`. You can
-also pass explicit tables via
-`...cascadePlugin.recommended({ tables: ["workspaces", "users"] })`.
+The `no-direct-delete` rule reports a direct delete of a table that has ON
+DELETE rules pointing at it: `ctx.db.delete("workspaces", id)`,
+`ctx.db.table("workspaces").delete(id)` and, with
+[typed linting](https://typescript-eslint.io/getting-started/typed-linting/),
+`ctx.db.delete(id)`.
+
+**It works out the protected tables for you.** For each file it finds the Convex
+functions directory the file belongs to (the nearest folder with a
+`convex.config.ts`, else the `functions` folder named in `convex.json`, else
+`convex/` next to `package.json`), reads that folder's `schema.ts`, and reads
+every `defineCascade(...)` call in it, subfolders included. Rules and tables
+kept in a `const` or imported from a relative path are followed. It reads the
+files with the TypeScript parser, so `typescript` has to be installed (it is, if
+you lint TypeScript).
+
+**It fails closed.** A database delete the rule can't check is an error too,
+with a message that says what is missing:
+
+- _The rules can't be found or read_: no `defineCascade(...)` call, a
+  `schemaFile` / `cascadeFile` path that doesn't exist, an unreadable file, or
+  rules built in a way that can't be read from the source (for example imported
+  from a package). Fix what the message names, or list the tables yourself with
+  `tables`.
+- _Nothing says which table a delete hits_: the table name is a variable, or the
+  id is typed `any`. Without typed linting this includes every one-argument
+  `ctx.db.delete(id)`. Write the table name as a string literal
+  (`ctx.db.delete("reactions", id)`), give the id a real type, or call
+  `cascade.delete`.
+- _The delete isn't called where it's written_: `ids.map(ctx.db.delete)` or
+  `ctx.db.delete.bind(ctx.db)` hands the function to code the rule can't follow.
+  Call it directly.
+
+A project whose rules were all read and protect no table gets no reports. A
+local component that doesn't install `@convex-dev/cascade-delete` has no rules,
+so its deletes pass too.
+
+`cascadePlugin.recommended({...})` takes options:
+
+| Option        | What it does                                                                                                                                               |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tables`      | The protected tables, instead of discovering them: `{ tables: ["workspaces", "users"] }`. `{ tables: [] }` says no table has rules and turns the rule off. |
+| `schemaFile`  | Path to `schema.ts`, when it isn't found. The folder it is in is searched for `defineCascade(...)`.                                                        |
+| `cascadeFile` | Path to the one file that calls `defineCascade(...)`, when it lives outside the functions directory.                                                       |
+| `files`       | Globs of the files to check. Default: `**/convex/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}`. Set it when your functions aren't in a `convex/` folder.           |
+| `ignores`     | More globs to skip. `**/_generated/**` and `**/*.test.*` are always skipped.                                                                               |
+
+```js
+// Functions in backend/ instead of convex/:
+...cascadePlugin.recommended({ files: ["backend/**/*.{ts,js}"] }),
+```
+
+What it can't see: a delete through an alias the code hides from it. Without
+typed linting, only a writer named `db` (`ctx.db`, `db`) is recognized, so
+`const writer = ctx.db; writer.delete(...)` passes. With typed linting the
+writer is recognized by its type whatever it is called. The runtime guard above
+catches what lint can't.
 
 ## Return validators
 
