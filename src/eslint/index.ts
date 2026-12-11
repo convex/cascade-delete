@@ -87,13 +87,86 @@ function readMemberName(node: any): string | null {
   return readStaticString(node.property);
 }
 
-/** Without types: is this `db`, `ctx.db`, or the like? */
-function isDatabaseName(node: any): boolean {
+/** How many variables one lookup follows (`const a = b; const b = c; ...`). */
+const MAX_ALIASES = 5;
+
+/**
+ * Where an identifier gets its value, from ESLint's scope analysis: the one
+ * definition of the variable it refers to. Null for a global, an import seen
+ * from another file, or a name declared more than once.
+ */
+function findDefinition(identifier: any, sourceCode: any): any | null {
+  let scope: any;
+  try {
+    scope = sourceCode?.getScope?.(identifier) ?? null;
+  } catch {
+    return null;
+  }
+  for (; scope; scope = scope.upper) {
+    const variable = scope.set?.get(identifier.name);
+    if (variable) return variable.defs?.length === 1 ? variable.defs[0] : null;
+  }
+  return null;
+}
+
+/** The initializer of `const name = <init>` (or `let` / `var`), when `identifier` is that name. */
+function findInitializer(
+  identifier: any,
+  sourceCode: any,
+  constOnly = false,
+): any | null {
+  const definition = findDefinition(identifier, sourceCode);
+  if (definition?.type !== "Variable") return null;
+  if (constOnly && definition.parent?.kind !== "const") return null;
+  const declarator = definition.node;
+  return declarator?.id === definition.name ? (declarator.init ?? null) : null;
+}
+
+/** A string written out, or a `const` that holds one. */
+function readConstantString(
+  node: any,
+  sourceCode: any,
+  depth = 0,
+): string | null {
   const expression = unwrapExpression(node);
-  if (expression?.type === "Identifier")
-    return DATABASE_NAMES.has(expression.name);
-  const name = readMemberName(expression);
-  return name !== null && DATABASE_NAMES.has(name);
+  const literal = readStaticString(expression);
+  if (literal !== null) return literal;
+  if (expression?.type !== "Identifier" || depth >= MAX_ALIASES) return null;
+  // A `let` can be given another value later, so only a `const` is read.
+  const initializer = findInitializer(expression, sourceCode, true);
+  return initializer
+    ? readConstantString(initializer, sourceCode, depth + 1)
+    : null;
+}
+
+/**
+ * Going by how it is written: is this the database? `ctx.db`, `db`, or a
+ * variable that was given one (`const writer = ctx.db`, `const { db: writer } = ctx`,
+ * a `{ db: writer }` parameter).
+ */
+function isDatabaseExpression(node: any, sourceCode: any, depth = 0): boolean {
+  const expression = unwrapExpression(node);
+  const member = readMemberName(expression);
+  if (member !== null) return DATABASE_NAMES.has(member);
+  if (expression?.type !== "Identifier") return false;
+  if (DATABASE_NAMES.has(expression.name)) return true;
+  if (depth >= MAX_ALIASES) return false;
+
+  const definition = findDefinition(expression, sourceCode);
+  // `{ db: writer }` in a declaration or a parameter list.
+  let bound = definition?.name;
+  if (
+    bound?.parent?.type === "AssignmentPattern" &&
+    bound.parent.left === bound
+  )
+    bound = bound.parent;
+  const property = bound?.parent;
+  if (property?.type === "Property" && property.value === bound)
+    return DATABASE_NAMES.has(readPropertyKey(property) ?? "");
+  const initializer = findInitializer(expression, sourceCode);
+  return initializer
+    ? isDatabaseExpression(initializer, sourceCode, depth + 1)
+    : false;
 }
 
 /** `receiver.table(argument)`, the Convex call that scopes a database to one table. */
@@ -283,28 +356,54 @@ function readScopedWriterTables(
 type Receiver = {
   /** The type of the writer, when types are on and it resolved to one. */
   writerType: any;
-  /** Without a usable type: the `name` in `db.table(name)`, when written that way. */
+  /** The `name` in `db.table(name)`, when the writer is one scoped to a table that way. */
   tableArgument: any;
 };
+
+/** What the rule reads a file with: types when typed linting is on, and ESLint's scopes. */
+type Sources = { types: TypeInfo | null; sourceCode: any };
+
+/**
+ * The `name` of `db.table(name)` when `node` is that call on a database, or a
+ * variable that holds one (`const users = ctx.db.table("users")`).
+ */
+function findTableArgument(
+  node: any,
+  sources: Sources,
+  depth: number,
+): any | null {
+  // `depth` counts every variable followed, here and in findReceiver, so a
+  // variable defined in terms of itself cannot loop.
+  if (depth >= MAX_ALIASES) return null;
+  const tableCall = findTableCall(node);
+  if (tableCall) {
+    return findReceiver(tableCall.receiver, sources, depth + 1)
+      ? tableCall.argument
+      : null;
+  }
+  const expression = unwrapExpression(node);
+  if (expression?.type !== "Identifier") return null;
+  const initializer = findInitializer(expression, sources.sourceCode);
+  return initializer
+    ? findTableArgument(initializer, sources, depth + 1)
+    : null;
+}
 
 /** Decides whether `.delete` is being called on a Convex database writer. */
 function findReceiver(
   objectNode: any,
-  types: TypeInfo | null,
+  sources: Sources,
+  depth = 0,
 ): Receiver | null {
-  if (types) {
-    const writerType = findWriterType(objectNode, types);
+  const tableArgument = findTableArgument(objectNode, sources, depth);
+  if (sources.types) {
+    const writerType = findWriterType(objectNode, sources.types);
     if (writerType === "exempt") return null;
-    if (writerType !== "unsure") return { writerType, tableArgument: null };
+    if (writerType !== "unsure") return { writerType, tableArgument };
   }
   // No types, a receiver typed `any`, or a type of the app's own: go by how it is written.
-  const tableCall = findTableCall(objectNode);
-  if (tableCall) {
-    return isDatabaseName(tableCall.receiver)
-      ? { writerType: null, tableArgument: tableCall.argument }
-      : null;
-  }
-  return isDatabaseName(objectNode)
+  if (tableArgument) return { writerType: null, tableArgument };
+  return isDatabaseExpression(objectNode, sources.sourceCode)
     ? { writerType: null, tableArgument: null }
     : null;
 }
@@ -317,12 +416,12 @@ function findReceiver(
 function findTargetTables(
   call: any,
   receiver: Receiver,
-  types: TypeInfo | null,
+  { types, sourceCode }: Sources,
 ): Set<string> | null {
   const [first, second] = call.arguments;
   const nameArgument = receiver.tableArgument ?? (second ? first : null);
   if (nameArgument) {
-    const literal = readStaticString(nameArgument);
+    const literal = readConstantString(nameArgument, sourceCode);
     if (literal !== null) return new Set([literal]);
   }
   if (!types) return null;
@@ -354,7 +453,8 @@ function findTargetTables(
  * writer? The pattern's value is `ctx.db` in `const { delete: d } = ctx.db`,
  * and the `db` property in `const { db: { delete: d } } = ctx`.
  */
-function isWriterPattern(pattern: any, types: TypeInfo | null): boolean {
+function isWriterPattern(pattern: any, sources: Sources): boolean {
+  const { types } = sources;
   let holder = pattern;
   if (
     holder.parent?.type === "AssignmentPattern" &&
@@ -363,12 +463,12 @@ function isWriterPattern(pattern: any, types: TypeInfo | null): boolean {
     holder = holder.parent; // `{ delete: d } = fallback`
   const parent = holder.parent;
   if (parent?.type === "VariableDeclarator" && parent.id === holder) {
-    if (parent.init) return findReceiver(parent.init, types) !== null;
+    if (parent.init) return findReceiver(parent.init, sources) !== null;
   } else if (
     parent?.type === "AssignmentExpression" &&
     parent.left === holder
   ) {
-    return findReceiver(parent.right, types) !== null;
+    return findReceiver(parent.right, sources) !== null;
   }
   // A nested pattern or a parameter: there is no expression, only a type and maybe a key.
   if (types) {
@@ -463,6 +563,7 @@ export const noDirectDelete = {
       checker && typeof tsNodeMap?.get === "function"
         ? { checker, tsNodeMap, program: services.program }
         : null;
+    const sources: Sources = { types, sourceCode: context.sourceCode };
 
     /** Reports a delete that cannot be checked: unknown protected tables, or an unknown target. */
     const reportUnverifiable = (node: any, why: string) => {
@@ -501,7 +602,7 @@ export const noDirectDelete = {
         const called =
           parent?.type === "CallExpression" && parent.callee === outer;
         if (called && !pickedAtRunTime) return; // a plain call: see CallExpression
-        if (!findReceiver(node.object, types)) return;
+        if (!findReceiver(node.object, sources)) return;
         if (!pickedAtRunTime) {
           reportUnverifiable(
             node,
@@ -527,7 +628,7 @@ export const noDirectDelete = {
         const pickedAtRunTime =
           node.computed && key === null && node.key?.type !== "Literal";
         if (key !== "delete" && !pickedAtRunTime) return;
-        if (!isWriterPattern(node.parent, types)) return;
+        if (!isWriterPattern(node.parent, sources)) return;
         if (pickedAtRunTime) {
           const keys = types
             ? readTableNames(findType(node.key, types), types.checker)
@@ -560,14 +661,14 @@ export const noDirectDelete = {
 
         if (readMemberName(callee) !== "delete" || node.arguments.length === 0)
           return;
-        const receiver = findReceiver(callee.object, types);
+        const receiver = findReceiver(callee.object, sources);
         if (!receiver) return;
 
         const discovery = getDiscovery();
         // Discovery succeeded and nothing is protected: there is nothing to bypass.
         if (discovery.status === "ok" && discovery.tables.size === 0) return;
 
-        const targets = findTargetTables(node, receiver, types);
+        const targets = findTargetTables(node, receiver, sources);
         const hit = [...(targets ?? [])].find((table) =>
           discovery.tables.has(table),
         );

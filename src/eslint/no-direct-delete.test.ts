@@ -786,6 +786,27 @@ describe("no-direct-delete: db.table(name).delete(id) through variables", () => 
     expect(messages[8].message).toContain('"users"');
   });
 
+  test("variables defined in terms of themselves or each other end the lookup", () => {
+    const messages = lintUntyped(`
+      export async function remove(ctx, id) {
+        const loop = loop.table("workspaces");
+        await loop.delete(id);
+        const one = two;
+        const two = one;
+        await one.delete("workspaces", id);
+        await ctx.db.table(one).delete(id);                // line 8
+        const a = ctx.db;
+        const b = a;
+        const c = b;
+        await c.table("workspaces").delete(id);            // line 12
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [8, "unverifiable-delete"],
+      [12, "no-direct-delete"],
+    ]);
+  });
+
   test("with types, a stored table writer is checked by its type, and an any-typed one by how it is written", () => {
     const messages = lintTyped(`
       import type { GenericDatabaseWriterWithTable } from "convex/server";

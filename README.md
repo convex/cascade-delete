@@ -164,7 +164,8 @@ export default [
 
 The `no-direct-delete` rule reports a direct delete of a table that has ON
 DELETE rules pointing at it: `ctx.db.delete("workspaces", id)`,
-`ctx.db.table("workspaces").delete(id)` and, with
+`ctx.db.table("workspaces").delete(id)` (also when the table writer is kept in
+a variable first, or the name is a `const` string) and, with
 [typed linting](https://typescript-eslint.io/getting-started/typed-linting/),
 `ctx.db.delete(id)`.
 
@@ -257,15 +258,15 @@ is reported, because the rule can't tell it from a broken setup: give it
 
 What it still can't see:
 
-- _A writer under another name, without typed linting._ Only `db` and `innerDb`
-  (`ctx.db`, `db`) are recognized by name, so
-  `const writer = ctx.db; writer.delete(...)` and
-  `const { db: writer } = ctx; writer.delete(...)` pass. With typed linting the
-  writer is recognized by its type whatever it is called. A hand-written type
-  that isn't Convex's is checked by name, as without types.
-- _A delete reached through reflection or a helper._ `Reflect.get(ctx.db,
-  "delete")`, or handing `ctx.db` to a function that deletes through a parameter
-  with another name and no writer type.
+- _A writer the file doesn't show, without typed linting._ `db` and `innerDb`
+  are recognized by name, and a variable is followed back to where it was set
+  (`const writer = ctx.db`, `const { db: writer } = ctx`,
+  `const users = ctx.db.table("users")`). A writer that arrives as a function
+  parameter with another name, or sits in an object or class field, is not
+  seen. With typed linting the writer is recognized by its type whatever it is
+  called. A hand-written type that isn't Convex's is checked by name, as
+  without types.
+- _A delete reached through reflection._ `Reflect.get(ctx.db, "delete")`.
 - _Rules changed from another file._ A rules object that a different file
   imports and writes to, or that is changed after a function returns it, is read
   as declared.
