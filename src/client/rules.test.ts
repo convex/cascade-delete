@@ -566,6 +566,18 @@ const fieldless = {
   mixedAny: defineTable(
     v.union(v.object({ userId: v.id("users") }), v.record(v.string(), v.any())),
   ),
+  // The same when the record's key takes a literal as well: one named key
+  // doesn't give the other rows a field.
+  byUserOrGuest: defineTable(v.record(v.union(v.id("users"), v.literal("guest")), v.number())),
+  ownerByUserOrGuest: defineTable(
+    v.record(v.union(v.id("users"), v.literal("guest")), v.id("users")),
+  ),
+  mixedKeyed: defineTable(
+    v.union(
+      v.object({ userId: v.id("users") }),
+      v.record(v.union(v.id("_storage"), v.literal("default")), v.string()),
+    ),
+  ),
   // The same, where TypeScript sees only `any`.
   looseUnion: defineTable(v.union(v.object({ userId: v.id("users") }), v.any())),
   hiddenInRecord: defineTable(v.record(v.string(), v.union(v.id("users"), v.any()))),
@@ -575,6 +587,9 @@ const fieldless = {
   notesOrCounts: defineTable(
     v.union(v.object({ note: v.string() }), v.record(v.string(), v.any())),
   ),
+  byFileOrDefault: defineTable(
+    v.record(v.union(v.id("_storage"), v.literal("default")), v.string()),
+  ),
 };
 const fieldlessSchema = defineSchema(fieldless);
 type FieldlessRules = CascadeRules<DataModelOf<typeof fieldlessSchema>>;
@@ -582,9 +597,17 @@ type FieldlessRules = CascadeRules<DataModelOf<typeof fieldlessSchema>>;
 type Satisfies<T extends keyof FieldlessRules, Rules> = Rules extends FieldlessRules[T] ? true : false;
 
 describe("the rule type and resolvePlan agree on tables whose rows aren't all objects", () => {
-  const REJECTED_BY_BOTH = ["byName", "byUser", "mixed", "mixedAny"] as const;
+  const REJECTED_BY_BOTH = [
+    "byName",
+    "byUser",
+    "mixed",
+    "mixedAny",
+    "byUserOrGuest",
+    "ownerByUserOrGuest",
+    "mixedKeyed",
+  ] as const;
   const REJECTED_AT_STARTUP_ONLY = ["looseUnion", "hiddenInRecord"] as const;
-  const NO_RULES = ["counts", "loose", "notesOrCounts"] as const;
+  const NO_RULES = ["counts", "loose", "notesOrCounts", "byFileOrDefault"] as const;
   const load = (table: keyof typeof fieldless, rules: unknown) => {
     const schema = defineSchema({ users: fieldless.users, [table]: fieldless[table] });
     try {
@@ -632,6 +655,8 @@ describe("the rule type and resolvePlan agree on tables whose rows aren't all ob
           | Satisfies<T, Record<never, never>>
           | Satisfies<T, { userId: "noAction" }>
           | Satisfies<T, { userId: "cascade" }>
+          | Satisfies<T, { guest: "noAction" }>
+          | Satisfies<T, { guest: "cascade" }>
           | Satisfies<T, { [field: string]: "noAction" }>;
       }[keyof FieldlessRules]
     >().toEqualTypeOf<false>();

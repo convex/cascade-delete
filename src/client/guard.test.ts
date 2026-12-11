@@ -211,6 +211,61 @@ async function setup(noteBodies: string[] = ["a", "b"], name = "u") {
   return { t, id, counts };
 }
 
+describe("copying a guarded db", () => {
+  /** A db with a getter that can't be reconfigured and a setter with no getter, neither of them the guard's business. */
+  const fakeDb = (deleteBehindLockedGetter: boolean) => {
+    const deleted: unknown[][] = [];
+    const deleteRow = async (...args: unknown[]) => {
+      deleted.push(args);
+    };
+    const db: Record<string, unknown> = {
+      normalizeId: (table: string, id: string) => (id.startsWith(`${table}:`) ? id : null),
+    };
+    if (deleteBehindLockedGetter) {
+      Object.defineProperty(db, "delete", { get: () => deleteRow, enumerable: true });
+    } else {
+      db.delete = deleteRow;
+    }
+    Object.defineProperty(db, "system", { get: () => "system reader", enumerable: true });
+    Object.defineProperty(db, "onWrite", { set: () => {}, enumerable: true, configurable: true });
+    return { db, deleted, guarded: rules.wrapDB({ db } as any).db as any };
+  };
+
+  test("a spread, Object.assign and a descriptor copy leave the db's other properties as they are", async () => {
+    const { db, deleted, guarded } = fakeDb(false);
+    expect({ ...guarded }.system).toBe("system reader");
+    expect(Object.assign({}, guarded).system).toBe("system reader");
+    const own = Object.getOwnPropertyDescriptors(guarded);
+    expect(own.system).toEqual(Object.getOwnPropertyDescriptor(db, "system"));
+    expect(own.onWrite).toEqual(Object.getOwnPropertyDescriptor(db, "onWrite"));
+    expect(own.onWrite.get).toBeUndefined();
+    // The copies are as guarded as the db.
+    for (const copy of [{ ...guarded }, Object.assign({}, guarded), Object.defineProperties({}, own)]) {
+      await expect(copy.delete("users", "users:1")).rejects.toSatisfy(isDirectDeleteError);
+      expect(copy.system).toBe("system reader");
+    }
+    expect(deleted).toEqual([]);
+  });
+
+  test("a delete behind a getter that can't be replaced: a copy is refused by name, and calls stay guarded", async () => {
+    const { deleted, guarded } = fakeDb(true);
+    for (const copy of [
+      () => ({ ...guarded }),
+      () => Object.assign({}, guarded),
+      () => Object.getOwnPropertyDescriptors(guarded),
+      () => Object.getOwnPropertyDescriptor(guarded, "delete"),
+    ]) {
+      expect(copy).toThrow(
+        /^cascade\.wrapDB can't .*"delete".*non-configurable getter.*configurable: true/s,
+      );
+    }
+    await expect(guarded.delete("users", "users:1")).rejects.toSatisfy(isDirectDeleteError);
+    await guarded.delete("notes", "notes:1");
+    expect(deleted).toEqual([["notes", "notes:1"]]);
+    expect(guarded.system).toBe("system reader");
+  });
+});
+
 describe("isDirectDeleteError", () => {
   const relations = [
     { child: "notes", field: "userId", parent: "users", action: "cascade", index: "by_userId", clear: null },
