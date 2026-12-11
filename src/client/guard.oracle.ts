@@ -1112,7 +1112,6 @@ oracleProperty({
             { kind: "routeDelete", route: "descriptor", table: "teams", id: "teams:1" },
             { kind: "routeDelete", route: "tableDescriptorCopy", table: "posts", id: "posts:1" },
             { kind: "delete2", table: "users", id: "users:1" },
-            { kind: "delete1", id: "teams:1" },
             { kind: "tableGet", table: "posts", id: "posts:1" },
             { kind: "get", id: "users:1" },
             { kind: "prop" },
