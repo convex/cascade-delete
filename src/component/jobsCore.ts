@@ -24,6 +24,24 @@ function rowKeyOf(frame: Frame): string | undefined {
   return frame.kind === "row" ? `${frame.table}:${frame.id}` : undefined;
 }
 
+/** Identifies a sweep's range within a job, so the same range isn't queued twice. */
+function rangeKeyOf(frame: Frame): string | undefined {
+  return frame.kind === "range" ? `range:${JSON.stringify(frame.ops)}` : undefined;
+}
+
+async function pushFrames(ctx: MutationCtx, jobId: Id<"jobs">, frames: Frame[]) {
+  const top = await topFrame(ctx, jobId);
+  let seq = top ? top.seq + 1 : 0;
+  for (const frame of frames) {
+    await ctx.db.insert("frames", {
+      jobId,
+      seq: seq++,
+      frame,
+      rowKey: rowKeyOf(frame) ?? rangeKeyOf(frame),
+    });
+  }
+}
+
 async function activeJob(ctx: QueryCtx, dedupKey: string) {
   const recent = await ctx.db
     .query("jobs")
@@ -95,7 +113,27 @@ export async function startHandler(
   },
 ) {
   const existing = await activeJob(ctx, args.dedupKey);
-  if (existing) return existing._id;
+  if (existing) {
+    // Joining never drops work: the caller's frames go on top of the job's
+    // stack, except a range the job is already going to sweep.
+    const fresh: Frame[] = [];
+    for (const frame of args.frames) {
+      const key = rangeKeyOf(frame);
+      const queued =
+        key !== undefined &&
+        (await ctx.db
+          .query("frames")
+          .withIndex("by_job_rowKey", (q) => q.eq("jobId", existing._id).eq("rowKey", key))
+          .first());
+      if (!queued) fresh.push(frame);
+    }
+    await pushFrames(ctx, existing._id, fresh);
+    if (args.counts.deleted > 0 || args.counts.nulled > 0) {
+      const p = await progressOf(ctx, existing._id);
+      await ctx.db.patch("progress", p._id, { ...addCounts(p, args.counts), steps: p.steps + 1 });
+    }
+    return existing._id;
+  }
   const jobId = await ctx.db.insert("jobs", {
     target: args.target,
     dedupKey: args.dedupKey,
@@ -108,9 +146,7 @@ export async function startHandler(
     metadata: args.metadata,
     startedAt: Date.now(),
   });
-  for (const [seq, frame] of args.frames.entries()) {
-    await ctx.db.insert("frames", { jobId, seq, frame, rowKey: rowKeyOf(frame) });
-  }
+  await pushFrames(ctx, jobId, args.frames);
   await ctx.db.insert("progress", { jobId, ...args.counts, steps: 1 });
   await enqueueStep(ctx, { _id: jobId, gen: 0, stepHandle: args.stepHandle });
   return jobId;
@@ -177,11 +213,7 @@ export async function commitHandler(
       }
     }
   }
-  const top = await topFrame(ctx, job._id);
-  let seq = top ? top.seq + 1 : 0;
-  for (const frame of args.pushed) {
-    await ctx.db.insert("frames", { jobId: job._id, seq: seq++, frame, rowKey: rowKeyOf(frame) });
-  }
+  await pushFrames(ctx, job._id, args.pushed);
   const p = await progressOf(ctx, job._id);
   await ctx.db.patch("progress", p._id, {
     ...addCounts(p, args.counts),
@@ -334,7 +366,7 @@ export async function listHandler(
         : state !== undefined
           ? await ctx.db
               .query("jobs")
-              .withIndex("by_state_finishedAt", (q) => q.eq("state", state))
+              .withIndex("by_state", (q) => q.eq("state", state))
               .order("desc")
               .take(n)
           : await ctx.db.query("jobs").order("desc").take(n);
@@ -365,7 +397,7 @@ export async function listPageHandler(
         : state !== undefined
           ? await ctx.db
               .query("jobs")
-              .withIndex("by_state_finishedAt", (q) => q.eq("state", state))
+              .withIndex("by_state", (q) => q.eq("state", state))
               .order("desc")
               .paginate({ numItems: clamped, cursor })
           : await ctx.db.query("jobs").order("desc").paginate({ numItems: clamped, cursor });
@@ -470,7 +502,8 @@ export async function cleanupHandler(
   return await cleanupBatch(
     ctx,
     args.olderThanMs ?? DEFAULT_RETENTION_MS,
-    Math.min(args.maxDeletes ?? 256, 1000),
+    // At least 1: a batch that may delete nothing would report `hasMore` forever.
+    Math.max(1, Math.min(Math.floor(args.maxDeletes ?? 256), 1000) || 1),
   );
 }
 

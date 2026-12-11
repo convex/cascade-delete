@@ -5,7 +5,10 @@ import { vBlockedBy, vFrame, vState, vTarget } from "./shared.js";
 export default defineSchema({
   jobs: defineTable({
     target: vTarget,
-    /** `row:<id>` or `range:<table>:<index>`. At most one active job per key. */
+    /**
+     * `row:<id>` or `range:<table>:<index>`. At most one active job per key: a
+     * second sweep of the same table and index adds its range to the first.
+     */
     dedupKey: v.string(),
     state: vState,
     /** Bumped by cancel and retry, so a stale step or callback does nothing. */
@@ -23,6 +26,8 @@ export default defineSchema({
     finishedAt: v.optional(v.number()),
   })
     .index("by_dedupKey", ["dedupKey"])
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes -- by_state lists newest first (_creationTime); by_state_finishedAt is cleanup's cutoff scan
+    .index("by_state", ["state"])
     .index("by_state_finishedAt", ["state", "finishedAt"])
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes -- by_table sorts by _creationTime; by_table_state sorts by state
     .index("by_table", ["target.table"])
@@ -33,13 +38,20 @@ export default defineSchema({
     jobId: v.id("jobs"),
     seq: v.number(),
     frame: vFrame,
-    /** `table:id` for row frames, used to detect deep cycles on commit. */
+    /**
+     * `table:id` for row frames, used to detect deep cycles on commit;
+     * `range:<ops>` for range frames, so a job never queues one range twice.
+     */
     rowKey: v.optional(v.string()),
   })
     .index("by_job_seq", ["jobId", "seq"])
     .index("by_job_rowKey", ["jobId", "rowKey"]),
 
-  /** Counters, kept apart from jobs so status readers don't re-run on them. */
+  /**
+   * Counters, kept apart from jobs so readers of `jobs` alone (`active`, and
+   * so `isDeleting`) don't re-run on every batch. `status`, `statusFor` and
+   * the lists read these too, and do re-run as the counters move.
+   */
   progress: defineTable({
     jobId: v.id("jobs"),
     deleted: v.number(),

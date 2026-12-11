@@ -10,7 +10,8 @@ export const vRangeOp = v.object({
     v.literal("lte"),
   ),
   field: v.string(),
-  value: v.any(),
+  /** Absent for `undefined`, which Convex can't send as a value: `q.eq("deletedAt", undefined)`. */
+  value: v.optional(v.any()),
 });
 export type RangeOp = Infer<typeof vRangeOp>;
 
@@ -30,7 +31,9 @@ export type Target = Infer<typeof vTarget>;
  * One entry on a job's stack.
  * - `row`: a row whose children are being cleared. A root row (one the app
  *   asked to delete, or one matched by a range) was deleted when it was
- *   reached; any other row is deleted once all its children are gone.
+ *   reached; any other row is deleted once all its children are gone, and
+ *   only while it still points (`via.field`) at the row that condemned it
+ *   (`via.id`).
  * - `range`: the index range a `deleteRange` job is sweeping.
  */
 export const vFrame = v.union(
@@ -39,6 +42,7 @@ export const vFrame = v.union(
     table: v.string(),
     id: v.string(),
     root: v.boolean(),
+    via: v.optional(v.object({ field: v.string(), id: v.string() })),
   }),
   v.object({
     kind: v.literal("range"),
@@ -79,7 +83,9 @@ export type State = Infer<typeof vState>;
  * Every move a job's state can make, in one place.
  * - running → done: the last step found nothing left.
  * - running → blocked: a step hit a restrict relation.
- * - running → failed: steps kept failing (5 in a row) even at batch size 1.
+ * - running → failed: the fifth failed step in a row (by then at batch size
+ *   1), three steps in a row that changed nothing (a cycle the job can't see
+ *   the end of), or Workpool cancelling a step.
  * - running/blocked/failed → canceled: the app called cancel.
  * - blocked/failed → running: the app called retry.
  */
@@ -111,7 +117,7 @@ export const vStatus = v.object({
 });
 export type Status = Infer<typeof vStatus>;
 
-/** Writes per step to start with; failures shrink it toward 1, successes grow it back. */
+/** Writes per step to start with; each failure quarters it (down to 1), each success grows it back by half. */
 export const DEFAULT_BATCH_SIZE = 256;
 /** Failed steps in a row before a job is marked failed (never before reaching batch size 1). */
 export const MAX_FAILURES = 5;
