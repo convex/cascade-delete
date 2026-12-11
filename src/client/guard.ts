@@ -27,10 +27,11 @@ const CASCADE_GUARDS = Symbol.for("@convex-dev/cascade-delete/guards");
  * module agree.
  */
 const STEP_LISTENING = Symbol.for("@convex-dev/cascade-delete/stepListening");
-/** The guard that refused, for each `DirectDeleteError` still in the mutation that threw it. */
-const refusers = new WeakMap<object, AuthorizeDelete>();
+/** The guard that refused and the row it refused, for each `DirectDeleteError` still in the mutation that threw it. */
+const refusals = new WeakMap<object, { guard: AuthorizeDelete; row: string }>();
 const CONVEX_ERROR = Symbol.for("ConvexError");
-const DIRECT_DELETE = "directDelete";
+/** All of a `DirectDeleteError` that leaves the function: clients see `ConvexError` data. */
+const DIRECT_DELETE = "@convex-dev/cascade-delete:directDelete";
 
 type AuthorizeDelete = (
   table: string,
@@ -46,51 +47,53 @@ export type ProtectedRelationSummary = {
   action: Relation["action"];
 };
 
-type DirectDeleteData = {
-  kind: typeof DIRECT_DELETE;
-  table: string;
-  relations: ProtectedRelationSummary[];
-};
+type DirectDeleteData = { kind: typeof DIRECT_DELETE };
 
 /**
  * Thrown when app code (or a trigger handler) deletes a row directly, with
  * `ctx.db.delete(...)` or `ctx.db.table(...).delete(...)`, in a table that has
  * active ON DELETE rules (`cascade`, `setNull`, or `restrict`).
  *
- * A `ConvexError`, so its `table` and `relations` survive `ctx.runMutation`
- * and reach the client; check for it with `isDirectDeleteError`.
+ * A `ConvexError`, so `isDirectDeleteError` still knows it after
+ * `ctx.runMutation` and on the client. `ConvexError` data reaches browsers in
+ * production, so the data is one opaque tag: the table, its rules and the fix
+ * are in the message, which stays in the function logs, and in `table` and
+ * `relations` here, in the function that made the error.
  */
 export class DirectDeleteError extends ConvexError<DirectDeleteData> {
   readonly table: string;
   readonly relations: ReadonlyArray<ProtectedRelationSummary>;
 
   constructor(table: string, relations: ReadonlyArray<Relation>) {
-    const summary = relations.map(({ child, field, action }) => ({ child, field, action }));
-    super({ kind: DIRECT_DELETE, table, relations: summary });
+    super({ kind: DIRECT_DELETE });
     this.name = "DirectDeleteError";
-    this.message = `Cannot call ctx.db.delete() directly on "${table}" because it has ON DELETE rules (${summary
+    this.table = table;
+    this.relations = relations.map(({ child, field, action }) => ({ child, field, action }));
+    this.message = `Cannot call ctx.db.delete() directly on "${table}" because it has ON DELETE rules (${this.relations
       .map((r) => `${r.child}.${r.field}: ${r.action}`)
       .join(", ")}). Use cascade.delete(ctx, "${table}", id) instead.`;
-    this.table = table;
-    this.relations = summary;
   }
 }
 
 /**
  * True if `e` was thrown by `cascade.wrapDB` blocking a direct delete: in the
  * mutation that made it, in a caller of `ctx.runMutation`, or on the client.
- * Past the first of those Convex hands over a plain `ConvexError`, so this
- * also puts `table` and `relations` back on it where it can (not on a frozen
- * error; `e.data` has them either way). Never throws.
+ * Past the first of those Convex hands over a plain `ConvexError` with the
+ * tag and no `table` or `relations`: those are on a `DirectDeleteError`
+ * (`e instanceof DirectDeleteError`) only. Never changes `e`, and never throws.
  */
-export function isDirectDeleteError(e: unknown): e is DirectDeleteError {
-  if (typeof e !== "object" || e === null || !(CONVEX_ERROR in e)) return false;
-  const data = (e as { data?: Partial<DirectDeleteData> | null }).data;
-  if (data?.kind !== DIRECT_DELETE) return false;
-  // `Reflect.set` reports a field it can't write instead of throwing.
-  Reflect.set(e, "table", data.table);
-  Reflect.set(e, "relations", data.relations);
-  return true;
+export function isDirectDeleteError(e: unknown): e is ConvexError<DirectDeleteData> {
+  try {
+    return (
+      typeof e === "object" &&
+      e !== null &&
+      CONVEX_ERROR in e &&
+      (e as { data?: { kind?: unknown } | null }).data?.kind === DIRECT_DELETE
+    );
+  } catch {
+    // A Proxy or a getter that throws: not an error the guard made.
+    return false;
+  }
 }
 
 function findProtectedTable(
@@ -118,7 +121,9 @@ function override<T extends object>(target: T, overrides: Record<string, unknown
     get: (_target, prop) => read(prop),
     getOwnPropertyDescriptor(_target, prop) {
       const own = Reflect.getOwnPropertyDescriptor(target, prop);
-      return own && "value" in own ? { ...own, value: read(prop) } : own;
+      if (!own) return own;
+      // A getter of the target's would hand a copy the property this view overrides.
+      return "value" in own ? { ...own, value: read(prop) } : { ...own, get: () => read(prop) };
     },
   });
 }
@@ -187,9 +192,10 @@ export function wrapDBWithGuard<
           : undefined;
     const rels = plan.into.get(table as string);
     if (!rels || rels.length === 0) return;
-    if (activeKey !== `${table}\0${String(id)}`) {
+    const row = `${table}\0${String(id)}`;
+    if (activeKey !== row) {
       const refused = new DirectDeleteError(table as string, rels);
-      refusers.set(refused, authorizeSelf);
+      refusals.set(refused, { guard: authorizeSelf, row });
       throw refused;
     }
     activeKey = null;
@@ -281,10 +287,12 @@ export function stepDBFor<DM extends GenericDataModel>(ctx: {
       try {
         await authorized();
       } catch (e: any) {
-        // Refused by a guard the step couldn't authorize: a wrapper hides it.
-        // (A guard the step did authorize refuses only a trigger's delete.)
-        const refusedBy = refusers.get(e);
-        if (refusedBy && !guards.has(refusedBy) && e.table === table) {
+        // This row, refused by a guard the step couldn't authorize: a wrapper
+        // hides that guard. Any other refusal is of a trigger's own delete: by
+        // a guard the step did authorize, or of another row by a guard the
+        // trigger put on its own ctx.
+        const refusal = refusals.get(e);
+        if (refusal && refusal.row === `${table}\0${id}` && !guards.has(refusal.guard)) {
           throw new Error(
             `cascade.delete can't delete from "${table}": cascade.wrapDB guards this ctx.db, but a wrapper around it passed on only { db } and answers db.normalizeId itself, so the cascade step can't reach the guard and the guard refused the step's own delete. Fix the wrapper: pass on the whole ctx that cascade.wrapDB returned, as in customCtx((ctx) => yourWrapper(cascade.wrapDB(ctx))), or have its normalizeId call the normalizeId of the db it wraps.`,
           );

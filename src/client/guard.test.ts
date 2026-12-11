@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import { describe, expect, test } from "vitest";
+import { describe, expect, expectTypeOf, test } from "vitest";
 import { convexTest } from "convex-test";
 import {
   anyApi,
@@ -13,7 +13,7 @@ import {
   type GenericMutationCtx,
   type MutationBuilder,
 } from "convex/server";
-import { ConvexError, v } from "convex/values";
+import { ConvexError, convexToJson, v } from "convex/values";
 import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
 import { wrapDatabaseWriter } from "convex-helpers/server/rowLevelSecurity";
 import { Triggers } from "convex-helpers/server/triggers";
@@ -46,6 +46,14 @@ triggers.register("notes", async (ctx, change) => {
     await ctx.db.delete("users", change.oldDoc.userId);
   }
 });
+// The same mistake through a guard the handler put on its own ctx, on another
+// row of the table being deleted from.
+triggers.register("users", async (ctx, change) => {
+  if (change.operation === "delete" && change.oldDoc.name === "takes a friend along") {
+    const friend = await ctx.db.query("users").first();
+    if (friend) await rules.wrapDB(ctx).db.delete("users", friend._id);
+  }
+});
 
 const rawMutation = mutationGeneric as MutationBuilder<DataModel, "public">;
 const rawInternalMutation = internalMutationGeneric as MutationBuilder<DataModel, "internal">;
@@ -72,16 +80,14 @@ const stacks = {
 type Stack = keyof typeof stacks;
 const STACKS = Object.keys(stacks) as Stack[];
 
-const describeError = (e: any) => ({
-  isDirect: isDirectDeleteError(e),
-  table: e?.table,
-  relations: e?.relations,
-});
-const blocked = {
-  isDirect: true,
-  table: "users",
-  relations: [{ child: "notes", field: "userId", action: "cascade" }],
-};
+/** All a client gets of a `DirectDeleteError`, and all that crosses `ctx.runMutation`. */
+const TAG = { kind: "@convex-dev/cascade-delete:directDelete" } as const;
+const describeError = (e: any) => ({ isDirect: isDirectDeleteError(e), data: e?.data });
+const blocked = { isDirect: true, data: TAG };
+/** What the function that made the error has on top: the instance, and what it names. */
+const describeInstance = (e: unknown) =>
+  e instanceof DirectDeleteError ? { table: e.table, relations: e.relations, message: e.message } : null;
+const usersRelations = [{ child: "notes", field: "userId", action: "cascade" }];
 
 /** The functions of one stack: its cascade step, and mutations that delete a user each way. */
 function functionsFor(stack: Stack) {
@@ -127,6 +133,17 @@ function functionsFor(stack: Stack) {
           return null;
         } catch (e) {
           return describeError(e);
+        }
+      },
+    }),
+    [`${stack}_directAndInspect`]: mutation({
+      args,
+      handler: async (ctx, { id }) => {
+        try {
+          await ctx.db.delete("users", id);
+          return null;
+        } catch (e) {
+          return describeInstance(e);
         }
       },
     }),
@@ -178,11 +195,11 @@ const modules = {
   "/convex/fns.ts": async () => fns,
 };
 
-async function setup(noteBodies: string[] = ["a", "b"]) {
+async function setup(noteBodies: string[] = ["a", "b"], name = "u") {
   const t = convexTest(schema, modules);
   component.register(t);
   const id = await t.run(async (ctx) => {
-    const userId = await ctx.db.insert("users", { name: "u" });
+    const userId = await ctx.db.insert("users", { name });
     for (const body of noteBodies) await ctx.db.insert("notes", { userId, body });
     return userId;
   });
@@ -199,26 +216,60 @@ describe("isDirectDeleteError", () => {
     { child: "notes", field: "userId", parent: "users", action: "cascade", index: "by_userId", clear: null },
   ] as const;
 
-  test("never throws, even for a frozen error", () => {
+  test("never throws and never changes the error, even a frozen one", () => {
     const thrown = Object.freeze(new DirectDeleteError("users", relations));
     expect(isDirectDeleteError(thrown)).toBe(true);
     expect(thrown.table).toBe("users");
     // What arrives after ctx.runMutation or on a client: a plain ConvexError with the data.
-    const received = Object.freeze(new ConvexError(thrown.data));
-    expect(isDirectDeleteError(received)).toBe(true);
-    expect(received.data).toEqual({
-      kind: "directDelete",
-      table: "users",
-      relations: blocked.relations,
-    });
+    for (const received of [new ConvexError(thrown.data), Object.freeze(new ConvexError(thrown.data))]) {
+      const keys = Reflect.ownKeys(received);
+      expect(isDirectDeleteError(received)).toBe(true);
+      expect(Reflect.ownKeys(received)).toEqual(keys);
+      expect(received.data).toEqual(TAG);
+    }
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    expect(isDirectDeleteError(revoked.proxy)).toBe(false);
   });
 
-  test("puts table and relations back on the error a far side receives", () => {
-    const received: unknown = new ConvexError(new DirectDeleteError("users", relations).data);
-    expect(isDirectDeleteError(received) && [received.table, received.relations]).toEqual([
+  test("the data, which is what clients get, is the tag and names nothing in the schema", () => {
+    const thrown = new DirectDeleteError("users", relations);
+    expect(JSON.stringify(convexToJson(thrown.data))).toBe(JSON.stringify(TAG));
+    // The detail is in the message (the function logs) and on the instance.
+    expect(thrown.message).toMatch(
+      /Cannot call ctx\.db\.delete\(\) directly on "users".*notes\.userId: cascade.*cascade\.delete\(ctx, "users", id\)/,
+    );
+    expect([thrown.name, thrown.table, thrown.relations]).toEqual([
+      "DirectDeleteError",
       "users",
-      blocked.relations,
+      usersRelations,
     ]);
+  });
+
+  test("an app's own ConvexError is not taken for it", () => {
+    for (const data of [
+      { kind: "directDelete", table: "users", relations: usersRelations },
+      { kind: "directDelete" },
+      { tag: TAG.kind },
+      TAG.kind,
+    ]) {
+      expect([data, isDirectDeleteError(new ConvexError(data))]).toEqual([data, false]);
+    }
+  });
+
+  test("narrows to the tagged ConvexError, not to a DirectDeleteError", () => {
+    const received: unknown = new ConvexError(new DirectDeleteError("users", relations).data);
+    if (!isDirectDeleteError(received)) throw new Error("not recognized");
+    expectTypeOf(received).toEqualTypeOf<
+      ConvexError<{ kind: "@convex-dev/cascade-delete:directDelete" }>
+    >();
+    // @ts-expect-error table and relations are only on a DirectDeleteError instance
+    expect(received.table).toBeUndefined();
+    const thrown: unknown = new DirectDeleteError("users", relations);
+    if (!(thrown instanceof DirectDeleteError)) throw new Error("not an instance");
+    expectTypeOf(thrown.relations).toEqualTypeOf<
+      ReadonlyArray<{ child: string; field: string; action: "cascade" | "setNull" | "restrict" }>
+    >();
   });
 });
 
@@ -280,10 +331,19 @@ describe.each(STACKS)("cascade.wrapDB under the %s stack", (stack) => {
     expect(await t.mutation(fn("runAndCatch"), { id })).toEqual(blocked);
     // convex-test hands the test the error object the mutation threw, not a
     // copy sent to a client, so this only shows the error leaves the mutation
-    // intact. What a client receives is the oracle's serialization round trip
-    // (`crossFunctionBoundary` in guard.oracle.ts).
+    // with its data intact. What a client receives is the oracle's
+    // serialization round trip (`crossFunctionBoundary` in guard.oracle.ts).
     const outOfTheMutation = await t.mutation(fn("direct"), { id }).catch((e) => e);
     expect(describeError(outOfTheMutation)).toEqual(blocked);
+  });
+
+  test("the mutation that made the direct delete can read what was protected off the error", async () => {
+    const { t, id } = await setup();
+    expect(await t.mutation(fn("directAndInspect"), { id })).toEqual({
+      table: "users",
+      relations: usersRelations,
+      message: expect.stringMatching(/directly on "users".*notes\.userId: cascade/),
+    });
   });
 
   test.runIf(stack !== "hidesGuard")("cascade.delete deletes the row and what's under it", async () => {
@@ -310,6 +370,21 @@ describe.each(STACKS)("cascade.wrapDB under the %s stack", (stack) => {
       expect(await t.mutation(fn("removeAndCatch"), { id })).toEqual(blocked);
       await expect(t.mutation(fn("remove"), { id })).rejects.toSatisfy(isDirectDeleteError);
       expect(await counts()).toEqual({ users: 1, notes: 2 });
+    },
+  );
+
+  test.runIf(stack.startsWith("triggers") || stack === "rlsOverTriggersDbOnly")(
+    "a trigger's direct delete of another row, through a guard of its own, is a DirectDeleteError too",
+    async () => {
+      const { t, id, counts } = await setup([], "takes a friend along");
+      await t.run(async (ctx) => {
+        await ctx.db.insert("users", { name: "friend" });
+      });
+      expect(await t.mutation(fn("removeAndCatch"), { id })).toEqual(blocked);
+      const err: Error = await t.mutation(fn("remove"), { id }).catch((e) => e);
+      expect(describeError(err)).toEqual(blocked);
+      expect(err.message).toMatch(/Cannot call ctx\.db\.delete\(\) directly on "users"/);
+      expect(await counts()).toEqual({ users: 2, notes: 0 });
     },
   );
 });

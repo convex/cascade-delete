@@ -32,7 +32,7 @@ Validates every `v.id(...)` field in `schema` against `rules` at both TypeScript
 - `vDeleteResult`: Convex validator for `cascade.delete(...)` and `cascade.deleteRange(...)` return values (`{ status, jobId?, deleted, nulled }`).
 - `vStatus` / `vBlockedBy`: Convex validators for `cascade.status(...)`, `cascade.statusFor(...)`, and `cascade.list(...)` return values.
 - `isRestrictedError(err)`: type guard for inline `restrict` `ConvexError({ kind: "restricted", table, id, field, parentTable, parentId })`.
-- `DirectDeleteError` / `isDirectDeleteError(err)`: thrown by `cascade.wrapDB` when code calls `ctx.db.delete(...)` directly on a protected parent table.
+- `DirectDeleteError` / `isDirectDeleteError(err)`: thrown by `cascade.wrapDB` when code calls `ctx.db.delete(...)` directly on a protected parent table. The instance has `table` and `relations`, and its message names them. `isDirectDeleteError(err)` is also true after `ctx.runMutation` and on a client, where the error is a `ConvexError` whose data is only `{ kind: "@convex-dev/cascade-delete:directDelete" }`.
 
 ## `@convex-dev/cascade-delete/react`
 

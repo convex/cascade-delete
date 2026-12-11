@@ -64,12 +64,21 @@ export const cascade = rules.client(components.cascadeDelete, internal.cascade.s
     (field removed);
   - a field that holds ids any other way than one `v.id` (an array of ids, a
     union of different tables or types, ids nested in an object, array or
-    record) only takes `"noAction"`: a missing rule says why, and any other
-    action points to join tables;
+    record, a `v.id` beside a `v.any()`) only takes `"noAction"`: a missing
+    rule says why, and any other action points to join tables. Every `v.id`
+    written in the schema is read, so a `v.any()` hides only what is stored
+    in it, never a `v.id` written beside it;
+  - a field with a `v.any()` in it and no `v.id` of an app table owes no
+    rule, and accepts `"noAction"` and nothing else: it may hold ids, and
+    saying so changes nothing about the plan. A field with neither accepts no
+    rule;
   - a table defined as a union of objects is checked field by field like an
     object table, each field being the union of what its members let it hold;
-    a table with `v.record` rows that hold ids is rejected, since it has no
-    field to put a rule on;
+    a table with rows that have no named fields (`v.record` rows, or `v.any()`
+    rows beside object rows) is rejected when a `v.id` is written in it, since
+    those rows have no field to put a rule on. Convex itself refuses to deploy
+    such a table (a table is an object, a union of objects, or `v.any()`), so
+    this only shows up in tests;
   - a `cascade` path that leads into a `restrict` throws unless it is marked
     `{ action: "restrict", allowPartialBlock: true }` (Neon). Otherwise an agent
     copying a Postgres schema won't realise a big delete can stop half-way.
@@ -315,7 +324,13 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   table's id a required key, only allows `setNull` where the field can be null
   or missing, and only allows `"noAction"` where the ids aren't a single
   `v.id`. It demands exactly what `resolvePlan` accepts, field kind by field
-  kind (`src/client/rules.test.ts` holds the two together). `rules.client(internal.cascade.step)` in the same file as
+  kind (`src/client/rules.test.ts` holds the two together), with one stated
+  exception: where a validator has a `v.any()`, TypeScript sees `any` and
+  can't tell whether a `v.id` is written beside it, so the type accepts an
+  optional `"noAction"` there. `resolvePlan` accepts the same `"noAction"`
+  and nothing else, and adds the one thing the type can't: it asks for the
+  rule when a `v.id` is beside the `v.any()`. A table `resolvePlan` always
+  rejects (ids in `v.record` rows) is a type no rules object satisfies. `rules.client(internal.cascade.step)` in the same file as
   `export const step` compiles, but only because the client takes the step as a
   loose `FunctionReference<"mutation", "internal", any, any>`. The exact type was
   circular and came out as `unknown`.
@@ -369,8 +384,18 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   names no table (`ctx.db.delete(undefined, id)`, `ctx.db.table(undefined)`)
   is judged by the table its id belongs to, as Convex itself resolves it.
   `DirectDeleteError` is a `ConvexError`, so `isDirectDeleteError` still
-  recognizes it after `ctx.runMutation` and on the client, and its data (table
-  name, and the child, field and action of each rule) reaches clients. The
+  recognizes it after `ctx.runMutation` and on the client. `ConvexError` data
+  is sent to clients in production, past the redaction every other server
+  error gets, and a direct delete is a programming bug, so the data is one
+  opaque tag (`{ kind: "@convex-dev/cascade-delete:directDelete" }`) with no
+  table, field or action names. Those are in the message, which Convex logs
+  and redacts for production clients, and in `table` and `relations` on the
+  instance in the function that threw it; after `ctx.runMutation` only the tag
+  is left. `isDirectDeleteError` checks the tag and nothing else, never writes
+  to the error and never throws. When a guard the step couldn't reach refuses
+  the row the step was deleting, the step reports the hidden guard; a refusal
+  of any other row (a trigger that wrapped its own `ctx` and deleted a sibling)
+  stays a `DirectDeleteError`. The
   guard is a safety net against mistakes, not a security boundary (see Risk 3).
   `example/convex/` now uses real `convex-helpers` `Triggers` (`triggers.ts` →
   `cascade.ts` → `functions.ts`, acyclic). `@convex-dev/cascade-delete/eslint` ships a
