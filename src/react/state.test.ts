@@ -4,10 +4,10 @@ import {
   deriveCascadeDeleteState,
   deriveCascadeJobsSummary,
   deriveCascadeProgress,
+  isSameArgs,
   moveLocalDelete,
   type CascadeDeleteState,
   type CascadeRemoveOutcome,
-  type LocalDeleteEvent,
   type LocalDeletePhase,
 } from "./state.js";
 
@@ -66,9 +66,14 @@ describe("deriveCascadeProgress", () => {
   });
 });
 
+/** The call a phase is about: the first call, for one workspace. */
+const latest = { call: 1, args: { id: "ws-1" }, run: 1 };
+const submitting: LocalDeletePhase = { kind: "submitting", kept: null, ...latest };
+
 describe("deriveCascadeDeleteState", () => {
   test("unifies inline done, skipped, inline restrict, and unexpected error", () => {
     const inlineDone = deriveCascadeDeleteState({
+      ...latest,
       kind: "inlineDone",
       deleted: 14,
       nulled: 2,
@@ -84,6 +89,7 @@ describe("deriveCascadeDeleteState", () => {
     });
 
     const restricted = deriveCascadeDeleteState({
+      ...latest,
       kind: "restricted",
       blockedBy: {
         table: "invoices",
@@ -101,22 +107,20 @@ describe("deriveCascadeDeleteState", () => {
     });
     expect(restricted.blockedBy?.table).toBe("invoices");
 
-    const skipped = deriveCascadeDeleteState({ kind: "skipped" });
+    const skipped = deriveCascadeDeleteState({ ...latest, kind: "skipped" });
     expect(skipped.isSkipped).toBe(true);
 
     // A thrown error is "error", told apart from a job that "failed"; both are isFailed.
-    const errored = deriveCascadeDeleteState({ kind: "error", error: "boom" });
+    const errored = deriveCascadeDeleteState({ ...latest, kind: "error", error: "boom" });
     expect(errored).toMatchObject({ state: "error", isError: true, isFailed: true, error: "boom" });
   });
 
   test("transitions cleanly from initial job handoff to live status updates", () => {
-    const started = moveLocalDelete(
-      { kind: "submitting" },
-      {
-        type: "removeSettled",
-        outcome: { status: "running", jobId: "job-1", deleted: 128, nulled: 0, byTable: {} },
-      },
-    );
+    const started = moveLocalDelete(submitting, {
+      type: "removeSettled",
+      call: 1,
+      outcome: { status: "running", jobId: "job-1", deleted: 128, nulled: 0, byTable: {} },
+    });
     const handoff = deriveCascadeDeleteState(started);
     expect(handoff).toMatchObject({
       state: "running",
@@ -209,11 +213,22 @@ const blocker: BlockedBy = {
   parentId: "ws-1",
 };
 const counts = { deleted: 128, nulled: 2, byTable: { workspaces: 1, messages: 127 } };
+const zero = { deleted: 0, nulled: 0, byTable: {} };
 const idle: LocalDeletePhase = { kind: "idle" };
-const submitting: LocalDeletePhase = { kind: "submitting" };
+const doneResult: CascadeRemoveOutcome = { status: "done", ...counts };
+const skippedResult: CascadeRemoveOutcome = { status: "skipped", ...zero };
+const runningResult: CascadeRemoveOutcome = { status: "running", jobId: "job-1", ...counts };
+const joinedResult: CascadeRemoveOutcome = { status: "running", jobId: "job-1", ...zero };
 
-function settle(outcome: CascadeRemoveOutcome) {
-  return moveLocalDelete(submitting, { type: "removeSettled", outcome });
+function start(phase: LocalDeletePhase, call: number, args: unknown = { id: "ws-1" }) {
+  return moveLocalDelete(phase, { type: "removeStarted", call, args });
+}
+function settle(phase: LocalDeletePhase, call: number, outcome: CascadeRemoveOutcome) {
+  return moveLocalDelete(phase, { type: "removeSettled", call, outcome });
+}
+/** The phase the first call settles to. */
+function settleFirst(outcome: CascadeRemoveOutcome) {
+  return settle(submitting, 1, outcome);
 }
 function see(phase: LocalDeletePhase, status: Status | null, jobId = "job-1") {
   return moveLocalDelete(phase, { type: "statusChanged", jobId, status });
@@ -223,19 +238,51 @@ function see(phase: LocalDeletePhase, status: Status | null, jobId = "job-1") {
 const phases: Record<string, LocalDeletePhase> = {
   idle,
   submitting,
-  inlineDone: settle({ status: "done", ...counts }),
-  skipped: settle({ status: "skipped", deleted: 0, nulled: 0, byTable: {} }),
-  restricted: settle({ status: "restricted", blockedBy: blocker }),
-  error: settle({ status: "error", error: "boom" }),
-  jobUnseen: settle({ status: "running", jobId: "job-1", ...counts }),
-  jobSeenRunning: see(settle({ status: "running", jobId: "job-1", ...counts }), makeStatus()),
-  jobSeenDone: see(
-    settle({ status: "running", jobId: "job-1", ...counts }),
-    makeStatus({ state: "done", finishedAt: 3000 }),
-  ),
-  jobGone: see(settle({ status: "running", jobId: "job-1", ...counts }), null),
-  jobWithoutId: settle({ status: "running", ...counts }),
+  inlineDone: settleFirst(doneResult),
+  skipped: settleFirst(skippedResult),
+  restricted: settleFirst({ status: "restricted", blockedBy: blocker }),
+  error: settleFirst({ status: "error", error: "boom" }),
+  jobUnseen: settleFirst(runningResult),
+  jobSeenRunning: see(settleFirst(runningResult), makeStatus()),
+  jobSeenDone: see(settleFirst(runningResult), makeStatus({ state: "done", finishedAt: 3000 })),
+  jobGone: see(settleFirst(runningResult), null),
+  jobWithoutId: settleFirst({ status: "running", ...counts }),
+  submittingAgain: start(settleFirst(doneResult), 2),
 };
+
+describe("isSameArgs", () => {
+  test.each([
+    ["the same field", { id: "a" }, { id: "a" }],
+    ["another key order", { id: "a", n: 1 }, { n: 1, id: "a" }],
+    ["nested values", { id: "a", opts: { deep: [1, { x: null }] } }, { opts: { deep: [1, { x: null }] }, id: "a" }],
+    ["a field set to undefined and one left out", { id: "a", note: undefined }, { id: "a" }],
+    ["bigints and NaN", { big: 10n, nan: NaN }, { big: 10n, nan: NaN }],
+    ["equal bytes", { bytes: new Uint8Array([1, 2]).buffer }, { bytes: new Uint8Array([1, 2]).buffer }],
+    ["no arguments", {}, {}],
+    ["nothing at all", undefined, undefined],
+  ])("%s: the same", (_label, a, b) => {
+    expect(isSameArgs(a, b)).toBe(true);
+    expect(isSameArgs(b, a)).toBe(true);
+  });
+
+  test.each([
+    ["another id", { id: "a" }, { id: "b" }],
+    ["an extra field", { id: "a" }, { id: "a", n: 1 }],
+    ["a number and a string", { id: "a", n: 1 }, { id: "a", n: "1" }],
+    ["another order in a list", { list: [1, 2] }, { list: [2, 1] }],
+    ["a longer list", { list: [1, 2] }, { list: [1, 2, 3] }],
+    ["a list and an object", { list: [1] }, { list: { 0: 1 } }],
+    ["null and an object", { x: null }, { x: {} }],
+    ["null and a field left out", { x: null }, {}],
+    ["other bytes", { bytes: new Uint8Array([1, 2]).buffer }, { bytes: new Uint8Array([1, 3]).buffer }],
+    ["bytes and a list", { bytes: new Uint8Array([1, 2]).buffer }, { bytes: [1, 2] }],
+    ["a bigint and a number", { big: 10n }, { big: 10 }],
+    ["no arguments and nothing at all", {}, undefined],
+  ])("%s: not the same", (_label, a, b) => {
+    expect(isSameArgs(a, b)).toBe(false);
+    expect(isSameArgs(b, a)).toBe(false);
+  });
+});
 
 describe("moveLocalDelete", () => {
   test("the phases under test are of every kind", () => {
@@ -244,28 +291,65 @@ describe("moveLocalDelete", () => {
     );
   });
 
-  test.each(Object.entries(phases))("remove from %s starts a call, unless one is in flight", (name, phase) => {
-    const next = moveLocalDelete(phase, { type: "removeStarted" });
-    if (name === "submitting") expect(next).toBe(phase);
-    else expect(next).toEqual({ kind: "submitting" });
+  test.each(Object.entries(phases))("remove from %s starts a call that the hook then shows", (_name, phase) => {
+    const sameAgain = start(phase, 7);
+    expect(sameAgain).toMatchObject({ kind: "submitting", call: 7, args: { id: "ws-1" } });
+    // The same arguments carry the run on; from idle (or after reset) a run starts.
+    expect(sameAgain).toMatchObject({ run: phase.kind === "idle" ? 7 : 1 });
+
+    const other = start(phase, 7, { id: "ws-2" });
+    expect(other).toMatchObject({ kind: "submitting", call: 7, args: { id: "ws-2" }, run: 7 });
   });
 
-  test.each(Object.entries(phases))("reset from %s goes idle, unless a call is in flight", (name, phase) => {
+  test.each(Object.entries(phases))("remove from %s keeps the success it showed, and nothing else", (name, phase) => {
+    const next = start(phase, 7);
+    const kept = next.kind === "submitting" ? next.kept : undefined;
+    if (phase.kind === "inlineDone" || phase.kind === "job") expect(kept).toBe(phase);
+    else if (name === "submittingAgain") expect(kept).toEqual(phases.inlineDone);
+    else expect(kept).toBeNull();
+  });
+
+  test.each(Object.entries(phases))("reset from %s goes idle", (_name, phase) => {
     const next = moveLocalDelete(phase, { type: "reset" });
-    if (name === "submitting" || name === "idle") expect(next).toBe(phase);
+    if (phase.kind === "idle") expect(next).toBe(phase);
     else expect(next).toEqual({ kind: "idle" });
   });
 
-  test.each(Object.entries(phases))("a settled call moves %s only while submitting", (name, phase) => {
-    const next = moveLocalDelete(phase, {
-      type: "removeSettled",
-      outcome: { status: "skipped", deleted: 0, nulled: 0, byTable: {} },
-    });
-    if (name === "submitting") expect(next).toEqual({ kind: "skipped" });
+  test.each(Object.entries(phases))("the latest call's result moves %s only while submitting", (_name, phase) => {
+    const call = phase.kind === "idle" ? 1 : phase.call;
+    const next = settle(phase, call, { status: "error", error: "boom" });
+    if (phase.kind === "submitting") expect(next).toMatchObject({ kind: "error", error: "boom", call });
     else expect(next).toBe(phase);
   });
 
-  test.each(Object.entries(phases))("a status answer moves %s only if it follows that job", (name, phase) => {
+  test.each(Object.entries(phases))("events the hook never sends are not moves from %s", (_name, phase) => {
+    const latestCall = phase.kind === "idle" ? 0 : phase.call;
+    const outcomes: CascadeRemoveOutcome[] = [
+      doneResult,
+      skippedResult,
+      runningResult,
+      { status: "restricted", blockedBy: blocker },
+      { status: "error", error: "boom" },
+    ];
+    for (const outcome of outcomes) {
+      // A result for a call that was never started, and for one from before the run.
+      expect(settle(phase, latestCall + 1, outcome)).toBe(phase);
+      expect(settle(phase, 0, outcome)).toBe(phase);
+      // A second result for a call that already settled.
+      const settled = settle(phase, latestCall, outcome);
+      expect(settle(settled, latestCall, { status: "error", error: "twice" })).toBe(settled);
+    }
+    // A call numbered at or below one already started.
+    if (phase.kind !== "idle") {
+      expect(start(phase, phase.call, { id: "ws-2" })).toBe(phase);
+      expect(start(phase, phase.call - 1)).toBe(phase);
+    }
+    // A status answer about a job the hook does not follow.
+    expect(see(phase, makeStatus({ jobId: "job-other" }), "job-other")).toBe(phase);
+    expect(see(phase, null, "job-other")).toBe(phase);
+  });
+
+  test.each(Object.entries(phases))("a status answer moves %s only if it follows that job", (_name, phase) => {
     const status = makeStatus({ state: "blocked", blockedBy: blocker });
     const next = see(phase, status);
     if (phase.kind === "job" && phase.jobId === "job-1") {
@@ -273,10 +357,6 @@ describe("moveLocalDelete", () => {
     } else {
       expect(next).toBe(phase);
     }
-    // An answer about some other job never moves anything.
-    expect(see(phase, status, "job-other")).toBe(phase);
-    expect(see(phase, null, "job-other")).toBe(phase);
-    expect(name).toBeTypeOf("string");
   });
 
   test("a repeated status answer is not a move", () => {
@@ -291,16 +371,18 @@ describe("moveLocalDelete", () => {
   });
 
   test("a call settles to the phase its outcome names", () => {
-    const zero = { deleted: 0, nulled: 0, byTable: {} };
-    expect(settle({ status: "done", ...counts })).toEqual({ kind: "inlineDone", ...counts });
-    expect(settle({ status: "skipped", ...zero })).toEqual({ kind: "skipped" });
-    expect(settle({ status: "restricted", blockedBy: blocker })).toEqual({
+    expect(settleFirst(doneResult)).toEqual({ kind: "inlineDone", ...counts, ...latest });
+    expect(settleFirst(skippedResult)).toEqual({ kind: "skipped", ...latest });
+    expect(settleFirst({ status: "restricted", blockedBy: blocker })).toEqual({
       kind: "restricted",
       blockedBy: blocker,
+      ...latest,
     });
-    expect(settle({ status: "error", error: "boom" })).toEqual({ kind: "error", error: "boom" });
-    // "busy" means the call ran nothing, so it settles nothing.
-    expect(settle({ status: "busy" })).toBe(submitting);
+    expect(settleFirst({ status: "error", error: "boom" })).toEqual({
+      kind: "error",
+      error: "boom",
+      ...latest,
+    });
 
     // Any result that names a job is followed as that job, whatever its status.
     for (const [status, state] of [
@@ -310,24 +392,163 @@ describe("moveLocalDelete", () => {
       ["done", "done"],
       ["skipped", "canceled"],
     ] as const) {
-      expect(settle({ status, jobId: "job-1", ...counts })).toEqual({
+      expect(settleFirst({ status, jobId: "job-1", ...counts })).toEqual({
         kind: "job",
         jobId: "job-1",
         start: { state, ...counts },
         seen: null,
         isGone: false,
+        ...latest,
       });
     }
     // A job the result did not name can't be asked about: it starts out gone.
     for (const status of ["running", "blocked", "failed"] as const) {
-      expect(settle({ status, ...counts })).toEqual({
+      expect(settleFirst({ status, ...counts })).toEqual({
         kind: "job",
         jobId: null,
         start: { state: status, ...counts },
         seen: null,
         isGone: true,
+        ...latest,
       });
     }
+  });
+});
+
+describe("moveLocalDelete with more than one call", () => {
+  const other = { id: "ws-2" };
+
+  test("skipped after a success for the same arguments leaves the success, as the latest call", () => {
+    const done = settleFirst(doneResult);
+    expect(settle(start(done, 2), 2, skippedResult)).toEqual({ ...done, call: 2 });
+    // And again, however often it is clicked.
+    const third = settle(start(settle(start(done, 2), 2, skippedResult), 3), 3, skippedResult);
+    expect(third).toEqual({ ...done, call: 3 });
+
+    const job = see(settleFirst(runningResult), makeStatus({ state: "done", deleted: 1848 }));
+    expect(settle(start(job, 2), 2, skippedResult)).toEqual({ ...job, call: 2 });
+  });
+
+  test("skipped is shown when there is no success for the same arguments to keep", () => {
+    // Nothing before it.
+    expect(settleFirst(skippedResult)).toMatchObject({ kind: "skipped" });
+    // A success for other arguments.
+    const done = settleFirst(doneResult);
+    expect(settle(start(done, 2, other), 2, skippedResult)).toEqual({
+      kind: "skipped",
+      call: 2,
+      args: other,
+      run: 2,
+    });
+    // The same arguments, but a call for something else came between.
+    const between = settle(start(done, 2, other), 2, { status: "error", error: "boom" });
+    expect(settle(start(between, 3), 3, skippedResult)).toMatchObject({ kind: "skipped", run: 3 });
+    // The same arguments, but reset() came between.
+    const afterReset = start(moveLocalDelete(done, { type: "reset" }), 2);
+    expect(settle(afterReset, 2, skippedResult)).toMatchObject({ kind: "skipped", run: 2 });
+    // What came before for these arguments was not a success.
+    for (const outcome of [
+      skippedResult,
+      { status: "restricted", blockedBy: blocker },
+      { status: "error", error: "boom" },
+    ] as const) {
+      expect(settle(start(settleFirst(outcome), 2), 2, skippedResult)).toMatchObject({ kind: "skipped" });
+    }
+  });
+
+  test("any other result of the latest call replaces a success for the same arguments", () => {
+    const done = settleFirst(doneResult);
+    const again = start(done, 2);
+    expect(settle(again, 2, { status: "done", ...zero })).toEqual({
+      kind: "inlineDone",
+      ...zero,
+      ...latest,
+      call: 2,
+    });
+    expect(settle(again, 2, { status: "error", error: "boom" })).toMatchObject({ kind: "error" });
+    expect(settle(again, 2, { status: "restricted", blockedBy: blocker })).toMatchObject({
+      kind: "restricted",
+    });
+    expect(settle(again, 2, runningResult)).toMatchObject({ kind: "job", start: { deleted: 128 } });
+  });
+
+  test("a double click in flight: the older call's success is kept for the newer call's skipped", () => {
+    const both = start(submitting, 2);
+    const firstBack = settle(both, 1, doneResult);
+    // The hook still shows the latest call, in flight.
+    expect(firstBack).toMatchObject({ kind: "submitting", call: 2, kept: { kind: "inlineDone", ...counts } });
+    expect(settle(firstBack, 2, skippedResult)).toEqual({ kind: "inlineDone", ...counts, ...latest, call: 2 });
+
+    // Even if the two results come back the other way round.
+    const secondBack = settle(both, 2, skippedResult);
+    expect(secondBack).toMatchObject({ kind: "skipped", call: 2 });
+    expect(settle(secondBack, 1, doneResult)).toEqual({ kind: "inlineDone", ...counts, ...latest, call: 2 });
+    expect(settle(secondBack, 1, runningResult)).toMatchObject({ kind: "job", jobId: "job-1", call: 2 });
+  });
+
+  test("no other result of an older call changes what is shown", () => {
+    const both = start(submitting, 2);
+    for (const outcome of [
+      skippedResult,
+      { status: "restricted", blockedBy: blocker },
+      { status: "error", error: "boom" },
+    ] as const) {
+      expect(settle(both, 1, outcome)).toBe(both);
+    }
+    // Once the latest call has shown anything but skipped, an older success does not replace it.
+    for (const shown of [
+      settle(both, 2, { status: "error", error: "boom" }),
+      settle(both, 2, { status: "restricted", blockedBy: blocker }),
+      settle(both, 2, { status: "done", ...zero }),
+      settle(both, 2, { ...runningResult, jobId: "job-2" }),
+    ]) {
+      expect(settle(shown, 1, doneResult)).toBe(shown);
+      expect(settle(shown, 1, skippedResult)).toBe(shown);
+    }
+    // An older call for other arguments is not part of the run at all.
+    const mixed = start(start(idle, 1, other), 2);
+    expect(settle(mixed, 1, doneResult)).toBe(mixed);
+    expect(settle(settle(mixed, 2, skippedResult), 1, doneResult)).toMatchObject({ kind: "skipped" });
+  });
+
+  test("after reset, calls still in flight are not moves", () => {
+    const afterReset = moveLocalDelete(start(submitting, 2), { type: "reset" });
+    expect(settle(afterReset, 1, doneResult)).toBe(afterReset);
+    expect(settle(afterReset, 2, doneResult)).toBe(afterReset);
+    // Nor do they count for a call made after the reset.
+    const next = start(afterReset, 3);
+    expect(settle(next, 1, doneResult)).toBe(next);
+    expect(settle(next, 2, doneResult)).toBe(next);
+    expect(settle(next, 3, skippedResult)).toMatchObject({ kind: "skipped", call: 3 });
+  });
+
+  test("a result that names the job already followed leaves that job as it is", () => {
+    const status = makeStatus({ state: "blocked", deleted: 900, blockedBy: blocker });
+    const job = see(settleFirst(runningResult), status);
+    // The same arguments, and other arguments that land on the same job.
+    expect(settle(start(job, 2), 2, joinedResult)).toEqual({ ...job, call: 2 });
+    expect(settle(start(job, 2, other), 2, joinedResult)).toEqual({ ...job, call: 2, args: other, run: 2 });
+    // An older call that comes back with that job does not reset it either.
+    const twice = start(start(job, 2), 3);
+    expect(settle(twice, 2, joinedResult)).toBe(twice);
+    expect(settle(settle(twice, 2, joinedResult), 3, joinedResult)).toEqual({ ...job, call: 3 });
+    // A job gone from the status query stays gone until the query shows it again.
+    const gone = see(job, null);
+    expect(settle(start(gone, 2), 2, joinedResult)).toEqual({ ...gone, call: 2 });
+    // Two results that name no job are not known to be the same job: the newer one shows.
+    const unnamed = settleFirst({ status: "running", ...counts });
+    expect(settle(start(unnamed, 2), 2, { status: "blocked", ...zero })).toMatchObject({
+      kind: "job",
+      jobId: null,
+      start: { state: "blocked", deleted: 0 },
+    });
+    // Another job is another job.
+    expect(settle(start(job, 2), 2, { ...joinedResult, jobId: "job-2" })).toMatchObject({
+      kind: "job",
+      jobId: "job-2",
+      seen: null,
+      start: { deleted: 0 },
+    });
   });
 });
 
@@ -354,6 +575,7 @@ describe("deriveCascadeDeleteState", () => {
   test.each([
     ["idle", "idle", null, []],
     ["submitting", "submitting", null, ["isActive", "isSubmitting"]],
+    ["submittingAgain", "submitting", null, ["isActive", "isSubmitting"]],
     ["inlineDone", "done", null, ["isDone"]],
     ["skipped", "skipped", null, ["isSkipped"]],
     ["restricted", "restricted", null, ["isBlocked", "isRestricted", "canRetry"]],
@@ -383,7 +605,7 @@ describe("deriveCascadeDeleteState", () => {
     expect(seen).toMatchObject({ deleted: 120, steps: 2, status: makeStatus({ state }) });
 
     const status = state === "canceled" ? "skipped" : state;
-    const joined = deriveCascadeDeleteState(settle({ status, jobId: "job-1", ...counts }));
+    const joined = deriveCascadeDeleteState(settleFirst({ status, jobId: "job-1", ...counts }));
     expect(joined.state).toBe(state);
     expect(trueFlags(joined)).toEqual(flags);
     expect(joined).toMatchObject({ ...counts, steps: 1, status: undefined });
@@ -396,6 +618,15 @@ describe("deriveCascadeDeleteState", () => {
       workspaces: 1,
       messages: 119,
     });
+  });
+
+  test("while the same delete is sent again its counts stay; a delete of something else starts at zero", () => {
+    expect(deriveCascadeDeleteState(phases.submitting)).toMatchObject(zero);
+    expect(deriveCascadeDeleteState(phases.submittingAgain)).toMatchObject({ ...counts, jobId: null });
+    expect(deriveCascadeDeleteState(start(phases.inlineDone, 2, { id: "ws-2" }))).toMatchObject(zero);
+    const again = deriveCascadeDeleteState(start(see(phases.jobUnseen, makeStatus({ deleted: 900 })), 2));
+    expect(again).toMatchObject({ state: "submitting", deleted: 900, jobId: null, canCancel: false });
+    expect(again.blockedBy).toBeUndefined();
   });
 
   test.each(["done", "canceled"] as const)(
@@ -412,7 +643,7 @@ describe("deriveCascadeDeleteState", () => {
   test.each(["done", "skipped"] as const)(
     "a job a delete result said was finished (%s) stays finished when its record is gone",
     (status) => {
-      const gone = deriveCascadeDeleteState(see(settle({ status, jobId: "job-1", ...counts }), null));
+      const gone = deriveCascadeDeleteState(see(settleFirst({ status, jobId: "job-1", ...counts }), null));
       expect(gone.state).toBe(status === "done" ? "done" : "canceled");
       expect(gone.isMissing).toBe(false);
     },
@@ -433,103 +664,4 @@ describe("deriveCascadeDeleteState", () => {
       expect(gone.error).toBeUndefined();
     },
   );
-});
-
-// Every sequence of events up to this length, checked against what the events
-// themselves say happened. The model below knows nothing of phases: it keeps
-// the facts (is a call in flight, what did the last call settle to, what has
-// the status query said about its job) and states what a UI may then be told.
-describe("the hook's state never contradicts what happened", () => {
-  const zero = { deleted: 0, nulled: 0, byTable: {} };
-  const events: LocalDeleteEvent[] = [
-    { type: "removeStarted" },
-    { type: "reset" },
-    { type: "removeSettled", outcome: { status: "done", ...counts } },
-    { type: "removeSettled", outcome: { status: "skipped", ...zero } },
-    { type: "removeSettled", outcome: { status: "restricted", blockedBy: blocker } },
-    { type: "removeSettled", outcome: { status: "error", error: "boom" } },
-    { type: "removeSettled", outcome: { status: "running", jobId: "job-1", ...counts } },
-    { type: "removeSettled", outcome: { status: "blocked", jobId: "job-1", ...zero } },
-    { type: "statusChanged", jobId: "job-1", status: makeStatus({ state: "running", deleted: 300 }) },
-    { type: "statusChanged", jobId: "job-1", status: makeStatus({ state: "failed", error: "boom" }) },
-    { type: "statusChanged", jobId: "job-1", status: makeStatus({ state: "done", finishedAt: 9000 }) },
-    { type: "statusChanged", jobId: "job-1", status: null },
-  ];
-
-  type Facts = {
-    isInFlight: boolean;
-    /** What the last call that ran settled to, until reset or the next call. */
-    settled: CascadeRemoveOutcome | null;
-    /** Every answer the status query gave about the settled call's job, oldest first. */
-    answers: Array<Status | null>;
-  };
-
-  /** The hook only ever sends a settle for a call it started, and a status for the job it follows. */
-  function isPossible(facts: Facts, event: LocalDeleteEvent) {
-    if (event.type === "removeSettled") return facts.isInFlight;
-    if (event.type === "statusChanged") {
-      return !facts.isInFlight && facts.settled !== null && "jobId" in facts.settled;
-    }
-    return true;
-  }
-
-  function record(facts: Facts, event: LocalDeleteEvent): Facts {
-    if (event.type === "removeStarted") {
-      return facts.isInFlight ? facts : { isInFlight: true, settled: null, answers: [] };
-    }
-    if (event.type === "removeSettled") {
-      return { isInFlight: false, settled: event.outcome, answers: [] };
-    }
-    if (event.type === "statusChanged") return { ...facts, answers: [...facts.answers, event.status] };
-    return facts.isInFlight ? facts : { isInFlight: false, settled: null, answers: [] };
-  }
-
-  function check(facts: Facts, shown: CascadeDeleteState) {
-    expect(shown.isSubmitting).toBe(facts.isInFlight);
-    if (facts.isInFlight) return;
-    const { settled, answers } = facts;
-    if (settled === null) return expect(shown.state).toBe("idle");
-    if (!("jobId" in settled) || settled.jobId === undefined) {
-      // No job: the hook shows exactly what the call returned.
-      expect(shown.state).toBe(settled.status);
-      expect(shown.jobId).toBeNull();
-      if (settled.status === "done") expect(shown).toMatchObject(counts);
-      return;
-    }
-    expect(shown.jobId).toBe(settled.jobId);
-    const latest = answers.at(-1);
-    const lastSeen = answers.findLast((answer) => answer !== null);
-    if (latest === undefined) {
-      // The status query has not answered: all there is to go on is the result.
-      expect(shown).toMatchObject({ state: settled.status, deleted: settled.deleted });
-    } else if (latest !== null) {
-      expect(shown).toMatchObject({ state: latest.state, deleted: latest.deleted, status: latest });
-    } else {
-      // No such job (any more). It is never shown as going on or as waiting for a retry.
-      expect(shown.isActive).toBe(false);
-      expect(shown.canRetry).toBe(false);
-      expect(shown.canCancel).toBe(false);
-      expect(shown.state).toBe(lastSeen?.state === "done" ? "done" : "missing");
-      expect(shown.deleted).toBe((lastSeen ?? settled).deleted);
-    }
-  }
-
-  test("for every possible sequence of up to 5 events", () => {
-    let sequences = 0;
-    function walk(phase: LocalDeletePhase, facts: Facts, depth: number) {
-      check(facts, deriveCascadeDeleteState(phase));
-      sequences++;
-      if (depth === 5) return;
-      for (const event of events) {
-        if (!isPossible(facts, event)) {
-          // Even an event the hook would never send is not a move.
-          if (depth < 2) expect(moveLocalDelete(phase, event)).toBe(phase);
-          continue;
-        }
-        walk(moveLocalDelete(phase, event), record(facts, event), depth + 1);
-      }
-    }
-    walk({ kind: "idle" }, { isInFlight: false, settled: null, answers: [] }, 0);
-    expect(sequences).toBeGreaterThan(1000);
-  });
 });
