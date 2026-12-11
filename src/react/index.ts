@@ -9,6 +9,7 @@ import {
   deriveCascadeJobsSummary,
   deriveCascadeProgress,
   moveLocalDelete,
+  parseDeleteResult,
   type CascadeDeleteState,
   type CascadeProgress,
   type CascadeRemoveOutcome,
@@ -67,7 +68,8 @@ export type UseCascadeDeleteResult<
   /**
    * Runs the delete mutation and follows it: a small delete to its result, a
    * big one through its background job. Resolves with what happened and never
-   * rejects.
+   * rejects. Your mutation must return the result of `cascade.delete` /
+   * `cascade.deleteRange`; if it returns anything else the outcome is `"error"`.
    *
    * One delete at a time: while a call is in flight (`isSubmitting`), another
    * call runs nothing and resolves `{ status: "busy" }`. To delete several
@@ -155,7 +157,7 @@ export function useCascadeDelete<
       lastArgsRef.current = args;
       let outcome: CascadeRemoveOutcome;
       try {
-        outcome = await runDelete(args);
+        outcome = parseDeleteResult(await runDelete(args));
       } catch (err) {
         if (isRestrictedError(err)) {
           const { table, id, field, parentTable, parentId } = err.data;

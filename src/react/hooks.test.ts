@@ -4,7 +4,7 @@
 // no DOM here: a hook-only component renders nothing, so a bare container is
 // all React needs.
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { act, createElement } from "react";
+import { act, createElement, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ConvexError } from "convex/values";
 import type { BlockedBy, Status } from "../component/shared.js";
@@ -48,14 +48,17 @@ function makeContainer() {
   } as any;
 }
 
-function renderHook<T>(useHook: () => T) {
+function renderHook<T>(useHook: () => T, { isStrict = false } = {}) {
   const result = { current: undefined as T };
   function Probe() {
     result.current = useHook();
     return null;
   }
   const root = createRoot(makeContainer());
-  const render = () => act(() => root.render(createElement(Probe)));
+  const render = () =>
+    act(() =>
+      root.render(isStrict ? createElement(StrictMode, null, createElement(Probe)) : createElement(Probe)),
+    );
   render();
   return { result, rerender: render };
 }
@@ -126,8 +129,8 @@ beforeEach(() => {
   convex.queries.set("status", ({ jobId }) => statusByJob.get(jobId));
 });
 
-function renderDelete(hookApi = api) {
-  const hook = renderHook(() => useCascadeDelete(hookApi));
+function renderDelete(hookApi = api, options?: { isStrict: boolean }) {
+  const hook = renderHook(() => useCascadeDelete(hookApi), options);
   const remove = async (args: any = { id: "ws-1" }) => {
     let outcome: any;
     await act(async () => {
@@ -234,6 +237,17 @@ describe("a job whose record goes away (finding 30)", () => {
       isMissing: false,
       blockedBy: blocker,
     });
+  });
+
+  test("in StrictMode, which renders twice, a cleaned-up job still stays done", async () => {
+    deleteResults.push(runningResult);
+    const hook = renderDelete(api, { isStrict: true });
+    await hook.remove();
+    hook.setStatus("job-1", makeStatus({ state: "running", deleted: 700 }));
+    expect(hook.result.current).toMatchObject({ state: "running", deleted: 700 });
+    hook.setStatus("job-1", makeStatus({ state: "done", deleted: 1848, finishedAt: 5000 }));
+    hook.setStatus("job-1", null);
+    expect(hook.result.current).toMatchObject({ state: "done", deleted: 1848, status: null });
   });
 });
 
@@ -583,5 +597,26 @@ describe("a delete that joins a stopped job", () => {
       jobId: null,
       deleted: 128,
     });
+  });
+});
+
+describe("a delete mutation that does not return a delete result", () => {
+  test.each([[null], [undefined], ["done"], [{ deleted: 3 }], [{ status: "finished" }]])(
+    "returning %j settles as an error that says so, instead of hanging",
+    async (returned) => {
+      convex.mutations.set("delete", async () => returned);
+      const hook = renderDelete();
+      const outcome = await hook.remove();
+      expect(outcome.status).toBe("error");
+      expect(outcome.error).toMatch(/must return the result of cascade\.delete/);
+      expect(hook.result.current).toMatchObject({ state: "error", isSubmitting: false });
+    },
+  );
+
+  test("a result whose counts were left out still shows the delete as done", async () => {
+    deleteResults.push({ status: "done" });
+    const hook = renderDelete();
+    expect(await hook.remove()).toEqual({ status: "done", deleted: 0, nulled: 0, byTable: {} });
+    expect(hook.result.current).toMatchObject({ state: "done", deleted: 0, byTable: {} });
   });
 });

@@ -91,8 +91,10 @@ export function deriveCascadeProgress(result: QueryResult<Status | null>): Casca
  *   background job owns the delete, and the hook follows it.
  * - `"restricted"`: a restrict rule stopped the delete in its first
  *   transaction. Nothing was deleted and there is no job.
- * - `"error"`: the mutation threw something else. Nothing was deleted by this
- *   call. (A job that failed in the background is `"failed"`, with a `jobId`.)
+ * - `"error"`: the mutation threw something else, so this call deleted
+ *   nothing. (Or it did not return `cascade.delete`'s result, which `error`
+ *   then says.) A job that failed in the background is `"failed"`, with a
+ *   `jobId`.
  * - `"busy"`: this call did nothing, because an earlier `remove` from the same
  *   hook is still in flight. The hook shows that earlier call.
  */
@@ -147,6 +149,29 @@ const jobStateFor: Record<DeleteResult["status"], State> = {
   // A background step reports the job it found canceled as "skipped".
   skipped: "canceled",
 };
+
+/**
+ * Checks what the app's delete mutation returned. Throws if it is not a delete
+ * result (a mutation that forgot to return `cascade.delete(...)`'s result
+ * returns `null`), because the hook then can't tell what the delete did.
+ * Counts the mutation left out read as zero.
+ */
+export function parseDeleteResult(value: unknown): DeleteResult {
+  const result = (typeof value === "object" && value !== null ? value : {}) as Partial<DeleteResult>;
+  if (typeof result.status !== "string" || !Object.hasOwn(jobStateFor, result.status)) {
+    throw new Error(
+      "useCascadeDelete: `api.delete` must return the result of cascade.delete or cascade.deleteRange, " +
+        `but it returned ${JSON.stringify(value) ?? String(value)}. The delete may have run.`,
+    );
+  }
+  return {
+    status: result.status,
+    ...(typeof result.jobId === "string" ? { jobId: result.jobId } : {}),
+    deleted: result.deleted ?? 0,
+    nulled: result.nulled ?? 0,
+    byTable: result.byTable ?? {},
+  };
+}
 
 function settle(outcome: CascadeRemoveOutcome): LocalDeletePhase | null {
   if (outcome.status === "busy") return null;
@@ -208,7 +233,8 @@ export type CascadeDeleteState = {
    * - `"skipped"`: there was nothing to delete.
    * - `"restricted"`: a restrict rule stopped the delete in its first
    *   transaction. Nothing was deleted. `blockedBy` names the row in the way.
-   * - `"error"`: the delete mutation threw. `error` is its message.
+   * - `"error"`: the delete mutation threw. `error` is its message. Nothing
+   *   was deleted.
    *
    * With a background job:
    * - `"running"`, `"blocked"`, `"failed"`, `"canceled"`, `"done"`: the job's
