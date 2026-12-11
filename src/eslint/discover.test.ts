@@ -1492,6 +1492,14 @@ describe("names are resolved by scope, and only when nothing can have changed th
       "a part of it is passed to a function": `tighten(myRules.users);`,
       "it is changed through an alias": `const alias = myRules;\nalias.users = { workspaceId: "cascade" };`,
       "it is changed inside a function": `export function tighten() { myRules.users.workspaceId = "cascade"; }`,
+      "it is changed through a copy": `const copy = { ...myRules };\ncopy.users.workspaceId = "cascade";`,
+      "it is changed through a destructured part": `const { users } = myRules;\nusers.workspaceId = "cascade";`,
+      "it is changed in a loop over its values": `for (const table of Object.values(myRules)) table.workspaceId = "cascade";`,
+      "it is changed in a loop over its keys": `for (const table in myRules) myRules[table].workspaceId = "cascade";`,
+      "it is handed to a callback": `Object.values(myRules).forEach((table) => { table.workspaceId = "cascade"; });`,
+      "it is handed to a callback from a list": `[myRules].forEach((rules) => { rules.users = { workspaceId: "cascade" }; });`,
+      "it is stored on something else": `globalThis.rules = myRules;`,
+      "it is defined a property on": `Object.defineProperty(myRules, "users", { value: { workspaceId: "cascade" } });`,
     };
     for (const [label, statement] of Object.entries(changed)) {
       const analysis = analyzeProtectedTables(
@@ -1583,6 +1591,8 @@ describe("names are resolved by scope, and only when nothing can have changed th
       };
       console.log(Object.keys(tables), JSON.stringify(userFields));
       export const tableNames = Object.keys(tables);
+      export const tableCount = Object.values(tables).length;
+      for (const name of Object.keys(tables)) console.log(name);
       export default defineSchema(tables);
     `;
     const cascadeSource = `

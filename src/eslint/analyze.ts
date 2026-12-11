@@ -437,16 +437,15 @@ const GENERATED_SERVER = /(^|\/)_generated\/server(\.[cm]?js)?$/;
 const BUILDER_NAMES = new Set(["defineSchema", "defineTable", "defineCascade"]);
 const READ_ONLY_GLOBALS = new Set(["structuredClone", "String", "Boolean"]);
 const OBJECT_READERS = new Set([
-  "entries",
-  "fromEntries",
   "getOwnPropertyNames",
   "getPrototypeOf",
   "hasOwn",
   "isFrozen",
   "isSealed",
   "keys",
-  "values",
 ]);
+/** These hand back a new list or object that holds the same inner objects. */
+const OBJECT_HOLDERS = new Set(["entries", "fromEntries", "values"]);
 /** `Object.freeze(x)` and friends hand back `x` itself. */
 const OBJECT_IDENTITIES = new Set(["freeze", "seal", "preventExtensions"]);
 
@@ -483,14 +482,14 @@ function readObjectMethod(
 
 /**
  * What a call does with its argument number `position`: only "reads" it,
- * "returns" that very object, "writes" to it, or "unknown" for any function
- * this reader has no knowledge of.
+ * "returns" that very object, "holds" it in what it returns, "writes" to it,
+ * or "unknown" for any function this reader has no knowledge of.
  */
 function readCallEffect(
   call: ts.CallExpression | ts.NewExpression,
   position: number,
   module: SourceModule,
-): "reads" | "returns" | "writes" | "unknown" {
+): "reads" | "returns" | "holds" | "writes" | "unknown" {
   const compiler = module.compiler;
   if (!compiler.isCallExpression(call)) return "unknown";
   const callee = call.expression;
@@ -509,6 +508,7 @@ function readCallEffect(
   if (objectMethod !== null) {
     if (OBJECT_IDENTITIES.has(objectMethod)) return "returns";
     if (objectMethod === "assign") return position === 0 ? "writes" : "reads";
+    if (OBJECT_HOLDERS.has(objectMethod)) return "holds";
     return OBJECT_READERS.has(objectMethod) ? "reads" : "unknown";
   }
   const owner = callee.expression;
@@ -528,7 +528,8 @@ type Change = { node: ts.Node; what: string };
  * or hand it to code that might: an assignment through it, a `delete`, or being
  * passed to a function that is not known to only read. Reading, spreading into
  * another object and passing to the Convex builders are fine. An alias
- * (`const copy = value`, `const { users } = value`) is checked the same way.
+ * (`const copy = value`, `const { users } = value`, a `for...of` variable) is
+ * checked the same way.
  */
 function findChangeThrough(
   reference: ts.Node,
@@ -537,7 +538,16 @@ function findChangeThrough(
 ): Change | null {
   const compiler = module.compiler;
   const kinds = compiler.SyntaxKind;
+  const findAliasChange = (names: ts.Identifier[]) => {
+    for (const alias of names) {
+      const change = findChange(alias, module, visiting);
+      if (change) return change;
+    }
+    return null;
+  };
   let top = reference;
+  // True once `top` is a list or object that holds the value, not the value itself.
+  let held = false;
   for (;;) {
     const parent = top.parent;
     if (!parent) return null;
@@ -547,10 +557,12 @@ function findChangeThrough(
       compiler.isNonNullExpression(parent) ||
       compiler.isTypeAssertionExpression(parent) ||
       compiler.isSatisfiesExpression?.(parent) ||
-      compiler.isSpreadElement(parent) ||
-      compiler.isArrayLiteralExpression(parent)
+      compiler.isSpreadElement(parent)
     ) {
       top = parent;
+    } else if (compiler.isArrayLiteralExpression(parent)) {
+      top = parent;
+      held = true;
     } else if (
       compiler.isPropertyAccessExpression(parent) ||
       compiler.isElementAccessExpression(parent)
@@ -561,18 +573,22 @@ function findChangeThrough(
       compiler.isCallExpression(parent) ||
       compiler.isNewExpression(parent)
     ) {
-      // `value.method(...)` is a read; only being handed over as an argument counts.
       const position = parent.arguments?.indexOf(top as ts.Expression) ?? -1;
-      if (position < 0) return null;
+      if (position < 0) {
+        // `value.method(...)` reads the value. A method of a list that holds it
+        // (`[value].forEach(...)`) hands it to the callback.
+        return held ? { node: parent, what: "passed to other code" } : null;
+      }
       const effect = readCallEffect(parent, position, module);
       if (effect === "reads") return null;
-      if (effect !== "returns") {
+      if (effect === "writes" || effect === "unknown") {
         return {
           node: parent,
           what: effect === "writes" ? "written to" : "passed to other code",
         };
       }
       top = parent;
+      held ||= effect === "holds";
     } else if (compiler.isBinaryExpression(parent)) {
       const operator = parent.operatorToken.kind;
       if (operator >= kinds.FirstAssignment && operator <= kinds.LastAssignment)
@@ -603,20 +619,27 @@ function findChangeThrough(
     } else if (compiler.isPropertyAssignment(parent)) {
       if (parent.initializer !== top) return null;
       top = parent.parent; // the object it is placed in
+      held = true;
     } else if (
       compiler.isShorthandPropertyAssignment(parent) ||
       compiler.isSpreadAssignment(parent)
     ) {
       top = parent.parent;
+      held = true;
     } else if (
       compiler.isVariableDeclaration(parent) &&
       parent.initializer === top
     ) {
-      for (const alias of listBoundNames(compiler, parent.name)) {
-        const change = findChange(alias, module, visiting);
-        if (change) return change;
-      }
-      return null;
+      return findAliasChange(listBoundNames(compiler, parent.name));
+    } else if (compiler.isForOfStatement(parent) && parent.expression === top) {
+      // `for (const each of Object.values(value))`: the loop variable is an alias.
+      return compiler.isVariableDeclarationList(parent.initializer)
+        ? findAliasChange(
+            parent.initializer.declarations.flatMap((declaration) =>
+              listBoundNames(compiler, declaration.name),
+            ),
+          )
+        : null;
     } else {
       return null;
     }
