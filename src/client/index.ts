@@ -245,9 +245,7 @@ async function runStep(
       stack.push({ frame: { ...target } });
     }
 
-    const r = await walk(db, plan, stack, inlineBudgetFor(plan.maxRelations), {
-      hasMoreBelow: false,
-    });
+    const r = await walk(db, plan, stack, inlineBudgetFor(plan.maxRelations));
     // In the first transaction a restrict anywhere rolls the whole delete back.
     if (r.blockedBy) throw restrictedError(r.blockedBy);
     const total = {
@@ -280,11 +278,15 @@ async function runStep(
   if (!job) return { status: "skipped", deleted: 0, nulled: 0, byTable: {} };
   const stack: StackEntry[] = job.frames.map((f) => ({ frame: f.frame, frameId: f.frameId }));
   const jobId = args.jobId;
-  const r = await walk(db, plan, stack, budgetFor(job.batchSize, plan.maxRelations), {
-    hasMoreBelow: job.hasMoreBelow,
-    isQueued: (table, id) =>
-      ctx.runQuery(component.jobs.hasRow, { jobId, rowKey: `${table}:${id}` }),
-  });
+  const r = await walk(
+    db,
+    plan,
+    stack,
+    budgetFor(job.batchSize, plan.maxRelations),
+    job.hasMoreBelow
+      ? (table, id) => ctx.runQuery(component.jobs.hasRow, { jobId, rowKey: `${table}:${id}` })
+      : undefined,
+  );
   const state = await ctx.runMutation(component.jobs.commit, {
     jobId: args.jobId,
     gen: args.gen,

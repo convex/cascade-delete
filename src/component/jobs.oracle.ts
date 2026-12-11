@@ -929,6 +929,8 @@ oracleProperty({
             { kind: "start", key: "k1", asRange: true, withMeta: false },
             { kind: "load", slot: 0, genDelta: 0, maxFrames: 4 },
             { kind: "load", slot: 1, genDelta: 0, maxFrames: 4 },
+            // Exactly as many frames as asked for: nothing more below.
+            { kind: "load", slot: 0, genDelta: 0, maxFrames: 2 },
           ],
         }),
       },
@@ -1086,8 +1088,9 @@ oracleProperty({
         if (op.kind === "hasRow") {
           const rowKey = askedRowKey(op);
           const asked = slotIds[op.slot];
+          // A slot that never started a job asks with something that is no job id.
           const found = await jobs.hasRowHandler(env.ctx, {
-            jobId: asked ?? "jobs:missing",
+            jobId: asked ?? "not-a-job-id",
             rowKey,
           });
           if (found) observe("reach", "saved-row-found");

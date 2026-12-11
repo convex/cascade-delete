@@ -1036,7 +1036,7 @@ async function executeCascade(
     // What the component answers: is this row saved anywhere in the job's stack?
     const isQueued = async (table: string, id: string) =>
       fullStack.some((e) => e.frame.kind === "row" && e.frame.table === table && e.frame.id === id);
-    const r = await walk(db, oraclePlan, loaded, budget, { hasMoreBelow, isQueued });
+    const r = await walk(db, oraclePlan, loaded, budget, hasMoreBelow ? isQueued : undefined);
     const writes = db.getWriteCount();
     const reads = db.getReadCount();
     const ranges = db.getRangeCount();

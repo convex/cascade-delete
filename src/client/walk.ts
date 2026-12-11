@@ -64,12 +64,11 @@ export async function walk(
   plan: Plan,
   stack: StackEntry[],
   budget: Budget,
-  opts?: {
-    /** The job has frames saved below the ones in `stack`. */
-    hasMoreBelow: boolean;
-    /** Whether a row is saved anywhere in the job's stack. Asked only when `hasMoreBelow`. */
-    isQueued?: (table: string, id: string) => Promise<boolean>;
-  },
+  /**
+   * Given when the job has frames saved below the ones in `stack`: whether a
+   * row is saved anywhere in the job's stack.
+   */
+  isQueuedBelow?: (table: string, id: string) => Promise<boolean>,
 ): Promise<WalkResult> {
   const counts: Counts = { deleted: 0, nulled: 0, byTable: {} };
   const popped: string[] = [];
@@ -92,7 +91,7 @@ export async function walk(
   // longer than the loaded window still closes.
   const onPath = async (table: string, id: string) =>
     stack.some((e) => e.frame.kind === "row" && e.frame.id === id) ||
-    (!!opts?.hasMoreBelow && !!opts.isQueued && (await opts.isQueued(table, id)));
+    (isQueuedBelow !== undefined && (await isQueuedBelow(table, id)));
   const pushFrame = (frame: Frame) => {
     stack.push({ frame });
     netPushed++;
