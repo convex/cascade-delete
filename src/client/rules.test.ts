@@ -152,7 +152,8 @@ describe("types", () => {
  * to the same answer: which fields need a rule, and which actions each takes.
  * Where TypeScript sees only `any`, the type can't know whether a `v.id` is
  * written beside the `v.any()`: it accepts a `"noAction"` there without
- * demanding it, and `resolvePlan` decides.
+ * demanding it. `resolvePlan` accepts it there too, and asks for it where a
+ * `v.id` is written.
  */
 const kinds = defineSchema({
   users: defineTable({ name: v.string() }),
@@ -178,10 +179,12 @@ const kinds = defineSchema({
     idOrAnything: v.union(v.id("users"), v.any()),
     nullableIdOrAnything: v.optional(v.union(v.id("users"), v.null(), v.any())),
     listOfAnything: v.array(v.union(v.id("users"), v.any())),
-    // A v.any() with no v.id beside it: no rule.
+    // A v.any() with no v.id beside it: "noAction" if you like, and no rule owed.
     anything: v.any(),
     maybeAnything: v.optional(v.any()),
+    listOfAnythingElse: v.array(v.any()),
     bag: v.object({ blob: v.any(), note: v.string() }),
+    byAnything: v.record(v.string(), v.any()),
     fileOrAnything: v.union(v.id("_storage"), v.any()),
     // No id of an app table, and nothing hidden: no rule.
     text: v.string(),
@@ -209,6 +212,8 @@ const kinds = defineSchema({
         userId: v.id("users"),
         teamId: v.id("teams"),
         actor: v.id("users"),
+        // A string here and v.any() in another member: still nothing but any.
+        extra: v.optional(v.array(v.any())),
       }),
       v.object({
         kind: v.literal("left"),
@@ -226,6 +231,7 @@ const kinds = defineSchema({
         note: v.string(),
         actor: v.any(),
         payload: v.any(),
+        extra: v.string(),
       }),
     ),
   )
@@ -246,7 +252,7 @@ type NotDemanded<Rules> = {
 }[keyof Rules];
 type FieldNames<T extends "holders" | "events"> = T extends "holders"
   ? keyof (typeof kinds)["tables"]["holders"]["validator"]["fields"]
-  : "kind" | "userId" | "teamId" | "byId" | "subject" | "witness" | "note" | "actor" | "payload";
+  : "kind" | "userId" | "teamId" | "byId" | "subject" | "witness" | "note" | "actor" | "payload" | "extra";
 
 const any4 = { cascade: true, setNull: true, restrict: true, noAction: true } as const;
 const noSetNull = { cascade: true, setNull: false, restrict: true, noAction: true } as const;
@@ -278,7 +284,9 @@ const typeAllows = {
     listOfAnything: onlyNoAction,
     anything: onlyNoAction,
     maybeAnything: onlyNoAction,
+    listOfAnythingElse: onlyNoAction,
     bag: onlyNoAction,
+    byAnything: onlyNoAction,
     fileOrAnything: onlyNoAction,
   },
   events: {
@@ -295,6 +303,8 @@ const typeAllows = {
     // A v.id in one member, v.any() in another.
     actor: onlyNoAction,
     payload: onlyNoAction,
+    // v.any() inside an array in one member, a string in another.
+    extra: onlyNoAction,
   },
 } as const satisfies {
   [T in keyof KindRules]-?: { [F in keyof KindRules[T]]-?: Allows<NonNullable<KindRules[T][F]>> };
@@ -303,8 +313,9 @@ const typeAllows = {
 /**
  * The fields where TypeScript sees only `any`, so the type accepts a
  * `"noAction"` and can't demand it (every other field of `typeAllows` is
- * demanded). What `resolvePlan` says of each: the rule is `"owed"` where a
- * `v.id` of an app table is written beside the `v.any()`, and `"refused"`
+ * demanded). `resolvePlan` accepts the same `"noAction"` on every one of
+ * them, and nothing else. The one thing it adds: the rule is `"owed"` where a
+ * `v.id` of an app table is written beside the `v.any()`, and `"optional"`
  * where none is. A field missing here, or one the type demands, is a type
  * error.
  */
@@ -313,14 +324,16 @@ const whereTypeSeesAny = {
     idOrAnything: "owed",
     nullableIdOrAnything: "owed",
     listOfAnything: "owed",
-    anything: "refused",
-    maybeAnything: "refused",
-    bag: "refused",
-    fileOrAnything: "refused",
+    anything: "optional",
+    maybeAnything: "optional",
+    listOfAnythingElse: "optional",
+    bag: "optional",
+    byAnything: "optional",
+    fileOrAnything: "optional",
   },
-  events: { actor: "owed", payload: "refused" },
+  events: { actor: "owed", payload: "optional", extra: "optional" },
 } as const satisfies {
-  [T in "holders" | "events"]: Record<NotDemanded<KindRules[T]>, "owed" | "refused">;
+  [T in "holders" | "events"]: Record<NotDemanded<KindRules[T]>, "owed" | "optional">;
 };
 
 /** The fields the type gives no rule to. A field missing here, or one that has a rule, is a type error. */
@@ -397,9 +410,9 @@ describe("the rule type and resolvePlan agree, field kind by field kind", () => 
   });
 
   for (const table of ["holders", "events"] as const) {
-    const seesAny: Record<string, "owed" | "refused"> = whereTypeSeesAny[table];
-    const owed = Object.entries(typeAllows[table]).filter(([field]) => seesAny[field] !== "refused");
-    const refused = Object.keys(seesAny).filter((field) => seesAny[field] === "refused");
+    const seesAny: Record<string, "owed" | "optional"> = whereTypeSeesAny[table];
+    const owed = Object.entries(typeAllows[table]).filter(([field]) => seesAny[field] !== "optional");
+    const optional = Object.entries(typeAllows[table]).filter(([field]) => seesAny[field] === "optional");
     for (const [field, allows] of owed) {
       test(`${table}.${field}: a rule is required, and each action is accepted iff the type allows it`, () => {
         expect(accepts(withRule(table, field, undefined))).toBe(false);
@@ -409,7 +422,20 @@ describe("the rule type and resolvePlan agree, field kind by field kind", () => 
         }
       });
     }
-    for (const field of [...Object.keys(typeTakesNoRule[table]), ...refused]) {
+    for (const [field, allows] of optional) {
+      test(`${table}.${field}: no rule is owed, and each action is accepted iff the type allows it`, () => {
+        expect(accepts(withRule(table, field, undefined))).toBe(true);
+        for (const action of ACTIONS) {
+          expect([action, accepts(withRule(table, field, action))]).toEqual([action, allows[action]]);
+          expect([action, accepts(withRule(table, field, { action }))]).toEqual([action, allows[action]]);
+        }
+        // Saying "noAction" of it changes nothing about the plan.
+        expect(resolvePlan(kinds, withRule(table, field, "noAction") as any)).toEqual(
+          resolvePlan(kinds, validKindRules as any),
+        );
+      });
+    }
+    for (const field of Object.keys(typeTakesNoRule[table])) {
       test(`${table}.${field}: no rule is owed, and none is accepted`, () => {
         expect(accepts(withRule(table, field, undefined))).toBe(true);
         for (const action of ACTIONS) {
@@ -439,6 +465,30 @@ describe("the rule type and resolvePlan agree, field kind by field kind", () => 
     );
     expect(messageWithout("holders", "listOfAnything")).toContain(
       `holders.listOfAnything holds "users" ids but has no ON DELETE rule`,
+    );
+  });
+
+  test("any other action on a field that takes v.any() says why only \"noAction\" will do", () => {
+    const messageWith = (table: "holders" | "events", field: string, spec: unknown) => {
+      try {
+        resolvePlan(kinds, withRule(table, field, spec) as any);
+        return "";
+      } catch (e) {
+        return (e as Error).message;
+      }
+    };
+    expect(messageWith("holders", "anything", "cascade")).toContain(
+      `holders.anything can only be "noAction": it takes v.any()`,
+    );
+    expect(messageWith("holders", "bag", { action: "setNull" })).toContain(
+      `holders.bag can only be "noAction": it takes v.any()`,
+    );
+    expect(messageWith("events", "payload", "restrict")).toContain(
+      `events.payload can only be "noAction": it takes v.any()`,
+    );
+    // A field with no v.any() in it still takes no rule at all.
+    expect(messageWith("holders", "text", "noAction")).toContain(
+      "holders.text isn't a v.id field of an app table, so remove its rule.",
     );
   });
 
@@ -474,12 +524,12 @@ describe("the rule type and resolvePlan agree, field kind by field kind", () => 
 
   test("where TypeScript sees any, the type takes a \"noAction\" and can't demand it", () => {
     const component = {} as ComponentApi;
-    // Only type-checked, never run: resolvePlan refuses some of these.
+    // Only type-checked, never run: resolvePlan refuses the first of these.
     const check = () => {
       const { idOrAnything: _idOrAnything, ...withoutIdOrAnything } = validKindRules.holders;
       // The startup error asks for this one; the type can't.
       defineCascade(component, kinds, { ...validKindRules, holders: withoutIdOrAnything });
-      // The startup error refuses this one; the type can't tell it from the last.
+      // resolvePlan takes this one too: a v.any() may hold ids, and "noAction" says so.
       defineCascade(component, kinds, { ...validKindRules, holders: { ...validKindRules.holders, anything: "noAction" } });
       // @ts-expect-error a v.id beside a v.any() takes nothing but "noAction"
       defineCascade(component, kinds, { ...validKindRules, holders: { ...validKindRules.holders, idOrAnything: "cascade" } });
