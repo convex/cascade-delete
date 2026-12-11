@@ -415,8 +415,8 @@ rule off there:
 
 Without `files`, the preset (`configs.recommended` too) checks every source file
 (`.ts`, `.tsx`, `.js`, `.mjs`, ...) in three places: any `convex/` folder, the
-`functions` folder named by a `convex.json` in the directory ESLint runs from,
-and the folder `schemaFile` is in. It works that out when your ESLint config is
+`functions` folder named by a `convex.json` in the directory ESLint runs from
+(normally the one with `eslint.config.js`), and the folder `schemaFile` is in. It works that out when your ESLint config is
 loaded. Anywhere else needs `files`, for example a monorepo linted from the root
 where a package's own `convex.json` names a folder that isn't called `convex`:
 
@@ -432,10 +432,10 @@ What it still can't see:
 - _A writer the file doesn't show, without typed linting._ `db` and `innerDb`
   are recognized by name, and a variable is followed back to where it was set
   (`const writer = ctx.db`, `const { db: writer } = ctx`,
-  `const users = ctx.db.table("users")`). A writer that arrives as a function
-  parameter with another name, or sits in an object or class field, is not
-  seen. With typed linting the writer is recognized by its type whatever it is
-  called. A hand-written type that isn't Convex's is checked by name, as
+  `const users = ctx.db.table("users")`, and every later assignment to a
+  `let` or a parameter). A writer that only arrives as a function parameter
+  with another name, or sits in an object or class field, is not seen. With
+  typed linting the writer is recognized by its type whatever it is called. A hand-written type that isn't Convex's is checked by name, as
   without types.
 - _A delete reached through reflection._ `Reflect.get(ctx.db, "delete")`.
 - _Rules changed from another file._ A rules object that a different file
