@@ -463,6 +463,44 @@ describe("finding the file that calls defineCascade", () => {
     ).toEqual(["no-direct-delete"]);
   });
 
+  test.skipIf(process.getuid?.() === 0)(
+    "F26 neighbour: a file without read permission, and a broken link, are errors too",
+    () => {
+      const root = createProject({
+        "package.json": "{}",
+        "convex/schema.ts": SCHEMA,
+        "convex/locked.ts": `export const a = 1;\n`,
+        "convex/rules.ts": CASCADE,
+      });
+      fs.chmodSync(path.join(root, "convex/locked.ts"), 0o000);
+      fs.symlinkSync(
+        path.join(root, "convex/nowhere.ts"),
+        path.join(root, "convex/gone.ts"),
+      );
+      // A folder that links back to its parent must not make the search loop.
+      fs.symlinkSync(path.join(root, "convex"), path.join(root, "convex/self"));
+      try {
+        const result = discoverProtectedTablesDetailed(
+          path.join(root, "convex/workspaces.ts"),
+          {
+            cwd: root,
+          },
+        );
+        expect(result.status).toBe("incomplete");
+        expect([...result.tables]).toEqual(["workspaces"]);
+        expect(result.reasons.join("\n")).toContain(
+          "convex/locked.ts (EACCES)",
+        );
+        expect(result.reasons.join("\n")).toContain(
+          "convex/gone.ts (broken link)",
+        );
+        expect(result.reasons).toHaveLength(2);
+      } finally {
+        fs.chmodSync(path.join(root, "convex/locked.ts"), 0o644);
+      }
+    },
+  );
+
   test("an edit to the rules is picked up after the one-second cache", () => {
     const root = createProject({
       "package.json": "{}",
