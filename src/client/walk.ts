@@ -1,10 +1,15 @@
 import type { GenericDatabaseWriter } from "convex/server";
+import { getDocumentSize } from "convex/values";
 import type { BlockedBy, Counts, Frame, RangeOp } from "../component/shared.js";
-import type { Plan } from "./rules.js";
+import type { Plan, Relation } from "./rules.js";
 
 export type StackEntry = { frame: Frame; frameId?: string };
 
-export type Budget = { writes: number; reads: number; ranges: number };
+/**
+ * What one step may spend. `bytes` is the document data it may read: Convex
+ * fails a transaction that reads more than 16 MiB, and no retry fixes that.
+ */
+export type Budget = { writes: number; reads: number; ranges: number; bytes: number };
 
 export type WalkResult = {
   /** What's left of the stack, bottom first. */
@@ -47,6 +52,12 @@ export function recordOps(build: (q: any) => unknown): RangeOp[] {
  * nothing under it was left behind. There are no cursors: every child handled
  * is deleted or nulled, which takes it out of the index range, so the first
  * rows of a range are always the work that's left.
+ *
+ * Nothing saved or read earlier is trusted when it's time to write. A row on
+ * the stack from an earlier step is dropped, with everything queued under it,
+ * unless it still points at the row that condemned it. A row read before
+ * another write in this step is read again first, because that write's
+ * triggers may have deleted or re-pointed it.
  */
 export async function walk(
   db: GenericDatabaseWriter<any>,
@@ -60,11 +71,17 @@ export async function walk(
   let writes = 0;
   let reads = 0;
   let ranges = 0;
+  let bytes = 0;
   let netPushed = 0;
   const pushCap = Math.min(FANOUT, budget.writes);
   const left = () => budget.writes - writes;
+  // The byte budget only ends a step that has got somewhere, so reading past
+  // big rows on a cycle's path can't stall a job.
   const spent = () =>
-    writes >= budget.writes || reads >= budget.reads || ranges >= budget.ranges;
+    writes >= budget.writes ||
+    reads >= budget.reads ||
+    ranges >= budget.ranges ||
+    (bytes >= budget.bytes && (writes > 0 || netPushed > 0 || popped.length > 0));
   const isLeaf = (table: string) => !plan.into.has(table);
   const onPath = (id: string) =>
     stack.some((e) => e.frame.kind === "row" && e.frame.id === id);
@@ -72,10 +89,40 @@ export async function walk(
     stack.push({ frame });
     netPushed++;
   };
-  const popTop = (top: StackEntry) => {
-    stack.pop();
-    if (top.frameId) popped.push(top.frameId);
-    else netPushed--;
+  const drop = (from: number, to: number) => {
+    for (const e of stack.splice(from, to - from)) {
+      if (e.frameId) popped.push(e.frameId);
+      else netPushed--;
+    }
+  };
+  const popTop = () => drop(stack.length - 1, stack.length);
+  /** Reads rows one at a time until `enough` says so, or there are no more. */
+  const stream = async (q: any, enough: (docs: any[]) => boolean) => {
+    ranges++;
+    const docs: any[] = [];
+    for await (const doc of q) {
+      docs.push(doc);
+      reads++;
+      bytes += getDocumentSize(doc);
+      if (enough(docs)) break;
+    }
+    return docs;
+  };
+  /**
+   * Up to `want` rows, fewer once the byte budget is spent: big rows end a
+   * step early instead of failing it.
+   */
+  const take = (q: any, want: number) =>
+    stream(q, (docs) => docs.length >= want || bytes >= budget.bytes);
+  /**
+   * `doc` as it is now, if it still exists and still points at `parent`.
+   * Rows read before another write in this step are read again: that write's
+   * triggers may have deleted or moved them.
+   */
+  const current = async (table: string, doc: any, readAt: number, via?: Via) => {
+    const now = writes === readAt ? doc : await db.get(table as any, doc._id);
+    if (now && now !== doc) bytes += getDocumentSize(now);
+    return now && pointsAt(now, via) ? now : null;
   };
   const deleted = async (table: string, id: string) => {
     await db.delete(table as any, id as any);
@@ -89,18 +136,37 @@ export async function walk(
 
   const restrictRels = (table: string) =>
     (plan.into.get(table) ?? []).filter((r) => r.action === "restrict");
-
+  const hold = async (rel: Relation, table: string, id: string) => {
+    ranges++;
+    const blockedBy = await findHold(db, rel, table, id);
+    if (blockedBy) reads++;
+    return blockedBy;
+  };
   const restricted = async (table: string, id: string) => {
     for (const rel of restrictRels(table)) {
-      ranges++;
-      const hit = await children(rel.child, rel.index, rel.field, id).first();
-      if (hit) {
-        reads++;
-        return { table: rel.child, id: hit._id, field: rel.field, parentTable: table, parentId: id };
-      }
+      const blockedBy = await hold(rel, table, id);
+      if (blockedBy) return blockedBy;
     }
     return undefined;
   };
+
+  // A saved row is still ours to delete only while it points at the row that
+  // condemned it. If the app moved it since the last step, forget it and the
+  // descendants queued above it, up to the next root. Every saved row is
+  // checked whatever the budget says, because skipping one is never safe; the
+  // bytes still count, so the rest of the step reads less.
+  for (let i = 0; i < stack.length; i++) {
+    const f = stack[i].frame;
+    if (f.kind !== "row" || f.root) continue;
+    const doc = await db.get(f.table as any, f.id as any);
+    if (doc) bytes += getDocumentSize(doc);
+    // A row that is gone stays: an overlapping delete took it, and what was
+    // under it is still ours to clear.
+    if (!doc || pointsAt(doc, f.via)) continue;
+    let end = i + 1;
+    while (end < stack.length && isDescendant(stack[end].frame)) end++;
+    drop(i--, end);
+  }
 
   outer: while (stack.length > 0 && !spent()) {
     const top = stack[stack.length - 1];
@@ -110,14 +176,13 @@ export async function walk(
       // Non-leaf roots are processed one at a time so hitting `restrict` on a
       // later matched row never leaves an earlier root's subtree orphaned.
       const limit = isLeaf(f.table) ? left() : 1;
-      ranges++;
-      const docs = await db
-        .query(f.table)
-        .withIndex(f.index, (q: any) => applyOps(q, f.ops))
-        .take(limit);
-      reads += docs.length;
+      const readAt = writes;
+      const docs = await take(
+        db.query(f.table).withIndex(f.index, (q: any) => applyOps(q, f.ops)),
+        limit,
+      );
       if (docs.length === 0) {
-        popTop(top);
+        popTop();
         continue;
       }
       for (const doc of docs) {
@@ -127,6 +192,7 @@ export async function walk(
         ) {
           break;
         }
+        if (!(await current(f.table, doc, readAt))) continue;
         // Each row a range matches is a root: check, delete, then clear below.
         const blockedBy = await restricted(f.table, doc._id);
         if (blockedBy) return done(blockedBy);
@@ -140,27 +206,18 @@ export async function walk(
 
     for (const rel of plan.into.get(f.table) ?? []) {
       if (spent()) break outer;
+      const via = { field: rel.field, id: f.id };
       if (rel.action === "restrict") {
-        ranges++;
-        const hit = await children(rel.child, rel.index, rel.field, f.id).first();
-        if (hit) {
-          reads++;
-          return done({
-            table: rel.child,
-            id: hit._id,
-            field: rel.field,
-            parentTable: f.table,
-            parentId: f.id,
-          });
-        }
+        const blockedBy = await hold(rel, f.table, f.id);
+        if (blockedBy) return done(blockedBy);
         continue;
       }
       if (rel.action === "setNull" || isLeaf(rel.child)) {
         const limit = left();
-        ranges++;
-        const docs = await children(rel.child, rel.index, rel.field, f.id).take(limit);
-        reads += docs.length;
+        const readAt = writes;
+        const docs = await take(children(rel.child, rel.index, rel.field, f.id), limit);
         for (const doc of docs) {
+          if (!(await current(rel.child, doc, readAt, via))) continue;
           if (rel.action === "setNull") {
             await db.patch(rel.child as any, doc._id, {
               [rel.field]: rel.clear === "null" ? null : undefined,
@@ -171,20 +228,23 @@ export async function walk(
             await deleted(rel.child, doc._id);
           }
         }
-        if (docs.length === limit) continue outer; // there may be more
+        // A read cut short by a budget may have left rows behind; a full or
+        // empty one was everything there is.
+        if (docs.length === limit || spent()) continue outer;
         continue;
       }
       // A cascade into a table that has children of its own: push one child at
       // a time so `stack` stays a strict ancestor path (never confusing a waiting
       // sibling for a cycle) and net frame pushes never exceed `min(FANOUT, budget.writes)`.
-      const skip = stack.filter((e) => e.frame.kind === "row" && e.frame.table === rel.child).length;
-      ranges++;
-      const docs = await children(rel.child, rel.index, rel.field, f.id).take(1 + skip);
-      reads += docs.length;
-      const next = docs.find((d) => !onPath(d._id));
+      // Rows already on the path (a cycle) count as cleared: read past them,
+      // whatever the byte budget, to the first row that isn't.
+      const isNext = (doc: any) => !onPath(doc._id);
+      const next = (
+        await stream(children(rel.child, rel.index, rel.field, f.id), (docs) => docs.some(isNext))
+      ).find(isNext);
       if (next) {
         if (netPushed >= pushCap) break outer;
-        pushFrame({ kind: "row", table: rel.child, id: next._id, root: false });
+        pushFrame({ kind: "row", table: rel.child, id: next._id, root: false, via });
         continue outer;
       }
     }
@@ -193,11 +253,42 @@ export async function walk(
     if (!f.root) {
       const doc = await db.get(f.table as any, f.id as any);
       reads++;
-      if (doc) await deleted(f.table, f.id);
+      if (doc) bytes += getDocumentSize(doc);
+      if (doc && pointsAt(doc, f.via)) await deleted(f.table, f.id);
     }
-    popTop(top);
+    popTop();
   }
   return done();
+}
+
+type Via = { field: string; id: string };
+
+/** Whether `doc` still references the row that condemned it. Frames saved without `via` predate the check. */
+function pointsAt(doc: any, via?: Via) {
+  return !via || doc[via.field] === via.id;
+}
+
+/** A frame that only exists because of the row frame below it. */
+function isDescendant(frame: Frame) {
+  return frame.kind === "row" && !frame.root;
+}
+
+/**
+ * The row that `rel`, a restrict relation into `table`, holds against
+ * deleting `id`. A row's reference to itself is no blocker: it goes with it.
+ */
+async function findHold(
+  db: GenericDatabaseWriter<any>,
+  rel: Relation,
+  table: string,
+  id: string,
+): Promise<BlockedBy | undefined> {
+  const hits = await db
+    .query(rel.child)
+    .withIndex(rel.index, (q: any) => q.eq(rel.field, id))
+    .take(2);
+  const hit = hits.find((h) => h._id !== id);
+  return hit && { table: rel.child, id: hit._id, field: rel.field, parentTable: table, parentId: id };
 }
 
 /** Checks restrict relations on a row about to be deleted as a root. */
@@ -209,13 +300,8 @@ export async function rootBlocker(
 ): Promise<BlockedBy | undefined> {
   for (const rel of plan.into.get(table) ?? []) {
     if (rel.action !== "restrict") continue;
-    const hit = await db
-      .query(rel.child)
-      .withIndex(rel.index, (q: any) => q.eq(rel.field, id))
-      .first();
-    if (hit) {
-      return { table: rel.child, id: hit._id, field: rel.field, parentTable: table, parentId: id };
-    }
+    const blockedBy = await findHold(db, rel, table, id);
+    if (blockedBy) return blockedBy;
   }
   return undefined;
 }

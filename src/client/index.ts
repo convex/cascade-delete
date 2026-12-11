@@ -21,6 +21,7 @@ import {
   vTarget,
   type BlockedBy,
   type Counts,
+  type Frame,
   type Status,
   type Target,
 } from "../component/shared.js";
@@ -43,9 +44,22 @@ export type { CascadeRules, OnDelete, RuleSpec } from "./rules.js";
 export { vBlockedBy, vStatus, type BlockedBy, type Status } from "../component/shared.js";
 export { DirectDeleteError, isDirectDeleteError, type ProtectedRelationSummary };
 
+/**
+ * Document data one step may read. Convex fails a transaction at 16 MiB, and
+ * the first step shares that with whatever the caller's mutation has read. A
+ * step stops at the first row that takes it past this, so it can run over by
+ * one document (1 MiB at most).
+ */
+const STEP_BYTES = 4 << 20;
+
 /** Small deletes finish inside this budget, atomically with the caller. */
 function inlineBudgetFor(maxRelations: number): Budget {
-  return { writes: 128, reads: 2048, ranges: Math.max(256, maxRelations + 4) };
+  return {
+    writes: 128,
+    reads: 2048,
+    ranges: Math.max(256, maxRelations + 4),
+    bytes: STEP_BYTES,
+  };
 }
 /** How many of a job's stack frames one step loads. */
 const MAX_FRAMES = 64;
@@ -108,6 +122,7 @@ function budgetFor(batchSize: number, maxRelations: number): Budget {
     writes: batchSize,
     reads: Math.max(64, batchSize * 16),
     ranges: Math.max(16, maxRelations + 4, batchSize * 2),
+    bytes: STEP_BYTES,
   };
 }
 
@@ -192,8 +207,25 @@ async function runStep(
   if (args.start) {
     const { target, stepHandle, metadata } = args.start;
     const key = dedupKey(target);
-    const existing = await ctx.runQuery(component.jobs.active, { dedupKey: key });
-    if (existing) return { status: "running", jobId: existing, deleted: 0, nulled: 0, byTable: {} };
+    const zero: Counts = { deleted: 0, nulled: 0, byTable: {} };
+    /** Hands `frames` to the job for this key (a new one, or the active one) and reports its real state. */
+    const handOver = async (frames: Frame[], counts: Counts): Promise<DeleteResult> => {
+      const jobId = await ctx.runMutation(component.jobs.start, {
+        target,
+        dedupKey: key,
+        stepHandle,
+        frames,
+        counts,
+        metadata,
+      });
+      const job = await ctx.runQuery(component.jobs.status, { jobId });
+      return { status: job!.state as "running" | "blocked" | "failed", jobId, ...counts };
+    };
+    if (await ctx.runQuery(component.jobs.active, { dedupKey: key })) {
+      // A job already owns this key. A row's job has the whole subtree; a
+      // sweep takes on this call's range too, so no caller's rows are dropped.
+      return await handOver(target.kind === "range" ? [{ ...target }] : [], zero);
+    }
 
     const stack: StackEntry[] = [];
     const counts: Counts = { deleted: 0, nulled: 0, byTable: {} };
@@ -229,15 +261,12 @@ async function runStep(
     if (r.stack.length === 0) {
       return { status: "done", ...total };
     }
-    const jobId = await ctx.runMutation(component.jobs.start, {
-      target,
-      dedupKey: key,
-      stepHandle,
-      frames: r.stack.map((e) => e.frame),
-      counts: total,
-      metadata,
-    });
-    return { status: "running", jobId, ...total };
+    // A trigger fired by this step may have started a job for the same key
+    // in the meantime; `start` adds this work to it rather than dropping it.
+    return await handOver(
+      r.stack.map((e) => e.frame),
+      total,
+    );
   }
 
   if (args.jobId === undefined || args.gen === undefined) {
@@ -327,8 +356,9 @@ export class Cascade<DM extends GenericDataModel> {
    *   (q) => q.lt("createdAt", Date.now() - 30 * DAY));
    * ```
    *
-   * While a sweep of the same table and index is running, another call
-   * just returns that job.
+   * One job sweeps a table and index at a time. A call made while that job
+   * is active adds its range to the job and returns it, with the job's real
+   * state: `running`, or `blocked` / `failed` if it needs `retry` first.
    */
   async deleteRange<
     T extends TableNamesInDataModel<DM>,
