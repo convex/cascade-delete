@@ -3,19 +3,17 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "convex/react";
 import type { FunctionArgs, FunctionReference } from "convex/server";
-import {
-  isRestrictedError,
-  type BlockedBy,
-  type DeleteResult,
-  type Status,
-} from "../client/index.js";
+import { isRestrictedError, type DeleteResult, type Status } from "../client/index.js";
 import {
   deriveCascadeDeleteState,
   deriveCascadeJobsSummary,
   deriveCascadeProgress,
+  moveLocalDelete,
+  parseDeleteResult,
   type CascadeDeleteState,
   type CascadeProgress,
   type CascadeRemoveOutcome,
+  type LocalDeleteEvent,
   type LocalDeletePhase,
 } from "./state.js";
 
@@ -28,6 +26,9 @@ export type {
 /**
  * Subscribes to live progress for a cascade delete job from your own
  * auth-checked query (wrapping either `cascade.statusFor` or `cascade.status`).
+ * It reports what the query says now: `"loading"` until it answers, `"idle"`
+ * when it answers `null` (no job, or a finished job that was cleaned up), and
+ * `"skipped"` when you pass `"skip"`.
  *
  * ```tsx
  * const progress = useCascadeProgress(
@@ -43,7 +44,8 @@ export function useCascadeProgress<
   args: FunctionArgs<Query> | "skip",
 ): CascadeProgress {
   const status = useQuery(query, args as any) as Status | null | undefined;
-  return useMemo(() => deriveCascadeProgress(status), [status]);
+  const result = args === "skip" ? "skip" : status;
+  return useMemo(() => deriveCascadeProgress(result), [result]);
 }
 
 export type CascadeDeleteApi<
@@ -63,21 +65,51 @@ export type CascadeDeleteApi<
 export type UseCascadeDeleteResult<
   DeleteMutation extends FunctionReference<"mutation", "public", any, DeleteResult>,
 > = CascadeDeleteState & {
-  /** Triggers the delete mutation and tracks inline or background progress. */
+  /**
+   * Runs the delete mutation and follows it: a small delete to its result, a
+   * big one through its background job. Resolves with what happened and never
+   * rejects. Your mutation must return the result of `cascade.delete` /
+   * `cascade.deleteRange`; if it returns anything else the outcome is `"error"`.
+   *
+   * One delete at a time: while a call is in flight (`isSubmitting`), another
+   * call runs nothing and resolves `{ status: "busy" }`. To delete several
+   * things at once, use one hook for each, or call your mutation directly.
+   * A call made after the last one settled replaces what the hook shows.
+   */
   remove: (args: FunctionArgs<DeleteMutation>) => Promise<CascadeRemoveOutcome>;
-  /** Resumes a `blocked` or `failed` background job (requires `api.retry`). */
+  /**
+   * Tries again, when `canRetry` is true:
+   * - a `blocked` or `failed` job is resumed with `api.retry`;
+   * - after `restricted` or `error` there is no job (nothing was deleted), so
+   *   the last `remove` call runs again with the same arguments.
+   *
+   * Rejects when there is nothing to retry, or when it needs `api.retry` and
+   * you did not pass it.
+   */
   retry: () => Promise<void>;
-  /** Cancels a running/blocked/failed background job (requires `api.cancel`). */
+  /**
+   * Stops a `running`, `blocked` or `failed` job (`canCancel`) with
+   * `api.cancel`. What is deleted stays deleted. Rejects when there is no such
+   * job (after `restricted` nothing was started: use `reset()`), or when you
+   * did not pass `api.cancel`.
+   */
   cancel: () => Promise<void>;
-  /** Resets local hook state back to `"idle"`. */
+  /**
+   * Forgets a settled delete and goes back to `"idle"`. A job carries on in
+   * the background; `cancel()` is what stops it. While `remove` is in flight
+   * this does nothing: the delete cannot be un-sent, so the hook keeps showing
+   * `"submitting"` until it settles.
+   */
   reset: () => void;
 };
 
 /**
- * Unifies triggering a cascade delete with live progress tracking across both
- * small inline deletes (`status: "done"`) and large background jobs
- * (`status: "running"`), plus inline `restrict` error handling and optional
- * `retry` / `cancel` controls.
+ * Drives a delete button: runs your delete mutation and shows where the
+ * delete stands, whether it finished in the call (`done`, `skipped`), was
+ * stopped by a restrict rule (`restricted`), threw (`error`), or carries on as
+ * a background job (`running`, `blocked`, `failed`, `canceled`, `done`), which
+ * it follows through your status query. See `CascadeDeleteState.state` for
+ * every state, and `remove`, `retry`, `cancel` and `reset` for the rules.
  */
 export function useCascadeDelete<
   DeleteMutation extends FunctionReference<"mutation", "public", any, DeleteResult>,
@@ -90,88 +122,100 @@ export function useCascadeDelete<
   // when optional retry/cancel mutations aren't supplied (guarded before calling).
   const runRetry = useMutation((api.retry ?? api.delete) as any);
   const runCancel = useMutation((api.cancel ?? api.delete) as any);
-
-  const [local, setLocal] = useState<LocalDeletePhase>({ kind: "idle" });
-  const attemptRef = useRef(0);
-
-  const jobId = local.kind === "job" ? local.jobId : null;
-  const liveStatus = useQuery(
-    api.status,
-    (jobId ? { jobId } : "skip") as any,
-  ) as Status | null | undefined;
-
-  const remove = useCallback(
-    async (args: FunctionArgs<DeleteMutation>): Promise<CascadeRemoveOutcome> => {
-      const attempt = ++attemptRef.current;
-      setLocal({ kind: "submitting" });
-      try {
-        const res = await runDelete(args);
-        if (attemptRef.current !== attempt) return res;
-        if (res.status === "running" && res.jobId) {
-          setLocal({
-            kind: "job",
-            jobId: res.jobId,
-            initialDeleted: res.deleted,
-            initialNulled: res.nulled,
-          });
-        } else if (res.status === "done") {
-          setLocal({ kind: "inlineDone", deleted: res.deleted, nulled: res.nulled });
-        } else {
-          setLocal({ kind: "skipped" });
-        }
-        return res;
-      } catch (err) {
-        if (isRestrictedError(err)) {
-          const blockedBy: BlockedBy = {
-            table: err.data.table,
-            id: err.data.id,
-            field: err.data.field,
-            parentTable: err.data.parentTable,
-            parentId: err.data.parentId,
-          };
-          if (attemptRef.current === attempt) {
-            setLocal({ kind: "restricted", blockedBy });
-          }
-          return { status: "restricted", blockedBy };
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        if (attemptRef.current === attempt) {
-          setLocal({ kind: "error", error: message });
-        }
-        return { status: "failed", error: message };
-      }
-    },
-    [runDelete],
-  );
-
   const hasRetry = Boolean(api.retry);
   const hasCancel = Boolean(api.cancel);
 
+  // The ref is the phase as of the last event, so `remove`, `retry` and
+  // `cancel` act on where the delete stands now, even when called twice in one
+  // tick or from an older render. The state copy is what renders.
+  const [phase, setPhase] = useState<LocalDeletePhase>({ kind: "idle" });
+  const phaseRef = useRef(phase);
+  const lastArgsRef = useRef<FunctionArgs<DeleteMutation> | null>(null);
+  const send = useCallback((event: LocalDeleteEvent) => {
+    const next = moveLocalDelete(phaseRef.current, event);
+    if (next === phaseRef.current) return false;
+    phaseRef.current = next;
+    setPhase(next);
+    return true;
+  }, []);
+
+  const jobId = phase.kind === "job" ? phase.jobId : null;
+  const liveStatus = useQuery(
+    api.status,
+    (jobId !== null ? { jobId } : "skip") as any,
+  ) as Status | null | undefined;
+  // Remember each answer of the status query in the phase, so a job whose
+  // record later goes away is still known by what was last seen of it. This
+  // updates state while rendering, which React re-renders at once.
+  if (jobId !== null && liveStatus !== undefined) {
+    send({ type: "statusChanged", jobId, status: liveStatus });
+  }
+
+  const remove = useCallback(
+    async (args: FunctionArgs<DeleteMutation>): Promise<CascadeRemoveOutcome> => {
+      if (!send({ type: "removeStarted" })) return { status: "busy" };
+      lastArgsRef.current = args;
+      let outcome: CascadeRemoveOutcome;
+      try {
+        outcome = parseDeleteResult(await runDelete(args));
+      } catch (err) {
+        if (isRestrictedError(err)) {
+          const { table, id, field, parentTable, parentId } = err.data;
+          outcome = { status: "restricted", blockedBy: { table, id, field, parentTable, parentId } };
+        } else {
+          outcome = { status: "error", error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+      send({ type: "removeSettled", outcome });
+      return outcome;
+    },
+    [runDelete, send],
+  );
+
   const retry = useCallback(async () => {
-    if (!jobId) return;
+    const now = deriveCascadeDeleteState(phaseRef.current);
+    if (!now.canRetry) {
+      throw new Error(
+        `useCascadeDelete: nothing to retry: the delete is "${now.state}" (retry() works while canRetry is true)`,
+      );
+    }
+    if (now.jobId === null) {
+      // restricted or error: nothing was deleted and there is no job to resume.
+      await remove(lastArgsRef.current as FunctionArgs<DeleteMutation>);
+      return;
+    }
     if (!hasRetry) {
       throw new Error("useCascadeDelete: pass `retry` in the api object to call retry()");
     }
-    await runRetry({ jobId });
-  }, [jobId, hasRetry, runRetry]);
+    await runRetry({ jobId: now.jobId });
+  }, [remove, hasRetry, runRetry]);
 
   const cancel = useCallback(async () => {
-    if (!jobId) return;
+    const now = deriveCascadeDeleteState(phaseRef.current);
+    if (!now.canCancel || now.jobId === null) {
+      throw new Error(
+        `useCascadeDelete: nothing to cancel: the delete is "${now.state}" (cancel() stops a background job, while canCancel is true)`,
+      );
+    }
     if (!hasCancel) {
       throw new Error("useCascadeDelete: pass `cancel` in the api object to call cancel()");
     }
-    await runCancel({ jobId });
-  }, [jobId, hasCancel, runCancel]);
+    await runCancel({ jobId: now.jobId });
+  }, [hasCancel, runCancel]);
 
   const reset = useCallback(() => {
-    attemptRef.current++;
-    setLocal({ kind: "idle" });
-  }, []);
+    send({ type: "reset" });
+  }, [send]);
 
-  const derived = useMemo(
-    () => deriveCascadeDeleteState(local, liveStatus),
-    [local, liveStatus],
-  );
+  const derived = useMemo(() => {
+    const state = deriveCascadeDeleteState(phase);
+    return {
+      ...state,
+      // A job needs the matching mutation; running the delete again does not.
+      canRetry: state.canRetry && (state.jobId === null || hasRetry),
+      canCancel: state.canCancel && hasCancel,
+    };
+  }, [phase, hasRetry, hasCancel]);
 
   return {
     ...derived,
@@ -185,6 +229,8 @@ export function useCascadeDelete<
 /**
  * Subscribes to recent cascade delete jobs for an admin view, grouping active
  * (`running`, `blocked`, `failed`) jobs for quick filtering and badges.
+ * `isLoading` is true until the query answers; pass `"skip"` and it is
+ * `isSkipped` instead.
  */
 export function useCascadeJobs<
   Query extends FunctionReference<"query", "public", any, Status[]>,
@@ -193,5 +239,6 @@ export function useCascadeJobs<
   args: FunctionArgs<Query> | "skip",
 ) {
   const jobs = useQuery(query, args as any) as Status[] | undefined;
-  return useMemo(() => deriveCascadeJobsSummary(jobs), [jobs]);
+  const result = args === "skip" ? "skip" : jobs;
+  return useMemo(() => deriveCascadeJobsSummary(result), [result]);
 }
