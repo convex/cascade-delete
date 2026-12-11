@@ -922,6 +922,63 @@ describe("no-direct-delete: db.table(name).delete(id) through variables", () => 
     ]);
   });
 
+  test("a writer declared more than once with var is read from every declaration", () => {
+    const messages = lintUntyped(`
+      export async function remove(ctx, id, pick) {
+        var writer = ctx.db.table("reactions");
+        var writer = ctx.db.table("users");
+        await writer.delete(id);                           // line 5
+        var leaf = ctx.db.table("reactions");
+        var leaf = ctx.db.table("comments");
+        await leaf.delete(id);
+        var store = ctx.cache;
+        var store = ctx.db;
+        await store.delete("workspaces", id);              // line 11
+        var mixed = ctx.db.table("reactions");
+        var { mixed } = pick();
+        await mixed.delete(id);                            // line 14: one declaration cannot be read
+        var cache = ctx.cache;
+        var cache = pick();
+        await cache.delete("workspaces", id);
+      }
+      export async function wipe(ctx, id, late) {
+        var late = ctx.db.table("workspaces");
+        await late.delete(id);                             // line 21: also a parameter
+      }
+    `);
+    expect(listReports(messages)).toEqual([
+      [5, "no-direct-delete"],
+      [11, "no-direct-delete"],
+      [14, "unverifiable-delete"],
+      [21, "unverifiable-delete"],
+    ]);
+    expect(messages[0].message).toContain('"users"');
+  });
+
+  test("a two-argument delete names its table even when the variable also held a table writer", () => {
+    const code = `
+      export async function remove(ctx: any, id: any, cond: boolean, name: string) {
+        let writer = ctx.db.table("reactions");
+        if (cond) writer = ctx.db;
+        await writer.delete("reactions", id);
+        await writer.delete("users", id);                  // line 6
+        await writer.delete(name, id);                     // line 7
+        await writer.delete(id);                           // line 8: a table writer's, or the database's
+      }
+    `;
+    expect(listReports(lintUntyped(code))).toEqual([
+      [6, "no-direct-delete"],
+      [7, "unverifiable-delete"],
+      [8, "unverifiable-delete"],
+    ]);
+    expect(lintUntyped(code)[1].message).toContain("the table name is not a string literal");
+    expect(listReports(lintTyped(code))).toEqual([
+      [6, "no-direct-delete"],
+      [7, "unverifiable-delete"],
+      [8, "unverifiable-delete"],
+    ]);
+  });
+
   test("with types, a reassigned table writer is not read as the table it started with", () => {
     const messages = lintTyped(`
       import type { BaseTableWriter, GenericDatabaseWriterWithTable } from "convex/server";
