@@ -66,7 +66,11 @@
  * trigger that deletes or re-points a row the step has already read, the step
  * neither throws nor writes to the row it no longer owns (finding 12). For every
  * byte budget, the delete still finishes with the same final state, and on a
- * graph without cycles no step reads a row past the budget (finding 7).
+ * graph without cycles no step reads a row past the budget (finding 7). The
+ * same decision lifts the limit of 2026-12-08 on long cycles: a loop of rows
+ * longer than the frames one step loads is deleted like any other, because the
+ * walker asks the job whether a row is already saved below what it loaded
+ * (finding 13).
  *
  * The model computes reachability and cycle membership directly on the input graph
  * without importing production code. Histories generate multi-table graphs with
@@ -76,10 +80,7 @@
  * against an in-memory Convex-compatible database and records the operation order,
  * per-step write/push counts, blocked state, and final snapshot.
  *
- * Limits: pure cycles deeper than the 64-frame window (`MAX_FRAMES`) with no
- * shortcut from the root that span multiple steps are outside this oracle's domain
- * and fail cleanly via the component's no-progress guard (Decision by Mike Cann,
- * GitHub mikecann, 2026-12-08). A move is seen when the moved row is in the
+ * Limits: a move is seen when the moved row is in the
  * loaded window: one saved below the 64 frames a step loads is checked when a
  * later step reaches it. On a cycle a step may read past the byte budget, by the
  * rows already on its path. The byte budget counts the rows the walker reads and
@@ -1032,7 +1033,10 @@ async function executeCascade(
     const hasMoreBelow = fullStack.length > maxFrames;
     const loaded = fullStack.slice(-maxFrames).map((e) => ({ ...e }));
     db.resetStepCounters(budget.bytes);
-    const r = await walk(db, oraclePlan, loaded, budget, { hasMoreBelow });
+    // What the component answers: is this row saved anywhere in the job's stack?
+    const isQueued = async (table: string, id: string) =>
+      fullStack.some((e) => e.frame.kind === "row" && e.frame.table === table && e.frame.id === id);
+    const r = await walk(db, oraclePlan, loaded, budget, { hasMoreBelow, isQueued });
     const writes = db.getWriteCount();
     const reads = db.getReadCount();
     const ranges = db.getRangeCount();
@@ -1187,7 +1191,7 @@ oracleProperty({
       "For every valid lock-free graph of cascade, setNull, and noAction rules, running the cascade to completion never throws, deletes the exact cascade-reachable set, clears setNull fields pointing at deleted docs, and leaves noAction and unreachable docs untouched. A row's restrict reference to itself is not a lock: it goes with the row.",
     authority:
       "README.md:3-5, 52-53; DESIGN.md:143-148; Decision by Mike Cann (GitHub mikecann), 2026-12-10: a row that references itself through a restrict field can be deleted",
-    limits: "Excludes pure cycles deeper than 64 frames spanning multiple steps (Decision by Mike Cann, GitHub mikecann, 2026-12-08).",
+    limits: "None known.",
   },
   histories: {
     arbitrary: cleanHistoryArb,
@@ -1425,16 +1429,27 @@ oracleProperty({
   owns: ["src/client/walk.ts"],
   law: {
     statement:
-      "For every lock-free graph and every write budget down to 1, multi-step execution reaches the exact same final database state and deleted count as an unlimited single pass.",
-    authority: "README.md:5-8; DESIGN.md:128-148",
-    limits: "Excludes pure cycles deeper than 64 frames spanning multiple steps.",
+      "For every lock-free graph, cycles of any length included, and every write budget down to 1, multi-step execution reaches the exact same final database state and deleted count as an unlimited single pass.",
+    authority:
+      "README.md:5-8; DESIGN.md:128-148; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here finding 13 (a loop longer than the frames one step loads must still be deleted), which lifts the limit adopted on 2026-12-08",
+    limits:
+      "The tight run loads 4 frames and writes once a step; the wide run does everything in one pass. Other budgets are not compared.",
   },
   histories: {
     arbitrary: cleanHistoryArb,
-    states: ["multi-step-budget-1"],
+    states: ["multi-step-budget-1", "cycle-longer-than-the-loaded-frames"],
     runs: 50,
     fixedSeeds: [202],
     constructed: [
+      {
+        name: "ring-of-twelve-folders-with-four-frames-loaded",
+        enters: ["multi-step-budget-1", "cycle-longer-than-the-loaded-frames"],
+        build: (): WalkHistory =>
+          withBase({
+            folders: Array.from({ length: 12 }, (_, i) => ({ ws: 0, parentIdx: (i + 1) % 12, tag: 1 })),
+            notes: [{ folderIdx: 5, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 1 }],
+          }),
+      },
       {
         name: "budget-1-multi-table-tree",
         enters: ["multi-step-budget-1"],
@@ -1481,6 +1496,11 @@ oracleProperty({
       bytes: UNLIMITED_BYTES,
     });
     if (tight.totalDeleted >= 2) observe("reach", "multi-step-budget-1");
+    // A ring of folders, all condemned, longer than the 4 frames the tight
+    // run loads plus the one it may push in a step.
+    if (longestFolderRing(cleanPlan.initial.folders, wide.finalSnapshot.folders) > 5) {
+      observe("reach", "cycle-longer-than-the-loaded-frames");
+    }
     observe("compare", {
       tightState: tight.state,
       wideState: wide.state,
@@ -2316,21 +2336,42 @@ type MovePlan = {
   move: { fromStep: number; pick: number; joinSweep?: boolean };
 };
 
-const withBase = (base: Partial<WalkHistory>): WalkHistory => ({
-  folders: [{ ws: 0, parentIdx: -1, tag: 1 }],
-  members: [],
-  notes: [],
-  locks: [],
-  mode: "deleteWorkspace",
-  targetIdx: 0,
-  rangeOp: "lt",
-  rangeBound: 3,
-  budgetWrites: 1,
-  budgetReads: 128,
-  budgetRanges: 16,
-  dropMidWalk: false,
-  ...base,
-});
+function withBase(base: Partial<WalkHistory>): WalkHistory {
+  return {
+    folders: [{ ws: 0, parentIdx: -1, tag: 1 }],
+    members: [],
+    notes: [],
+    locks: [],
+    mode: "deleteWorkspace",
+    targetIdx: 0,
+    rangeOp: "lt",
+    rangeBound: 3,
+    budgetWrites: 1,
+    budgetReads: 128,
+    budgetRanges: 16,
+    dropMidWalk: false,
+    ...base,
+  };
+}
+
+/** Length of the longest parent ring among the folders that `after` no longer has. */
+function longestFolderRing(before: ReadonlyArray<FolderRow>, after: ReadonlyArray<FolderRow>): number {
+  const kept = new Set(after.map((f) => f._id));
+  const parentOf = new Map(before.map((f) => [f._id, f.parentId]));
+  let longest = 0;
+  for (const start of before) {
+    if (kept.has(start._id)) continue;
+    let at: string | null | undefined = start.parentId;
+    for (let length = 1; at && length <= before.length; length++) {
+      if (at === start._id) {
+        longest = Math.max(longest, length);
+        break;
+      }
+      at = parentOf.get(at);
+    }
+  }
+  return longest;
+}
 
 /** Rows the first snapshot has and the second lacks. */
 function idsMissing(before: DbSnapshot, after: DbSnapshot): string[] {

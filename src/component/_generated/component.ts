@@ -87,6 +87,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "running" | "blocked" | "failed" | "canceled" | "done",
         Name
       >;
+      hasRow: FunctionReference<
+        "query",
+        "internal",
+        { jobId: string; rowKey: string },
+        boolean,
+        Name
+      >;
       list: FunctionReference<
         "query",
         "internal",

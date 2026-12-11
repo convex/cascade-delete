@@ -11,6 +11,7 @@
  * start(same dedupKey, a range with other bounds) → that range queued on top
  * list({ state: "done" }) → latest started first
  * cleanup({ maxDeletes: 0 }) → still deletes one row
+ * hasRow(jobId, "folders:abc") → true while that row is saved in the job's stack
  * onStepComplete(failed) × 4 → batchSize 256 → 64 → 16 → 4 → 1 (backoff 1s..8s)
  * onStepComplete(failed) #5 (at batchSize 1) → state: "failed"
  * onStepComplete(canceled) while running → state: "failed" (retryable)
@@ -33,7 +34,10 @@
  * frames go on top of the stack, except a range the job already has queued,
  * and what its inline step deleted is added to the job's progress; Decision by
  * Mike Cann, GitHub mikecann, 2026-12-10: fix every real finding of the Agatha
- * report), `error` is cleared on `done`,
+ * report), `hasRow` says whether a row is saved in that job's own stack (the
+ * walker asks it about rows below the frames it loaded, so a cycle longer than
+ * one step's frames still closes; finding 13 of the same decision), `error` is
+ * cleared on `done`,
  * `blocked`, `canceled`, and `retry`, and an external Workpool `canceled`
  * callback on a running job transitions it to `failed` so `retry` can recover
  * it (DESIGN.md:127-210; Decision by Mike Cann, GitHub mikecann, 2026-12-09:
@@ -351,6 +355,8 @@ type J1Op =
       noWork?: boolean;
     }
   | { kind: "active"; key: "k0" | "k1" }
+  /** Is this row saved in the job's stack: its root, the child its start queued, or a row it never had. */
+  | { kind: "hasRow"; slot: 0 | 1; row: "root" | "child" | "other" | "absent" }
   | { kind: "load"; slot: 0 | 1; genDelta: 0 | -1; maxFrames: 1 | 2 | 4 }
   | {
       kind: "commit";
@@ -427,7 +433,22 @@ const j1OpArb: fc.Arbitrary<J1Op> = fc.oneof(
     kind: fc.constant("statusFor" as const),
     key: fc.constantFrom<"k0" | "k1">("k0", "k1"),
   }),
+  fc.record({
+    kind: fc.constant("hasRow" as const),
+    slot: fc.constantFrom<0 | 1>(0, 1),
+    row: fc.constantFrom<"root" | "child" | "other" | "absent">("root", "child", "other", "absent"),
+  }),
 );
+
+/** The row key a `hasRow` op asks about: rows of the slot's own delete, the other slot's root, or no row at all. */
+function askedRowKey(op: Extract<J1Op, { kind: "hasRow" }>): string {
+  const own = op.slot === 0 ? "k0" : "k1";
+  const other = op.slot === 0 ? "k1" : "k0";
+  if (op.row === "root") return `workspaces:${own}`;
+  if (op.row === "child") return `channels:${own}_c`;
+  if (op.row === "other") return `workspaces:${other}`;
+  return "messages:never";
+}
 
 const j1HistoryArb: fc.Arbitrary<J1History> = fc.record({
   ops: fc.array(j1OpArb, { minLength: 1, maxLength: 14 }),
@@ -604,6 +625,16 @@ function modelJ1(h: J1History) {
     if (op.kind === "active") {
       const a = findActive(op.key);
       outputs.push({ kind: "active", found: a !== null });
+      continue;
+    }
+
+    if (op.kind === "hasRow") {
+      const key = askedRowKey(op);
+      const asked = slots[op.slot];
+      outputs.push({
+        kind: "hasRow",
+        found: !!asked && asked.frames.some((f) => f.rowKey === key),
+      });
       continue;
     }
 
@@ -828,7 +859,7 @@ oracleProperty({
   owns: ["src/component/jobsCore.ts"],
   law: {
     statement:
-      "For every sequence of job lifecycle operations, state transitions obey transitions, cancel and retry increment gen so stale load/commit/onStepComplete calls are ignored or rejected, start joins any active (running|blocked|failed) job for the same dedupKey without dropping the caller's work (its frames go on top of the stack except a range already queued, and its counts are added to the job's progress), error is cleared on done/blocked/canceled/retry, and a Workpool canceled callback on a running job transitions it to retryable failed.",
+      "For every sequence of job lifecycle operations, state transitions obey transitions, cancel and retry increment gen so stale load/commit/onStepComplete calls are ignored or rejected, hasRow says whether a row is saved in that job's own stack, start joins any active (running|blocked|failed) job for the same dedupKey without dropping the caller's work (its frames go on top of the stack except a range already queued, and its counts are added to the job's progress), error is cleared on done/blocked/canceled/retry, and a Workpool canceled callback on a running job transitions it to retryable failed.",
     authority:
       "DESIGN.md:127-210; Decision by Mike Cann (GitHub mikecann), 2026-12-09: clear stale errors on blocked/canceled and transition Workpool-canceled steps to retryable failed; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here findings 2 and 5 (a joining caller's queued work and a sweep with other bounds must not be dropped)",
     limits: "Workpool enqueue is observed at the ctx.runMutation boundary.",
@@ -841,6 +872,8 @@ oracleProperty({
       "join-skips-a-range-already-queued",
       "join-keeps-the-callers-counts",
       "load-beside-a-later-jobs-frames",
+      "saved-row-found",
+      "another-jobs-saved-row-not-found",
       "stale-gen-rejected",
       "transient-error-cleared-on-blocked",
       "transient-error-cleared-on-canceled",
@@ -866,6 +899,24 @@ oracleProperty({
             { kind: "commit", slot: 0, genDelta: -1, popTop: true, badPopId: false, pushRow: false, block: false, deleted: 0 },
             { kind: "onComplete", slot: 0, genDelta: -1, result: "failed" },
             { kind: "status", slot: 0, unknown: false },
+          ],
+        }),
+      },
+      {
+        name: "each-job-answers-for-its-own-saved-rows-only",
+        enters: ["saved-row-found", "another-jobs-saved-row-not-found"],
+        build: (): J1History => ({
+          ops: [
+            { kind: "hasRow", slot: 0, row: "root" },
+            { kind: "start", key: "k0", asRange: false, withMeta: false },
+            { kind: "start", key: "k1", asRange: false, withMeta: false },
+            { kind: "hasRow", slot: 0, row: "root" },
+            { kind: "hasRow", slot: 0, row: "child" },
+            { kind: "hasRow", slot: 0, row: "other" },
+            { kind: "hasRow", slot: 1, row: "other" },
+            { kind: "hasRow", slot: 1, row: "absent" },
+            { kind: "commit", slot: 0, genDelta: 0, popTop: true, badPopId: false, pushRow: false, block: false, deleted: 0 },
+            { kind: "hasRow", slot: 0, row: "child" },
           ],
         }),
       },
@@ -1029,6 +1080,21 @@ oracleProperty({
         if (op.kind === "active") {
           const id = await jobs.activeHandler(env.ctx, { dedupKey: op.key });
           outputs.push({ kind: "active", found: id !== null });
+          continue;
+        }
+
+        if (op.kind === "hasRow") {
+          const rowKey = askedRowKey(op);
+          const asked = slotIds[op.slot];
+          const found = await jobs.hasRowHandler(env.ctx, {
+            jobId: asked ?? "jobs:missing",
+            rowKey,
+          });
+          if (found) observe("reach", "saved-row-found");
+          if (!found && env.tables.frames.some((f) => f.rowKey === rowKey)) {
+            observe("reach", "another-jobs-saved-row-not-found");
+          }
+          outputs.push({ kind: "hasRow", found });
           continue;
         }
 

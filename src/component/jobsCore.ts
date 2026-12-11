@@ -101,6 +101,17 @@ export async function activeHandler(ctx: QueryCtx, args: { dedupKey: string }) {
   return (await activeJob(ctx, args.dedupKey))?._id ?? null;
 }
 
+/** Whether a row is saved anywhere in a job's stack, however deep. */
+export async function hasRowHandler(ctx: QueryCtx, args: { jobId: string; rowKey: string }) {
+  const jobId = ctx.db.normalizeId("jobs", args.jobId);
+  if (!jobId) return false;
+  const frame = await ctx.db
+    .query("frames")
+    .withIndex("by_job_rowKey", (q) => q.eq("jobId", jobId).eq("rowKey", args.rowKey))
+    .first();
+  return frame !== null;
+}
+
 export async function startHandler(
   ctx: MutationCtx,
   args: {

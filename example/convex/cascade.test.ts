@@ -407,7 +407,7 @@ describe("failures", () => {
 });
 
 describe("cycles & no-progress guard", () => {
-  test("resolves both short (A <-> B) and deep (>64) folder cycles", async () => {
+  test("resolves both short (A <-> B) and deep (150) folder cycles", async () => {
     const t = initConvexTest();
     const ws = await t.mutation(internal.seed.workspace, {
       name: "cycles",
@@ -429,9 +429,10 @@ describe("cycles & no-progress guard", () => {
       });
       await ctx.db.patch("folders", a, { parentId: b });
 
-      // Deep 75-node cycle (deeper than MAX_FRAMES = 64)
+      // A 150-node cycle: far deeper than the 64 frames one step loads, so the
+      // step that closes it has to ask the job about rows saved further down.
       const ring = [];
-      for (let i = 0; i < 75; i++) {
+      for (let i = 0; i < 150; i++) {
         ring.push(
           await ctx.db.insert("folders", {
             name: `ring-${i}`,

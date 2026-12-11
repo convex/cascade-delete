@@ -279,8 +279,11 @@ async function runStep(
   });
   if (!job) return { status: "skipped", deleted: 0, nulled: 0, byTable: {} };
   const stack: StackEntry[] = job.frames.map((f) => ({ frame: f.frame, frameId: f.frameId }));
+  const jobId = args.jobId;
   const r = await walk(db, plan, stack, budgetFor(job.batchSize, plan.maxRelations), {
     hasMoreBelow: job.hasMoreBelow,
+    isQueued: (table, id) =>
+      ctx.runQuery(component.jobs.hasRow, { jobId, rowKey: `${table}:${id}` }),
   });
   const state = await ctx.runMutation(component.jobs.commit, {
     jobId: args.jobId,

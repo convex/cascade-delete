@@ -10,6 +10,7 @@ import {
 } from "./shared.js";
 import {
   activeHandler,
+  hasRowHandler,
   cancelHandler,
   cleanupHandler,
   cleanupScheduledHandler,
@@ -23,6 +24,17 @@ import {
   statusForHandler,
   statusHandler,
 } from "./jobsCore.js";
+
+/**
+ * Whether a row (`table:id`) is saved anywhere in a job's stack. A step loads
+ * only the top frames, so it asks this to recognise a cycle that closes on a
+ * row further down.
+ */
+export const hasRow = query({
+  args: { jobId: v.string(), rowKey: v.string() },
+  returns: v.boolean(),
+  handler: hasRowHandler,
+});
 
 /** The active (running, blocked or failed) job for a key, if any, so a second delete joins it. */
 export const active = query({

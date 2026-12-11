@@ -180,9 +180,12 @@ is created and enqueued in the caller's transaction.
   that keeps inserting keeps the job alive, so it should check `isDeleting`.
 - **Diamonds:** whichever path reaches a row first deletes it, and the other
   range no longer contains it.
-- **Cycles** (self-referencing folders, A ↔ B): see root order. If a step writes
-  nothing and goes no deeper three times in a row, the job fails with "no
-  progress".
+- **Cycles** (self-referencing folders, A ↔ B): see root order. A row already
+  on the path counts as cleared. A step loads only the top 64 frames, so when
+  the job has more below, it asks the component whether a row is saved further
+  down (`jobs.hasRow`); that closes a loop of any length. If a step still
+  writes nothing and goes no deeper three times in a row, the job fails with
+  "no progress".
 - **Overlapping deletes:** a second delete of the same root, or a sweep of the
   same table and index, joins the existing job: it does no inline work, its
   frames go on top of the job's stack, and it is told the job's real state

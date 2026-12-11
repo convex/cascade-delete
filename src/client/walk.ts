@@ -64,7 +64,12 @@ export async function walk(
   plan: Plan,
   stack: StackEntry[],
   budget: Budget,
-  _opts?: { hasMoreBelow: boolean },
+  opts?: {
+    /** The job has frames saved below the ones in `stack`. */
+    hasMoreBelow: boolean;
+    /** Whether a row is saved anywhere in the job's stack. Asked only when `hasMoreBelow`. */
+    isQueued?: (table: string, id: string) => Promise<boolean>;
+  },
 ): Promise<WalkResult> {
   const counts: Counts = { deleted: 0, nulled: 0, byTable: {} };
   const popped: string[] = [];
@@ -83,8 +88,11 @@ export async function walk(
     ranges >= budget.ranges ||
     (bytes >= budget.bytes && (writes > 0 || netPushed > 0 || popped.length > 0));
   const isLeaf = (table: string) => !plan.into.has(table);
-  const onPath = (id: string) =>
-    stack.some((e) => e.frame.kind === "row" && e.frame.id === id);
+  // A row on the path may sit below the frames this step loaded, so a cycle
+  // longer than the loaded window still closes.
+  const onPath = async (table: string, id: string) =>
+    stack.some((e) => e.frame.kind === "row" && e.frame.id === id) ||
+    (!!opts?.hasMoreBelow && !!opts.isQueued && (await opts.isQueued(table, id)));
   const pushFrame = (frame: Frame) => {
     stack.push({ frame });
     netPushed++;
@@ -97,14 +105,14 @@ export async function walk(
   };
   const popTop = () => drop(stack.length - 1, stack.length);
   /** Reads rows one at a time until `enough` says so, or there are no more. */
-  const stream = async (q: any, enough: (docs: any[]) => boolean) => {
+  const stream = async (q: any, enough: (docs: any[]) => boolean | Promise<boolean>) => {
     ranges++;
     const docs: any[] = [];
     for await (const doc of q) {
       docs.push(doc);
       reads++;
       bytes += getDocumentSize(doc);
-      if (enough(docs)) break;
+      if (await enough(docs)) break;
     }
     return docs;
   };
@@ -238,10 +246,13 @@ export async function walk(
       // sibling for a cycle) and net frame pushes never exceed `min(FANOUT, budget.writes)`.
       // Rows already on the path (a cycle) count as cleared: read past them,
       // whatever the byte budget, to the first row that isn't.
-      const isNext = (doc: any) => !onPath(doc._id);
-      const next = (
-        await stream(children(rel.child, rel.index, rel.field, f.id), (docs) => docs.some(isNext))
-      ).find(isNext);
+      let next: any;
+      await stream(children(rel.child, rel.index, rel.field, f.id), async (docs) => {
+        const doc = docs[docs.length - 1];
+        if (await onPath(rel.child, doc._id)) return false;
+        next = doc;
+        return true;
+      });
       if (next) {
         if (netPushed >= pushCap) break outer;
         pushFrame({ kind: "row", table: rel.child, id: next._id, root: false, via });
