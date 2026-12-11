@@ -252,7 +252,7 @@ describe("@convex-dev/cascade-delete/eslint no-direct-delete", () => {
       ) {
         await ctx.db.delete(wsId);                 // flagged (1-arg protected)
         await ctx.db.delete("workspaces", wsId);   // flagged (2-arg protected)
-        await ctx.db.delete(table as any, wsId);   // allowed (any)
+        await ctx.db.delete(table as any, wsId);   // flagged (the id's type still says workspaces)
         await ctx.db.delete(table, wsId as any);   // flagged (union includes protected)
         await ctx.db.delete(reactionId);           // allowed (leaf table)
         await ctx.db.delete("reactions", reactionId); // allowed (leaf table)
@@ -264,7 +264,10 @@ describe("@convex-dev/cascade-delete/eslint no-direct-delete", () => {
       filename,
     );
 
-    expect(messages).toHaveLength(3);
+    // Was 3: `table as any` used to hide the delete. The rule now fails closed
+    // and reads the table from the id's type instead.
+    expect(messages).toHaveLength(4);
+    expect(messages.map((m) => m.line)).toEqual([11, 12, 13, 14]);
     expect(messages.every((m) => m.ruleId === "@convex-dev/cascade-delete/no-direct-delete")).toBe(true);
     expect(messages.every((m) => m.message.includes('"workspaces"'))).toBe(true);
   });
