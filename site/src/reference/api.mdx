@@ -36,9 +36,9 @@ Validates every `v.id(...)` field in `schema` against `rules` at both TypeScript
 
 ## `@convex-dev/cascade-delete/react`
 
-- `useCascadeDelete({ delete, status, retry?, cancel? })`: triggers delete and unifies inline `done`/`restricted`/`skipped` with live background progress (`running`/`blocked`/`failed`/`canceled`/`done`).
-- `useCascadeProgress(queryRef, args | "skip")`: derives state booleans, counts, `byTable`, `blockedBy`, `error`, and `durationMs` from `cascade.status` or `cascade.statusFor`.
-- `useCascadeJobs(listQueryRef, args | "skip")`: groups `running`, `blocked`, and `failed` jobs with `activeCount`.
+- `useCascadeDelete({ delete, status, retry?, cancel? })`: runs the delete and follows it. `state` is one of `idle`, `submitting`, `done`, `skipped`, `restricted`, `error` (the mutation threw or returned no delete result), `running`, `blocked`, `failed`, `canceled` or `missing` (the job's record is gone). Returns `remove`, `retry`, `cancel`, `reset`, the counts (`deleted`, `nulled`, `byTable`), `blockedBy`, `error`, and flags including `canRetry` and `canCancel` for gating buttons.
+- `useCascadeProgress(queryRef, args | "skip")`: derives state booleans, counts, `byTable`, `blockedBy`, `error`, and `durationMs` from `cascade.status` or `cascade.statusFor`. With `"skip"` it is `isSkipped`, not `isLoading`.
+- `useCascadeJobs(listQueryRef, args | "skip")`: groups `running`, `blocked`, and `failed` jobs with `activeCount`. With `"skip"` it is `isSkipped`, not `isLoading`.
 
 ## `@convex-dev/cascade-delete/test`
 
