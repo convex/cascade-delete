@@ -15,5 +15,6 @@
     "example/src/**/*.{ts,tsx}",
     "example/convex/**/*.ts"
   ],
-  "ignoreBinaries": ["tsc"]
+  "ignoreBinaries": ["tsc"],
+  "ignoreDependencies": ["@changesets/cli"]
 }

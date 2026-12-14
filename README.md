@@ -8,11 +8,13 @@ batches, pick up where they left off after a failure, and report progress you
 can show in your UI. The same machinery deletes everything in an index range,
 for TTL clean-up from a cron.
 
-Working name and a prototype: not published. See [DESIGN.md](DESIGN.md).
-
 > **Using an AI coding agent?** Point it at [`node_modules/@convex-dev/cascade-delete/llms.txt`](./llms.txt) for copy-paste setup, wrapper order with `Triggers`, and gotchas.
 
 ## Install
+
+```sh
+npm install @convex-dev/cascade-delete
+```
 
 ```ts
 // convex/convex.config.ts
@@ -551,3 +553,5 @@ npm i
 npm run dev        # local backend, codegen and build on change
 npm test
 ```
+
+See [DESIGN.md](DESIGN.md) for architecture details and [CONTRIBUTING.md](CONTRIBUTING.md) for testing and release workflows.

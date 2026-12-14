@@ -9,9 +9,11 @@
   "bugs": {
     "url": "https://github.com/convex/cascade-delete/issues"
   },
-  "version": "0.0.1",
+  "version": "0.1.0",
   "license": "Apache-2.0",
-  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
   "keywords": [
     "convex",
     "component",
@@ -38,6 +40,7 @@
     "test:oracles": "oracle-gaps --package . --config vitest.oracle.config.ts --source src/client/walk.ts,src/client/rules.ts,src/client/guard.ts,src/component/jobsCore.ts --seed 1",
     "test:watch": "vitest --typecheck --clearScreen false",
     "check": "npm run build && npm run typecheck && npm run lint && npm run knip && npm test && npm run test:oracles",
+    "test:e2e": "convex init && npm run build:codegen && convex dev --once --typecheck-components",
     "prepare": "npm run build"
   },
   "files": [
@@ -96,6 +99,8 @@
     "@convex-dev/workpool": "^0.5.0"
   },
   "devDependencies": {
+    "@changesets/changelog-github": "1.0.1",
+    "@changesets/cli": "3.0.3",
     "@convex-dev/eslint-plugin": "^5.0.0",
     "@edge-runtime/vm": "^5.0.0",
     "@eslint/js": "9.39.5",

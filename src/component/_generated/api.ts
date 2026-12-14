@@ -10,6 +10,7 @@
 
 import type * as crons from "../crons.js";
 import type * as jobs from "../jobs.js";
+import type * as jobsCore from "../jobsCore.js";
 import type * as shared from "../shared.js";
 
 import type {
@@ -22,6 +23,7 @@ import { anyApi, componentsGeneric } from "convex/server";
 const fullApi: ApiFromModules<{
   crons: typeof crons;
   jobs: typeof jobs;
+  jobsCore: typeof jobsCore;
   shared: typeof shared;
 }> = anyApi as any;
 
