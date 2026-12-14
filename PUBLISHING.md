@@ -19,6 +19,7 @@ Before the first release:
 
   ```sh
   git clone https://github.com/convex/cascade-delete && cd cascade-delete
+  git checkout <commit>
   npm ci
   npm run build
   npm run check
