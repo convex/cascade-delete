@@ -8,6 +8,11 @@
  * ```ts
  * start(dedupKey) → jobId (state: "running", gen: 0, batchSize: 256)
  * start(same dedupKey while running|blocked|failed) → same jobId (no duplicate)
+ * start(same dedupKey, a range with other bounds) → that range queued under the stack
+ * start(same dedupKey, frames [range, root row, child row]) → range and root row queued, child row left out
+ * list({ state: "done" }) → latest started first
+ * cleanup({ maxDeletes: 0 }) → still deletes one row
+ * hasRow(jobId, "folders:abc") → true while that row is saved in the job's stack
  * onStepComplete(failed) × 4 → batchSize 256 → 64 → 16 → 4 → 1 (backoff 1s..8s)
  * onStepComplete(failed) #5 (at batchSize 1) → state: "failed"
  * onStepComplete(canceled) while running → state: "failed" (retryable)
@@ -26,10 +31,23 @@
  * For every sequence of job operations, every transition obeys `transitions`,
  * `cancel` and `retry` increment `gen` so stale `load`/`commit`/`onStepComplete`
  * calls are ignored or rejected, `start` joins any active (`running | blocked |
- * failed`) job for the same `dedupKey`, `error` is cleared on `done`,
+ * failed`) job for the same `dedupKey` without dropping the caller's work (its
+ * frames are queued under the job's stack, to run after what the job already
+ * has, so a root the job is half-way through is finished first; a range the
+ * job already has queued is skipped, whatever type its bounds are; a row the
+ * caller had saved under one of its roots is left out, because the root finds
+ * it again and a stack must never hold one delete's half-cleared children
+ * under another delete's frames, where a move of one would be taken for a move
+ * of the frames above it; and what its inline step deleted is added to the
+ * job's progress; Decision by Mike Cann, GitHub mikecann, 2026-12-10: fix
+ * every real finding of the Agatha report; the left-out rows are a decision
+ * made for him by his agent on 2026-12-11, listed in PR #5), `hasRow` says whether a row is saved in that job's own stack (the
+ * walker asks it about rows below the frames it loaded, so a cycle longer than
+ * one step's frames still closes; finding 13 of the same decision), `error` is
+ * cleared on `done`,
  * `blocked`, `canceled`, and `retry`, and an external Workpool `canceled`
  * callback on a running job transitions it to `failed` so `retry` can recover
- * it (DESIGN.md:127-210; Decision by Mike Cann, GitHub mikecann, 2026-12-09:
+ * it (DESIGN.md, "One step" and "Hard cases"; Decision by Mike Cann, GitHub mikecann, 2026-12-09:
  * clear stale errors on blocked/canceled and transition Workpool-canceled steps
  * to retryable failed). For every sequence of step outcomes and commits, failed
  * steps shrink `batchSize` by `max(1, floor(batchSize / 4))` with capped
@@ -38,12 +56,15 @@
  * `batchSize` by `min(DEFAULT_BATCH_SIZE, ceil(batchSize * 1.5))` and clear
  * `failures`/`error`, steady-state steps avoid no-op patches on the `jobs` doc,
  * and 3 consecutive no-progress commits (no writes, pops, or fresh frame
- * pushes) mark the job `failed` (DESIGN.md:174-206). For every set of jobs,
+ * pushes) mark the job `failed` (DESIGN.md, "Hard cases"). For every set of jobs,
  * `commit` accumulates `deleted`/`nulled`/`byTable`/`steps` monotonically,
- * `list`/`listPage` accurately filter by `table`/`state` and clamp limits, and
+ * `list`/`listPage` accurately filter by `table`/`state`, clamp limits and
+ * return the latest started job first whatever the filter, and
  * `cleanup`/`cleanupScheduled` prune only finished jobs older than
  * `olderThanMs` along with their `frames` and `progress` without touching
- * active or newer jobs (DESIGN.md:207-225).
+ * active or newer jobs, deleting between 1 and 1000 rows a batch whatever
+ * `maxDeletes` asks for (DESIGN.md, "Decided while building"; the same
+ * 2026-12-10 decision).
  *
  * The model maintains an independent pure state machine for jobs, stacks,
  * progress counters, enqueued Workpool calls, reactive `jobs` patches, and
@@ -112,6 +133,7 @@ function cmpVal(a: any, b: any): number {
 const INDEX_FIELDS: Record<string, Record<string, string[]>> = {
   jobs: {
     by_dedupKey: ["dedupKey", "_creationTime"],
+    by_state: ["state", "_creationTime"],
     by_state_finishedAt: ["state", "finishedAt", "_creationTime"],
     by_table: ["target.table", "_creationTime"],
     by_table_state: ["target.table", "state", "_creationTime"],
@@ -330,8 +352,23 @@ function createInMemoryComponentEnv(initialNow = 1_700_000_000_000) {
 // ---------------------------------------------------------------------------
 
 type J1Op =
-  | { kind: "start"; key: "k0" | "k1"; asRange: boolean; withMeta: boolean }
+  | {
+      kind: "start";
+      key: "k0" | "k1";
+      asRange: boolean;
+      withMeta: boolean;
+      /** A sweep with different bounds from the usual one. */
+      altRange?: boolean;
+      /** The caller's inline step deleted nothing before handing over. */
+      noWork?: boolean;
+      /** The sweep's bound is an int64, not a float. */
+      int64Bound?: boolean;
+      /** The caller hands over no frames, as a delete does when it joins a job for the same row. */
+      noFrames?: boolean;
+    }
   | { kind: "active"; key: "k0" | "k1" }
+  /** Is this row saved in the job's stack: its root, the child its start queued, or a row it never had. */
+  | { kind: "hasRow"; slot: 0 | 1; row: "root" | "child" | "other" | "absent" }
   | { kind: "load"; slot: 0 | 1; genDelta: 0 | -1; maxFrames: 1 | 2 | 4 }
   | {
       kind: "commit";
@@ -352,12 +389,19 @@ type J1Op =
 type J1History = { ops: ReadonlyArray<J1Op> };
 
 const j1OpArb: fc.Arbitrary<J1Op> = fc.oneof(
-  fc.record({
-    kind: fc.constant("start" as const),
-    key: fc.constantFrom<"k0" | "k1">("k0", "k1"),
-    asRange: fc.boolean(),
-    withMeta: fc.boolean(),
-  }),
+  fc.record(
+    {
+      kind: fc.constant("start" as const),
+      key: fc.constantFrom<"k0" | "k1">("k0", "k1"),
+      asRange: fc.boolean(),
+      withMeta: fc.boolean(),
+      altRange: fc.boolean(),
+      noWork: fc.boolean(),
+      int64Bound: fc.boolean(),
+      noFrames: fc.boolean(),
+    },
+    { requiredKeys: ["kind", "key", "asRange", "withMeta"] },
+  ),
   fc.record({
     kind: fc.constant("active" as const),
     key: fc.constantFrom<"k0" | "k1">("k0", "k1"),
@@ -403,7 +447,22 @@ const j1OpArb: fc.Arbitrary<J1Op> = fc.oneof(
     kind: fc.constant("statusFor" as const),
     key: fc.constantFrom<"k0" | "k1">("k0", "k1"),
   }),
+  fc.record({
+    kind: fc.constant("hasRow" as const),
+    slot: fc.constantFrom<0 | 1>(0, 1),
+    row: fc.constantFrom<"root" | "child" | "other" | "absent">("root", "child", "other", "absent"),
+  }),
 );
+
+/** The row key a `hasRow` op asks about: rows of the slot's own delete, the other slot's root, or no row at all. */
+function askedRowKey(op: Extract<J1Op, { kind: "hasRow" }>): string {
+  const own = op.slot === 0 ? "k0" : "k1";
+  const other = op.slot === 0 ? "k1" : "k0";
+  if (op.row === "root") return `workspaces:${own}`;
+  if (op.row === "child") return `channels:${own}_c`;
+  if (op.row === "other") return `workspaces:${other}`;
+  return "messages:never";
+}
 
 const j1HistoryArb: fc.Arbitrary<J1History> = fc.record({
   ops: fc.array(j1OpArb, { minLength: 1, maxLength: 14 }),
@@ -441,6 +500,35 @@ const VALID_TRANSITIONS: Record<State, State[]> = {
 
 function frameRowKey(f: Frame): string | undefined {
   return f.kind === "row" ? `${f.table}:${f.id}` : undefined;
+}
+
+/** A range's bounds as text, telling a float from an int64 of the same value. */
+function boundsOf(ops: ReadonlyArray<{ op: string; field: string; value?: unknown }>): string {
+  return ops
+    .map((o) => `${o.op} ${o.field} ${typeof o.value === "bigint" ? `int64:${o.value}` : JSON.stringify(o.value)}`)
+    .join(" & ");
+}
+
+type StartOp = Extract<J1Op, { kind: "start" }>;
+
+/** What a `start` op asks for: its target, the frames it hands over, and the work its inline step did. */
+function startRequest(op: StartOp) {
+  const bound = op.altRange ? 20 : 10;
+  const ops = [{ op: "lt" as const, field: "ts", value: op.int64Bound ? BigInt(bound) : bound }];
+  const target: Target = op.asRange
+    ? { kind: "range", table: "events", index: "by_ts", ops }
+    : { kind: "row", table: "workspaces", id: op.key };
+  const frames: Frame[] = op.noFrames
+    ? []
+    : op.asRange
+    ? [{ kind: "range", table: "events", index: "by_ts", ops }]
+    : [
+        { kind: "row", table: "workspaces", id: op.key, root: true },
+        { kind: "row", table: "channels", id: `${op.key}_c`, root: false },
+      ];
+  const deleted = op.noWork ? 0 : 1;
+  const counts = { deleted, nulled: 0, byTable: deleted ? { [target.table]: 1 } : {} };
+  return { target, frames, counts };
 }
 
 function modelEnqueue(gen: number, runAfter: number) {
@@ -488,21 +576,55 @@ function modelJ1(h: J1History) {
 
   for (const op of h.ops) {
     if (op.kind === "start") {
+      const { target, frames: initFrames, counts } = startRequest(op);
       const existing = findActive(op.key);
       if (existing) {
+        // Joining never drops the caller's work: its frames are queued under
+        // the job's stack, to run once what the job already has is finished,
+        // except a range the job already has queued; and what its inline step
+        // deleted is added to the job's progress.
         slots[op.key === "k0" ? 0 : 1] = existing;
-        outputs.push({ kind: "start", joined: true, enq: null });
+        const sameRange = (f: Frame) =>
+          f.kind === "range" &&
+          existing.frames.some(
+            (ef) => ef.frame.kind === "range" && boundsOf(ef.frame.ops) === boundsOf(f.ops),
+          );
+        // A row saved under a root is not carried over: the root finds it
+        // again, and nothing above the queued frames descends from it.
+        const queued = initFrames.filter(
+          (f) => !sameRange(f) && (f.kind === "range" || f.root),
+        );
+        const bottom = existing.frames.length
+          ? Math.min(...existing.frames.map((f) => f.seq))
+          : 0;
+        let nextSeq = bottom - queued.length;
+        for (const f of queued) {
+          existing.frames.push({
+            frameId: `mf:${++seqId}`,
+            seq: nextSeq++,
+            frame: f,
+            rowKey: frameRowKey(f),
+          });
+        }
+        if (counts.deleted > 0) {
+          existing.deleted += counts.deleted;
+          existing.byTable = {
+            ...existing.byTable,
+            [target.table]: (existing.byTable[target.table] ?? 0) + counts.deleted,
+          };
+          existing.steps += 1;
+        }
+        outputs.push({
+          kind: "start",
+          joined: true,
+          enq: null,
+          stack: [...existing.frames].sort((a, b) => a.seq - b.seq).map((f) => f.frame),
+          deleted: existing.deleted,
+          byTable: { ...existing.byTable },
+          steps: existing.steps,
+        });
         continue;
       }
-      const target: Target = op.asRange
-        ? { kind: "range", table: "events", index: "by_ts", ops: [{ op: "lt", field: "ts", value: 10 }] }
-        : { kind: "row", table: "workspaces", id: op.key };
-      const initFrames: Frame[] = op.asRange
-        ? [{ kind: "range", table: "events", index: "by_ts", ops: [{ op: "lt", field: "ts", value: 10 }] }]
-        : [
-            { kind: "row", table: "workspaces", id: op.key, root: true },
-            { kind: "row", table: "channels", id: `${op.key}_c`, root: false },
-          ];
       const job: ModelJob = {
         id: `mjob:${++seqId}`,
         dedupKey: op.key,
@@ -518,9 +640,9 @@ function modelJ1(h: J1History) {
           frame: f,
           rowKey: frameRowKey(f),
         })),
-        deleted: 1,
+        deleted: counts.deleted,
         nulled: 0,
-        byTable: { [target.table]: 1 },
+        byTable: counts.byTable,
         steps: 1,
         metadata: op.withMeta ? { tag: op.key } : undefined,
         startedAt: now,
@@ -534,6 +656,18 @@ function modelJ1(h: J1History) {
     if (op.kind === "active") {
       const a = findActive(op.key);
       outputs.push({ kind: "active", found: a !== null });
+      continue;
+    }
+
+    if (op.kind === "hasRow") {
+      const key = askedRowKey(op);
+      const asked = slots[op.slot];
+      outputs.push({
+        kind: "hasRow",
+        found: !!asked && asked.frames.some((f) => f.rowKey === key),
+        // Something that is no job id is answered without reading any frame.
+        lookedUp: !!asked,
+      });
       continue;
     }
 
@@ -758,15 +892,25 @@ oracleProperty({
   owns: ["src/component/jobsCore.ts"],
   law: {
     statement:
-      "For every sequence of job lifecycle operations, state transitions obey transitions, cancel and retry increment gen so stale load/commit/onStepComplete calls are ignored or rejected, start joins any active (running|blocked|failed) job for the same dedupKey, error is cleared on done/blocked/canceled/retry, and a Workpool canceled callback on a running job transitions it to retryable failed.",
+      "For every sequence of job lifecycle operations, state transitions obey transitions, cancel and retry increment gen so stale load/commit/onStepComplete calls are ignored or rejected, hasRow says whether a row is saved in that job's own stack, start joins any active (running|blocked|failed) job for the same dedupKey without dropping the caller's work (its ranges and root rows are queued under the job's stack, to run after what the job already has, except a range already queued, whatever type its bounds are; a row it had saved under a root is left out, since that root finds it again; and its counts are added to the job's progress), error is cleared on done/blocked/canceled/retry, and a Workpool canceled callback on a running job transitions it to retryable failed.",
     authority:
-      "DESIGN.md:127-210; Decision by Mike Cann (GitHub mikecann), 2026-12-09: clear stale errors on blocked/canceled and transition Workpool-canceled steps to retryable failed",
+      "DESIGN.md, sections \"One step\" and \"Hard cases\"; Decision by Mike Cann (GitHub mikecann), 2026-12-09: clear stale errors on blocked/canceled and transition Workpool-canceled steps to retryable failed; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here findings 2 and 5 (a joining caller's queued work and a sweep with other bounds must not be dropped); Decision made for Mike Cann (GitHub mikecann) by his agent, 2026-12-11, listed in PR #5: a join carries over ranges and root rows only, so no delete's saved children sit under another delete's frames",
     limits: "Workpool enqueue is observed at the ctx.runMutation boundary.",
   },
   histories: {
     arbitrary: j1HistoryArb,
     states: [
       "dedup-joined",
+      "join-queues-a-different-range",
+      "join-skips-a-range-already-queued",
+      "join-keeps-the-callers-counts",
+      "join-with-an-int64-bound",
+      "join-onto-an-empty-stack",
+      "join-under-a-queue-deeper-than-an-earlier-jobs",
+      "join-leaves-out-a-row-saved-under-a-root",
+      "load-beside-a-later-jobs-frames",
+      "saved-row-found",
+      "another-jobs-saved-row-not-found",
       "stale-gen-rejected",
       "transient-error-cleared-on-blocked",
       "transient-error-cleared-on-canceled",
@@ -777,7 +921,12 @@ oracleProperty({
     constructed: [
       {
         name: "transient-failure-then-blocked-clears-error-and-dedup-joins",
-        enters: ["transient-error-cleared-on-blocked", "dedup-joined", "stale-gen-rejected"],
+        enters: [
+          "transient-error-cleared-on-blocked",
+          "dedup-joined",
+          "stale-gen-rejected",
+          "join-leaves-out-a-row-saved-under-a-root",
+        ],
         build: (): J1History => ({
           ops: [
             { kind: "start", key: "k0", asRange: false, withMeta: true },
@@ -791,6 +940,100 @@ oracleProperty({
             { kind: "load", slot: 0, genDelta: -1, maxFrames: 4 },
             { kind: "commit", slot: 0, genDelta: -1, popTop: true, badPopId: false, pushRow: false, block: false, deleted: 0 },
             { kind: "onComplete", slot: 0, genDelta: -1, result: "failed" },
+            { kind: "status", slot: 0, unknown: false },
+          ],
+        }),
+      },
+      {
+        name: "each-job-answers-for-its-own-saved-rows-only",
+        enters: ["saved-row-found", "another-jobs-saved-row-not-found"],
+        build: (): J1History => ({
+          ops: [
+            { kind: "hasRow", slot: 0, row: "root" },
+            { kind: "start", key: "k0", asRange: false, withMeta: false },
+            { kind: "start", key: "k1", asRange: false, withMeta: false },
+            { kind: "hasRow", slot: 0, row: "root" },
+            { kind: "hasRow", slot: 0, row: "child" },
+            { kind: "hasRow", slot: 0, row: "other" },
+            { kind: "hasRow", slot: 1, row: "other" },
+            { kind: "hasRow", slot: 1, row: "absent" },
+            { kind: "commit", slot: 0, genDelta: 0, popTop: true, badPopId: false, pushRow: false, block: false, deleted: 0 },
+            { kind: "hasRow", slot: 0, row: "child" },
+          ],
+        }),
+      },
+      {
+        name: "two-jobs-each-load-only-their-own-frames",
+        enters: ["load-beside-a-later-jobs-frames"],
+        build: (): J1History => ({
+          ops: [
+            { kind: "start", key: "k0", asRange: false, withMeta: false },
+            { kind: "start", key: "k1", asRange: true, withMeta: false },
+            { kind: "load", slot: 0, genDelta: 0, maxFrames: 4 },
+            { kind: "load", slot: 1, genDelta: 0, maxFrames: 4 },
+            // Exactly as many frames as asked for: nothing more below.
+            { kind: "load", slot: 0, genDelta: 0, maxFrames: 2 },
+          ],
+        }),
+      },
+      {
+        name: "sweeps-with-int64-bounds-join-and-are-told-apart-from-floats",
+        enters: [
+          "dedup-joined",
+          "join-with-an-int64-bound",
+          "join-queues-a-different-range",
+          "join-skips-a-range-already-queued",
+        ],
+        build: (): J1History => ({
+          ops: [
+            { kind: "start", key: "k0", asRange: true, withMeta: false, int64Bound: true },
+            { kind: "start", key: "k0", asRange: true, withMeta: false, int64Bound: true },
+            { kind: "start", key: "k0", asRange: true, withMeta: false },
+            { kind: "start", key: "k0", asRange: true, withMeta: false, int64Bound: true, altRange: true },
+            { kind: "load", slot: 0, genDelta: 0, maxFrames: 4 },
+          ],
+        }),
+      },
+      {
+        name: "a-sweep-joins-a-job-that-was-handed-no-frames",
+        enters: ["dedup-joined", "join-onto-an-empty-stack"],
+        build: (): J1History => ({
+          ops: [
+            { kind: "start", key: "k0", asRange: true, withMeta: false, noFrames: true },
+            { kind: "start", key: "k0", asRange: true, withMeta: false },
+            { kind: "load", slot: 0, genDelta: 0, maxFrames: 4 },
+          ],
+        }),
+      },
+      {
+        name: "a-third-range-is-queued-under-its-own-job-not-an-earlier-one",
+        enters: ["dedup-joined", "join-under-a-queue-deeper-than-an-earlier-jobs"],
+        build: (): J1History => ({
+          ops: [
+            { kind: "start", key: "k0", asRange: false, withMeta: false },
+            { kind: "start", key: "k1", asRange: true, withMeta: false },
+            { kind: "start", key: "k1", asRange: true, withMeta: false, altRange: true },
+            { kind: "start", key: "k1", asRange: true, withMeta: false, int64Bound: true },
+            { kind: "load", slot: 1, genDelta: 0, maxFrames: 4 },
+          ],
+        }),
+      },
+      {
+        name: "second-sweep-with-other-bounds-is-queued-on-the-running-job",
+        enters: [
+          "dedup-joined",
+          "join-queues-a-different-range",
+          "join-skips-a-range-already-queued",
+          "join-keeps-the-callers-counts",
+        ],
+        build: (): J1History => ({
+          ops: [
+            { kind: "start", key: "k0", asRange: true, withMeta: false },
+            { kind: "start", key: "k0", asRange: true, withMeta: false, altRange: true },
+            { kind: "status", slot: 0, unknown: false },
+            { kind: "start", key: "k0", asRange: true, withMeta: false, altRange: true, noWork: true },
+            { kind: "start", key: "k0", asRange: true, withMeta: false, noWork: true },
+            { kind: "load", slot: 0, genDelta: 0, maxFrames: 4 },
             { kind: "status", slot: 0, unknown: false },
           ],
         }),
@@ -874,22 +1117,16 @@ oracleProperty({
         const prevEnq = env.enqueued.length;
         const prevPatches = env.getJobPatches();
         if (op.kind === "start") {
-          const target: Target = op.asRange
-            ? { kind: "range", table: "events", index: "by_ts", ops: [{ op: "lt", field: "ts", value: 10 }] }
-            : { kind: "row", table: "workspaces", id: op.key };
-          const initFrames: Frame[] = op.asRange
-            ? [{ kind: "range", table: "events", index: "by_ts", ops: [{ op: "lt", field: "ts", value: 10 }] }]
-            : [
-                { kind: "row", table: "workspaces", id: op.key, root: true },
-                { kind: "row", table: "channels", id: `${op.key}_c`, root: false },
-              ];
+          const { target, frames: initFrames, counts } = startRequest(op);
           const prevJobCount = env.tables.jobs.length;
+          const prevFrameCount = env.tables.frames.length;
+          const prevFrames = [...env.tables.frames];
           const jobId = await jobs.startHandler(env.ctx, {
             target,
             dedupKey: op.key,
             stepHandle: "fn:step",
             frames: initFrames,
-            counts: { deleted: 1, nulled: 0, byTable: { [target.table]: 1 } },
+            counts,
             ...(op.withMeta ? { metadata: { tag: op.key } } : {}),
           });
           const joined = env.tables.jobs.length === prevJobCount;
@@ -899,7 +1136,34 @@ oracleProperty({
           slotGens[sIdx] = row?.gen ?? 0;
           if (joined) {
             observe("reach", "dedup-joined");
-            outputs.push({ kind: "start", joined: true, enq: snapEnq(prevEnq, jobId) });
+            const grew = env.tables.frames.length > prevFrameCount;
+            if (grew && op.asRange) observe("reach", "join-queues-a-different-range");
+            if (!grew && op.asRange) observe("reach", "join-skips-a-range-already-queued");
+            if (!op.noWork) observe("reach", "join-keeps-the-callers-counts");
+            if (op.asRange && op.int64Bound) observe("reach", "join-with-an-int64-bound");
+            const bottomOf = (rows: typeof prevFrames) => Math.min(...rows.map((f) => f.seq));
+            const mine = prevFrames.filter((f) => f.jobId === jobId);
+            const others = prevFrames.filter((f) => f.jobId !== jobId);
+            if (grew && mine.length === 0) observe("reach", "join-onto-an-empty-stack");
+            if (!op.asRange && !op.noFrames) {
+              observe("reach", "join-leaves-out-a-row-saved-under-a-root");
+            }
+            if (grew && mine.length > 0 && others.length > 0 && bottomOf(mine) < bottomOf(others)) {
+              observe("reach", "join-under-a-queue-deeper-than-an-earlier-jobs");
+            }
+            const progress = env.tables.progress.find((p) => p.jobId === jobId);
+            outputs.push({
+              kind: "start",
+              joined: true,
+              enq: snapEnq(prevEnq, jobId),
+              stack: env.tables.frames
+                .filter((f) => f.jobId === jobId)
+                .sort((a, b) => a.seq - b.seq)
+                .map((f) => f.frame),
+              deleted: progress?.deleted,
+              byTable: progress?.byTable,
+              steps: progress?.steps,
+            });
           } else {
             outputs.push({
               kind: "start",
@@ -914,6 +1178,27 @@ oracleProperty({
         if (op.kind === "active") {
           const id = await jobs.activeHandler(env.ctx, { dedupKey: op.key });
           outputs.push({ kind: "active", found: id !== null });
+          continue;
+        }
+
+        if (op.kind === "hasRow") {
+          const rowKey = askedRowKey(op);
+          const asked = slotIds[op.slot];
+          // A slot that never started a job asks with something that is no job id.
+          const prevRowKeyQueries = env.getRowKeyQueries();
+          const found = await jobs.hasRowHandler(env.ctx, {
+            jobId: asked ?? "not-a-job-id",
+            rowKey,
+          });
+          if (found) observe("reach", "saved-row-found");
+          if (!found && env.tables.frames.some((f) => f.rowKey === rowKey)) {
+            observe("reach", "another-jobs-saved-row-not-found");
+          }
+          outputs.push({
+            kind: "hasRow",
+            found,
+            lookedUp: env.getRowKeyQueries() > prevRowKeyQueries,
+          });
           continue;
         }
 
@@ -950,6 +1235,9 @@ oracleProperty({
             maxFrames: op.maxFrames,
           });
           if (op.genDelta === -1 && loaded === null) observe("reach", "stale-gen-rejected");
+          if (loaded && env.tables.frames.some((f) => f.jobId > jobId)) {
+            observe("reach", "load-beside-a-later-jobs-frames");
+          }
           outputs.push({
             kind: "load",
             loaded: loaded
@@ -1304,6 +1592,11 @@ function modelJ2(h: J2History) {
     } else {
       madeProgress = false;
     }
+    // Only a pushed row is looked up among the queued rows; a range never is.
+    const rowKeyLookups =
+      s.kind === "commitFreshRow" || s.kind === "commitDupPushed" || s.kind === "commitDupRow"
+        ? 1
+        : 0;
     let jobPatched = false;
     let commitRet: State = "running";
     if (madeProgress) {
@@ -1321,7 +1614,18 @@ function modelJ2(h: J2History) {
         finishedAt = now;
       }
     }
-    trace.push({ state, commitRet, batchSize, failures, noProgress, error, finishedAt, enqueued: 0, jobPatched });
+    trace.push({
+      state,
+      commitRet,
+      batchSize,
+      failures,
+      noProgress,
+      error,
+      finishedAt,
+      enqueued: 0,
+      jobPatched,
+      rowKeyLookups,
+    });
   }
   return trace;
 }
@@ -1332,7 +1636,7 @@ oracleProperty({
   law: {
     statement:
       "For every sequence of step failures, successes, retries, and commits, failures shrink batchSize via max(1, floor(batchSize / 4)) with backoff 1000 * 2 ** min(failures - 1, 4) and only mark failed once failures >= MAX_FAILURES and batchSize <= 1, successes grow batchSize via min(DEFAULT_BATCH_SIZE, ceil(batchSize * 1.5)) and clear failures/error without patching steady-state jobs, retry resets batchSize/failures/noProgress/error/finishedAt, and 3 consecutive no-progress commits (ignoring duplicate rowKey pushes) mark the job failed.",
-    authority: "DESIGN.md:174-206",
+    authority: "DESIGN.md, sections \"One step\" and \"Hard cases\"",
     limits: "Single job starting at DEFAULT_BATCH_SIZE (256).",
   },
   histories: {
@@ -1513,6 +1817,7 @@ oracleProperty({
                   ? [{ kind: "range" as const, table: "events", index: "by_ts", ops: [] }]
                   : [];
         const nulled = s.kind === "commitNull" ? 1 : 0;
+        const prevRowKeyQueries = env.getRowKeyQueries();
         const commitRet = await jobs.commitHandler(env.ctx, {
           jobId,
           gen: before.gen,
@@ -1537,6 +1842,7 @@ oracleProperty({
           finishedAt: after.finishedAt ?? null,
           enqueued: 0,
           jobPatched: env.getJobPatches() > prevPatches,
+          rowKeyLookups: env.getRowKeyQueries() - prevRowKeyQueries,
         });
       }
 
@@ -1627,7 +1933,7 @@ const j3HistoryArb: fc.Arbitrary<J3History> = fc.record({
   listLimit: fc.constantFrom<-1 | 0 | 2 | 500>(-1, 0, 2, 500),
   pageSize: fc.constantFrom<0 | 1 | 2>(0, 1, 2),
   cleanupOlderThanMs: fc.constantFrom(5_000, DEFAULT_RETENTION_MS),
-  cleanupMaxDeletes: fc.constantFrom(1, 2, 4, 256),
+  cleanupMaxDeletes: fc.constantFrom(-3, 0, 1, 2, 2.5, 4, 256, 5000),
   useScheduledCleanup: fc.boolean(),
   passScheduledOlderThan: fc.boolean(),
 });
@@ -1708,13 +2014,8 @@ function modelJ3(h: J3History) {
       (h.filterTable === "none" || j.table === h.filterTable) &&
       (h.filterState === "none" || j.state === h.filterState),
   );
-  const sorted = [...matching].sort((a, b) => {
-    if (h.filterTable === "none" && h.filterState !== "none") {
-      const d = cmpVal(b.finishedAt, a.finishedAt);
-      if (d !== 0) return d;
-    }
-    return b.createdOrder - a.createdOrder;
-  });
+  // Newest first means latest started first, whatever the filter.
+  const sorted = [...matching].sort((a, b) => b.createdOrder - a.createdOrder);
 
   const clampedLimit = Math.min(Math.max(0, Math.floor(h.listLimit)), 200);
   const expectedList = sorted.slice(0, clampedLimit).map((j) => ({
@@ -1739,7 +2040,10 @@ function modelJ3(h: J3History) {
       ? h.cleanupOlderThanMs
       : DEFAULT_RETENTION_MS
     : h.cleanupOlderThanMs;
-  const maxDel = h.useScheduledCleanup ? 256 : Math.min(h.cleanupMaxDeletes, 1000);
+  // A batch deletes at least one row and at most 1000, whatever was asked for.
+  const maxDel = h.useScheduledCleanup
+    ? 256
+    : Math.min(Math.max(1, Math.floor(h.cleanupMaxDeletes)), 1000);
   const cutoff = cleanupNow - olderThan;
 
   let deletedJobs = 0;
@@ -1796,9 +2100,10 @@ oracleProperty({
   owns: ["src/component/jobsCore.ts"],
   law: {
     statement:
-      "For every set of jobs across tables and states, commit accumulates deleted/nulled/byTable/steps monotonically, list and listPage filter accurately by table and state with clamped limits, and cleanup/cleanupScheduled remove only finished (done/canceled) jobs older than olderThanMs (plus their frames and progress) while preserving active and newer jobs.",
-    authority: "DESIGN.md:207-225",
-    limits: "Cleanup batch limit caps at 1000; scheduled cleanup uses default batch size 256.",
+      "For every set of jobs across tables and states, commit accumulates deleted/nulled/byTable/steps monotonically, list and listPage filter accurately by table and state with clamped limits and return the latest started job first whatever the filter, and cleanup/cleanupScheduled remove only finished (done/canceled) jobs older than olderThanMs (plus their frames and progress) while preserving active and newer jobs, deleting between 1 and 1000 rows a batch whatever maxDeletes asks for.",
+    authority:
+      "DESIGN.md, section \"Decided while building\" (no-progress guard and cleanup cron); Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here findings 34 (list by state alone is newest first, as documented) and 35 (cleanup with maxDeletes below 1 must still make progress)",
+    limits: "Scheduled cleanup uses default batch size 256.",
   },
   histories: {
     arbitrary: j3HistoryArb,
@@ -1806,9 +2111,12 @@ oracleProperty({
       "list-table-and-state",
       "list-table-only",
       "list-state-only",
+      "list-state-only-latest-started-first",
       "list-all-and-zero-limit",
       "cleanup-prunes-old-keeps-active-and-new",
       "cleanup-partial-reschedules",
+      "cleanup-asked-for-no-rows-still-prunes",
+      "cleanup-batch-equal-to-a-jobs-frames",
     ],
     runs: 40,
     fixedSeeds: [803],
@@ -1870,6 +2178,62 @@ oracleProperty({
           cleanupMaxDeletes: 256,
           useScheduledCleanup: true,
           passScheduledOlderThan: true,
+        }),
+      },
+      {
+        name: "state-only-list-where-the-first-started-finished-last",
+        enters: ["list-state-only", "list-state-only-latest-started-first"],
+        build: (): J3History => ({
+          jobs: [
+            { table: "workspaces", finalState: "done", extraFrames: 0, extraDeleted: 0, extraNulled: 0, ageMs: 100 },
+            { table: "folders", finalState: "done", extraFrames: 0, extraDeleted: 3, extraNulled: 0, ageMs: 10_000 },
+          ],
+          extraOldDoneBatch: 0,
+          filterTable: "none",
+          filterState: "done",
+          listLimit: 500,
+          pageSize: 1,
+          cleanupOlderThanMs: DEFAULT_RETENTION_MS,
+          cleanupMaxDeletes: 256,
+          useScheduledCleanup: false,
+          passScheduledOlderThan: false,
+        }),
+      },
+      {
+        name: "cleanup-batch-of-two-meets-a-job-with-two-frames",
+        enters: ["cleanup-batch-equal-to-a-jobs-frames"],
+        build: (): J3History => ({
+          jobs: [
+            { table: "folders", finalState: "canceled", extraFrames: 1, extraDeleted: 0, extraNulled: 0, ageMs: 10_000 },
+          ],
+          extraOldDoneBatch: 0,
+          filterTable: "none",
+          filterState: "none",
+          listLimit: 500,
+          pageSize: 2,
+          cleanupOlderThanMs: 5_000,
+          cleanupMaxDeletes: 2,
+          useScheduledCleanup: false,
+          passScheduledOlderThan: false,
+        }),
+      },
+      {
+        name: "cleanup-asked-to-delete-zero-rows",
+        enters: ["cleanup-asked-for-no-rows-still-prunes", "cleanup-partial-reschedules"],
+        build: (): J3History => ({
+          jobs: [
+            { table: "folders", finalState: "canceled", extraFrames: 0, extraDeleted: 0, extraNulled: 0, ageMs: 10_000 },
+            { table: "folders", finalState: "done", extraFrames: 0, extraDeleted: 0, extraNulled: 0, ageMs: 10_000 },
+          ],
+          extraOldDoneBatch: 0,
+          filterTable: "none",
+          filterState: "none",
+          listLimit: 500,
+          pageSize: 2,
+          cleanupOlderThanMs: 5_000,
+          cleanupMaxDeletes: 0,
+          useScheduledCleanup: false,
+          passScheduledOlderThan: false,
         }),
       },
       {
@@ -1970,8 +2334,16 @@ oracleProperty({
 
       if (h.filterTable !== "none" && h.filterState !== "none") observe("reach", "list-table-and-state");
       else if (h.filterTable !== "none") observe("reach", "list-table-only");
-      else if (h.filterState !== "none") observe("reach", "list-state-only");
-      else if (h.listLimit === 0) observe("reach", "list-all-and-zero-limit");
+      else if (h.filterState !== "none") {
+        observe("reach", "list-state-only");
+        const matching = specs.filter((spec) => spec.finalState === h.filterState);
+        const finishedOutOfStartOrder = matching.some((spec, i) =>
+          matching.slice(i + 1).some((later) => later.ageMs > spec.ageMs && later.table !== spec.table),
+        );
+        if (finishedOutOfStartOrder && h.listLimit > 1) {
+          observe("reach", "list-state-only-latest-started-first");
+        }
+      } else if (h.listLimit === 0) observe("reach", "list-all-and-zero-limit");
 
       const listed = await jobs.listHandler(env.ctx, listArgs);
       const paged: any[] = [];
@@ -2034,6 +2406,23 @@ oracleProperty({
         observe("reach", "cleanup-prunes-old-keeps-active-and-new");
       }
       if (cleanupRes.hasMore) observe("reach", "cleanup-partial-reschedules");
+      if (!h.useScheduledCleanup && h.cleanupMaxDeletes < 1 && cleanupRes.deletedRows > 0) {
+        observe("reach", "cleanup-asked-for-no-rows-still-prunes");
+      }
+      // The first job cleaned up has exactly as many frames as the batch may delete.
+      const firstPruned = specs.find(
+        (spec) =>
+          (spec.finalState === "done" || spec.finalState === "canceled") &&
+          cleanupNow - spec.ageMs < cutoff,
+      );
+      if (
+        !h.useScheduledCleanup &&
+        specs.length === 1 &&
+        firstPruned?.finalState === "canceled" &&
+        1 + firstPruned.extraFrames === Math.floor(h.cleanupMaxDeletes)
+      ) {
+        observe("reach", "cleanup-batch-equal-to-a-jobs-frames");
+      }
 
       observe("j3", {
         expectedList: listed.map(norm),

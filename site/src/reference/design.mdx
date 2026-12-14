@@ -13,7 +13,7 @@ Every document a step handles is either deleted or patched out of `withIndex(fie
 
 ## Stack frames as rows
 
-Non-leaf children are pushed 16 at a time as individual rows in the component's `frames` table (`by_job_seq`, `by_job_rowKey`), never as an array inside the `jobs` document:
+Non-leaf children are pushed one at a time (at most 16 a step) as individual rows in the component's `frames` table (`by_job_seq`, `by_job_rowKey`), never as an array inside the `jobs` document:
 
 - Deep folder trees can't hit Convex's 1 MiB document or 8,192 array-element limits.
 - Leaf tables (e.g., 200k messages under a channel) are deleted directly from the index range and allocate **zero frames**.
@@ -25,7 +25,10 @@ A scheduled mutation that dies on a Convex transaction limit is not retried and 
 
 - Failure quarters `batchSize` (`256 → 64 → 16 → 4 → 1`) with backoff up to 16 s; 5 consecutive failures mark the job `failed` (never giving up before trying batch size `1`).
 - Success grows `batchSize` back by `1.5×` up to `256`.
-- A 3-step no-progress guard catches deep cycles (`> 64` frames) or infinite concurrent inserts cleanly.
+- A step loads the top 64 frames. When the job has more below, the walker asks the component whether a row is saved further down, so a cycle of any length closes.
+- A step re-reads saved rows before acting on them (a row the app moved to another parent is left alone, with everything under it) and stops reading once it has read about 4 MiB, so large documents make steps smaller rather than failing them.
+- A delete that joins a running job is queued under that job's stack, so the work in progress finishes first. Sweeps of one index join only when their `eq` bounds are the same.
+- A 3-step no-progress guard fails a job that still gets nowhere, such as one racing endless concurrent inserts.
 - A daily component cron (`src/component/crons.ts`) prunes `done` / `canceled` jobs older than 7 days in bounded batches.
 
 ## Hosted Convex cloud scale test (100,051 documents + `Triggers`)

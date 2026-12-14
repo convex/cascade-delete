@@ -65,20 +65,33 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           jobId: string;
           popped: Array<string>;
           pushed: Array<
-            | { id: string; kind: "row"; root: boolean; table: string }
+            | {
+                id: string;
+                kind: "row";
+                root: boolean;
+                table: string;
+                via?: { field: string; id: string };
+              }
             | {
                 index: string;
                 kind: "range";
                 ops: Array<{
                   field: string;
                   op: "eq" | "gt" | "gte" | "lt" | "lte";
-                  value: any;
+                  value?: any;
                 }>;
                 table: string;
               }
           >;
         },
         "running" | "blocked" | "failed" | "canceled" | "done",
+        Name
+      >;
+      hasRow: FunctionReference<
+        "query",
+        "internal",
+        { jobId: string; rowKey: string },
+        boolean,
         Name
       >;
       list: FunctionReference<
@@ -115,7 +128,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 ops: Array<{
                   field: string;
                   op: "eq" | "gt" | "gte" | "lt" | "lte";
-                  value: any;
+                  value?: any;
                 }>;
                 table: string;
               };
@@ -160,7 +173,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                   ops: Array<{
                     field: string;
                     op: "eq" | "gt" | "gte" | "lt" | "lte";
-                    value: any;
+                    value?: any;
                   }>;
                   table: string;
                 };
@@ -176,14 +189,20 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           batchSize: number;
           frames: Array<{
             frame:
-              | { id: string; kind: "row"; root: boolean; table: string }
+              | {
+                  id: string;
+                  kind: "row";
+                  root: boolean;
+                  table: string;
+                  via?: { field: string; id: string };
+                }
               | {
                   index: string;
                   kind: "range";
                   ops: Array<{
                     field: string;
                     op: "eq" | "gt" | "gte" | "lt" | "lte";
-                    value: any;
+                    value?: any;
                   }>;
                   table: string;
                 };
@@ -211,14 +230,20 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           };
           dedupKey: string;
           frames: Array<
-            | { id: string; kind: "row"; root: boolean; table: string }
+            | {
+                id: string;
+                kind: "row";
+                root: boolean;
+                table: string;
+                via?: { field: string; id: string };
+              }
             | {
                 index: string;
                 kind: "range";
                 ops: Array<{
                   field: string;
                   op: "eq" | "gt" | "gte" | "lt" | "lte";
-                  value: any;
+                  value?: any;
                 }>;
                 table: string;
               }
@@ -233,7 +258,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 ops: Array<{
                   field: string;
                   op: "eq" | "gt" | "gte" | "lt" | "lte";
-                  value: any;
+                  value?: any;
                 }>;
                 table: string;
               };
@@ -271,7 +296,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 ops: Array<{
                   field: string;
                   op: "eq" | "gt" | "gte" | "lt" | "lte";
-                  value: any;
+                  value?: any;
                 }>;
                 table: string;
               };
@@ -308,7 +333,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 ops: Array<{
                   field: string;
                   op: "eq" | "gt" | "gte" | "lt" | "lte";
-                  value: any;
+                  value?: any;
                 }>;
                 table: string;
               };

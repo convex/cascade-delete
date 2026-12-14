@@ -16,7 +16,7 @@ export default app;
 
 ## 2. Declare ON DELETE rules (`convex/cascade.ts`)
 
-Every `v.id(...)` field in `schema.ts` MUST have a rule (use `"noAction"` to opt out explicitly). Missing rules fail typecheck and module load.
+Every field in `schema.ts` that holds an id of an app table MUST have a rule (use `"noAction"` to opt out explicitly). Missing rules fail typecheck and module load. Tables defined with `defineTable(v.union(v.object(...), ...))` follow the same rules, field by field.
 
 Every rule except `"noAction"` requires an index on the child table whose **first field** is that foreign-key field (e.g. `.index("by_workspaceId", ["workspaceId"])`).
 
@@ -24,7 +24,8 @@ Every rule except `"noAction"` requires an index on the child table whose **firs
 - `"setNull"` — only on `v.optional(v.id(...))` (unsets field) or `v.union(v.id(...), v.null())` (patches to `null`).
 - `"restrict"` — block deletion if any child exists. If a `restrict` target can be reached underneath a `cascade`, you must opt in explicitly with `{ action: "restrict", allowPartialBlock: true }` because a large background cascade can stop in `state: "blocked"`.
 - `"noAction"` — leave references untouched (no index needed).
-- Arrays of IDs (`v.array(v.id(...))`) cannot be indexed in Convex; replace with a join table.
+- A field that holds ids any other way than one `v.id` (`v.array(v.id(...))`, a union of different tables or types, ids nested in an object, array or record) accepts ONLY `"noAction"`, and still needs it declared. Convex cannot index into those, so nothing finds or clears them: clean them up yourself, or replace the field with a join table.
+- A `v.id` written beside a `v.any()` (`v.union(v.id("users"), v.any())`, or a union table where one member gives the field a `v.id` and another `v.any()`) is the same: ONLY `"noAction"`, and module load fails without it. TypeScript sees `any` there, so typecheck does NOT catch the missing rule; the startup error names the table and field. A field that takes a `v.any()` with no `v.id` beside it owes no rule; `"noAction"` is accepted there (optional, changes nothing), and any other action is an error. A union table with a `v.any()` member beside object members that hold a `v.id` fails at module load.
 
 ### Setup WITHOUT `convex-helpers` `Triggers`
 
@@ -123,7 +124,8 @@ Import `mutation` and `internalMutation` from `./functions` everywhere else in `
 
 - Always delete protected parent tables with `await cascade.delete(ctx, "workspaces", id)`.
 - Leaf tables (and tables referenced only with `"noAction"`) can still use `ctx.db.delete(...)` normally.
-- `cascade.wrapDB` throws `DirectDeleteError` at runtime if code accidentally calls `ctx.db.delete(...)` on a protected parent table.
+- `cascade.wrapDB` throws `DirectDeleteError` at runtime if code accidentally calls `ctx.db.delete(...)` or `ctx.db.table(name).delete(id)` on a protected parent table. It is a `ConvexError`: `isDirectDeleteError(err)` is true in the mutation and after `ctx.runMutation`. Its message (function logs) names the table and rules, and `err.table` / `err.relations` exist only on the `DirectDeleteError` instance in the function that threw it (`err instanceof DirectDeleteError`). The only data that leaves the function or reaches clients is the opaque tag `{ kind: "@convex-dev/cascade-delete:directDelete" }`; browser code should check `error.data?.kind` against that string instead of importing the server entry, and has nothing to show the user (it is a server bug). The guard is a safety net against mistakes, not a security boundary.
+- If a wrapper passes on only `db` (e.g. row-level security: `customCtx((ctx) => ({ db: wrapDatabaseWriter(ctx, cascade.wrapDB(ctx).db, rules) }))`), `cascade.delete` still works as long as the wrapper's `db.normalizeId` calls the one it wraps (convex-helpers' wrappers do).
 - Also enable the ESLint rule in `eslint.config.js` to catch bypasses before runtime:
 
 ```js
@@ -135,7 +137,19 @@ export default [
 ];
 ```
 
-`recommended` auto-discovers protected tables from `convex/schema.ts` and `convex/cascade.ts`, and skips `**/_generated/**` and `**/*.test.ts` (so guard tests can test direct deletes). You can also pass explicit tables via `...cascadePlugin.recommended({ tables: ["workspaces", "users"] })`.
+`recommended` checks every source file (`.ts`, `.tsx`, `.js`, `.mts`, ...) under a `convex/` folder, under the `functions` folder named by a `convex.json` in the directory ESLint runs from, and next to `schemaFile`, and skips `**/_generated/**`, `**/*.test.*` and `**/*.spec.*` (so guard tests can test direct deletes). It discovers the protected tables itself: it reads `schema.ts` in the Convex functions directory and every `defineCascade(...)` call in that directory, subfolders included, following `const` names and imports (relative paths and installed packages such as `@convex-dev/auth/server`).
+
+Use typed linting (`languageOptions.parserOptions.projectService: true` with the `typescript-eslint` parser, or `project: ["./convex/tsconfig.json"]`). Without it the rule cannot read the table from the id, so every one-argument `ctx.db.delete(id)` is an error once a table is protected.
+
+The rule fails closed. It also reports a database delete it cannot check:
+
+- If it can't find or read the rules (no `defineCascade(...)` call, a wrong `schemaFile` / `cascadeFile` path, an import it can't follow, a rules object that is a parameter or is changed after it is declared), the message says what is missing. Fix that, or pass the tables: `...cascadePlugin.recommended({ tables: ["workspaces", "users"] })`. Keep the rules and the schema tables as plain `const` object literals that nothing writes to.
+- If nothing says which table a delete hits (`ctx.db.delete(id)` without typed linting, a table name held in a variable, an id typed `any`), write the two-argument form with a string literal, `ctx.db.delete("reactions", id)`, or use `cascade.delete`.
+- Call the delete where it is written. `const { delete: remove } = ctx.db`, `ids.map(ctx.db.delete)` and `ctx.db[method](...)` are reported.
+
+A project that does not install the component has no rules, so its deletes pass: a functions directory with no `convex.config.ts`, or one whose `convex.config.ts` only has `app.use(...)` calls of other components that the rule can follow (imported in that file from an installed package or a local folder). A component folder inside `convex/` is judged on its own, not by the app's options: point `schemaFile` / `cascadeFile` at its files in a config block for that folder, or turn the rule off there (`tables` alone is ignored inside a component).
+
+Options for `cascadePlugin.recommended({...})`: `tables` (explicit list; `[]` means no table has rules and turns the rule off), `schemaFile`, `cascadeFile`, `files` (globs to check, replacing the default; needed when functions are somewhere else, e.g. a monorepo package: `["packages/api/backend/**/*.{ts,js}"]`) and `ignores`.
 
 ## 4. Deleting, validators, errors, and progress
 
@@ -152,9 +166,14 @@ export const removeWorkspace = mutation({
   handler: async (ctx, { id }) => await cascade.delete(ctx, "workspaces", id),
 });
 // result:
-// - { status: "done", deleted, nulled }            (small tree finished atomically)
-// - { status: "running", jobId, deleted, nulled }  (large tree continuing in background)
-// - { status: "skipped", deleted: 0, nulled: 0 }   (document was already deleted)
+// - { status: "done", deleted, nulled, byTable }            (small tree finished atomically)
+// - { status: "running", jobId, deleted, nulled, byTable }  (large tree continuing in background)
+// - { status: "blocked" | "failed", jobId, deleted: 0, nulled: 0, byTable: {} }
+//                                  (a job for this row already exists and has stopped: retry or cancel it)
+// - { status: "skipped", deleted: 0, nulled: 0, byTable: {} } (document was already deleted)
+// deleted / nulled / byTable count what this call did itself. When a job for the
+// same row (or, for deleteRange, the same table, index and q.eq values) already exists, the call
+// does no deleting itself: it hands its target to that job and returns the job's state.
 ```
 
 - Exported Convex validators: `vDeleteResult` (for `delete` / `deleteRange` return values), `vStatus` (for `status` / `statusFor` / `list` queries), and `vBlockedBy`.
@@ -169,9 +188,14 @@ export const removeWorkspace = mutation({
   - `await cascade.list(ctx, { state?, limit? })`
   - `await cascade.cancel(ctx, jobId)` / `await cascade.retry(ctx, jobId)` / `await cascade.cleanup(ctx)`
 - Optional React hooks from `@convex-dev/cascade-delete/react`:
-  - `useCascadeDelete({ delete, status, retry?, cancel? })` — triggers delete, handles inline `done`/`restricted` and background `running`/`blocked`/`failed`/`done` uniformly.
-  - `useCascadeProgress(queryRef, args | "skip")` — live progress for a single `status` or `statusFor` query.
-  - `useCascadeJobs(listQueryRef, args | "skip")` — live job list with `running`, `blocked`, `failed`, and `activeCount` groupings.
+  - `useCascadeDelete({ delete, status, retry?, cancel? })` — drives a delete button and returns `{ state, jobId, deleted, nulled, byTable, blockedBy?, error?, canRetry, canCancel, remove, retry, cancel, reset, is* flags }`. It shows the latest `remove` call started.
+    - Gate buttons on `canRetry` (show Retry) and `canCancel` (show Cancel), not on `isBlocked` / `isFailed`.
+    - `state` without a job: `idle`, `submitting`, `done`, `skipped` (nothing to delete), `restricted` (inline restrict: nothing deleted), `error` (the mutation threw and nothing was deleted, or it returned something that is not `cascade.delete`'s result and the delete may have run; `error` says which). With a background job (`jobId`): `running`, `blocked`, `failed`, `canceled`, `done`, or `missing` (the status query answered `null` before the hook saw the job finish; it is never shown as `running`). A job seen `done`/`canceled` stays that way after cleanup.
+    - `isBlocked` is true for a `blocked` job and also for `restricted`; `isFailed` is true for a `failed` job and also for `error`. There is no job in `restricted` / `error`, so `cancel()` rejects there. `isActive` is `submitting` or `running`. `missing` sets none of `isActive` / `isDone` / `isFailed`, only `isMissing`.
+    - `remove(args)` never rejects. It resolves with that call's own outcome: the mutation's `DeleteResult`, `{ status: "restricted", blockedBy }`, or `{ status: "error", error }`. Every call runs its mutation; an older call's result no longer changes what is shown. A `skipped` result never replaces a success the hook has for the same arguments (compared by value), so a double click still shows `done`. The delete mutation must return `cascade.delete`'s result unchanged.
+    - `retry()` (when `canRetry`): resumes a `blocked`/`failed` job via `retry`; after `restricted`/`error` it sends the delete again with the last arguments, resolving if that went through and rejecting if it was restricted again or threw. A component reused for another record must call `reset()` first or be keyed per record. `cancel()` (when `canCancel`): stops a `running`/`blocked`/`failed` job via `cancel`. Both reject when there is nothing to act on. `reset()` goes back to `idle` at any time; a call still in flight then no longer changes what is shown.
+  - `useCascadeProgress(queryRef, args | "skip")` — live progress for a single `status` or `statusFor` query: `state` is `loading`, `skipped` (you passed `"skip"`), `idle` (no job), or the job's state. Here `isSkipped` means the query was skipped, not "nothing to delete".
+  - `useCascadeJobs(listQueryRef, args | "skip")` — live job list with `running`, `blocked`, `failed`, and `activeCount` groupings, plus `isLoading` / `isSkipped` (the query was skipped).
 
 ## 5. Trigger safety gotcha
 

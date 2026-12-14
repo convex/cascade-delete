@@ -15,8 +15,8 @@ Validates every `v.id(...)` field in `schema` against `rules` at both TypeScript
 
 | Method | Description |
 | --- | --- |
-| `cascade.delete(ctx, table, id, opts?)` | Deletes a document and applies all rules under it. Returns `{ status: "done" \| "running" \| "skipped", jobId?, deleted, nulled }`. Throws `ConvexError` (`isRestrictedError`) on inline `restrict`. |
-| `cascade.deleteRange(ctx, table, index, range, opts?)` | Sweeps every document in an index range with ON DELETE rules applied. Deduplicates concurrent sweeps on the same `(table, index)`. |
+| `cascade.delete(ctx, table, id, opts?)` | Deletes a document and applies all rules under it. Returns `{ status: "done" \| "running" \| "blocked" \| "failed" \| "skipped", jobId?, deleted, nulled, byTable }` (`blocked` / `failed` when it joined a job that has stopped). Throws `ConvexError` (`isRestrictedError`) on inline `restrict`. |
+| `cascade.deleteRange(ctx, table, index, range, opts?)` | Sweeps every document in an index range with ON DELETE rules applied. One job runs per table, index and set of `q.eq(...)` values; a call made while it is going adds its bounds to that job. Calls whose `q.eq(...)` values differ run as separate jobs. |
 | `cascade.status(ctx, jobId)` | Returns `Status \| null` for a job id (call from your own auth-checked query). |
 | `cascade.statusFor(ctx, id)` | Returns the latest `Status \| null` for a document id. |
 | `cascade.isDeleting(ctx, id)` | Returns `boolean`: true while a background delete for `id` is active (`running`, `blocked`, or `failed`). |
@@ -32,13 +32,13 @@ Validates every `v.id(...)` field in `schema` against `rules` at both TypeScript
 - `vDeleteResult`: Convex validator for `cascade.delete(...)` and `cascade.deleteRange(...)` return values (`{ status, jobId?, deleted, nulled }`).
 - `vStatus` / `vBlockedBy`: Convex validators for `cascade.status(...)`, `cascade.statusFor(...)`, and `cascade.list(...)` return values.
 - `isRestrictedError(err)`: type guard for inline `restrict` `ConvexError({ kind: "restricted", table, id, field, parentTable, parentId })`.
-- `DirectDeleteError` / `isDirectDeleteError(err)`: thrown by `cascade.wrapDB` when code calls `ctx.db.delete(...)` directly on a protected parent table.
+- `DirectDeleteError` / `isDirectDeleteError(err)`: thrown by `cascade.wrapDB` when code calls `ctx.db.delete(...)` directly on a protected parent table. The instance has `table` and `relations`, and its message names them. `isDirectDeleteError(err)` is also true after `ctx.runMutation` and on a client, where the error is a `ConvexError` whose data is only `{ kind: "@convex-dev/cascade-delete:directDelete" }`.
 
 ## `@convex-dev/cascade-delete/react`
 
-- `useCascadeDelete({ delete, status, retry?, cancel? })`: triggers delete and unifies inline `done`/`restricted`/`skipped` with live background progress (`running`/`blocked`/`failed`/`canceled`/`done`).
-- `useCascadeProgress(queryRef, args | "skip")`: derives state booleans, counts, `byTable`, `blockedBy`, `error`, and `durationMs` from `cascade.status` or `cascade.statusFor`.
-- `useCascadeJobs(listQueryRef, args | "skip")`: groups `running`, `blocked`, and `failed` jobs with `activeCount`.
+- `useCascadeDelete({ delete, status, retry?, cancel? })`: runs the delete and follows it. `state` is one of `idle`, `submitting`, `done`, `skipped`, `restricted`, `error` (the mutation threw or returned no delete result), `running`, `blocked`, `failed`, `canceled` or `missing` (the job's record is gone). Returns `remove`, `retry`, `cancel`, `reset`, the counts (`deleted`, `nulled`, `byTable`), `blockedBy`, `error`, and flags including `canRetry` and `canCancel` for gating buttons.
+- `useCascadeProgress(queryRef, args | "skip")`: derives state booleans, counts, `byTable`, `blockedBy`, `error`, and `durationMs` from `cascade.status` or `cascade.statusFor`. With `"skip"` it is `isSkipped`, not `isLoading`.
+- `useCascadeJobs(listQueryRef, args | "skip")`: groups `running`, `blocked`, and `failed` jobs with `activeCount`. With `"skip"` it is `isSkipped`, not `isLoading`.
 
 ## `@convex-dev/cascade-delete/test`
 

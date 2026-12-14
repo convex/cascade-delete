@@ -12,6 +12,10 @@
  * // → below root, no surviving doc ever points at a deleted non-root parent (outside a cycle)
  * // → stops on restrict (unchanged on root; blocked + retryable below root)
  * // → per step: writes <= budget.writes and pushed frames <= min(16, budget.writes)
+ * // → a row that restricts itself (member.mentorId = member) does not block
+ * // → a row the app moved to another parent between steps is kept, with its children
+ * // → a trigger that deletes or re-points a queued sibling does not make the step throw
+ * // → on a graph without cycles, a step reads no row past budget.bytes
  *
  * await cascade.deleteRange(ctx, "folders", "by_tag", (q) => q.lt("tag", 5))
  * // → finishes each non-leaf root's subtree before moving on to the next matched root
@@ -35,13 +39,13 @@
  * For every graph without `restrict` blockers, running the walker to completion
  * deletes the exact cascade-reachable set, clears every `setNull` field pointing
  * into that set (`undefined` for optional, `null` for nullable union), preserves
- * `noAction` and unreachable rows, and never throws (README.md:3-5, 52-53;
- * DESIGN.md:143-148). For every positive budget down to `writes = 1`, splitting
+ * `noAction` and unreachable rows, and never throws (README.md, opening
+ * paragraph; DESIGN.md, "One step"). For every positive budget down to `writes = 1`, splitting
  * across resumed steps reaches the same final database state and deleted count as
- * an unlimited single pass (README.md:5-8; DESIGN.md:128-148). For every non-root
+ * an unlimited single pass (README.md, opening paragraph; DESIGN.md, "One step"). For every non-root
  * document deleted along the way, no surviving document still points at it via a
  * `cascade`, `setNull`, or `restrict` relation at the moment of deletion unless
- * both lie on a cycle (DESIGN.md:194, 199-201; README.md:74). For every `restrict`
+ * both lie on a cycle (DESIGN.md, "Root order"; README.md, "Delete"). For every `restrict`
  * blocker, a root blocker prevents all writes; when `walk` pauses on a nested
  * blocker, removing that blocker and resuming the saved stack finishes the delete
  * (inline step-1 rollback vs background job creation is owned by `runStep` in
@@ -50,8 +54,33 @@
  * (Decision by Mike Cann, GitHub mikecann, 2026-12-08: process one non-leaf
  * root at a time in `deleteRange`). For every step with write budget `W >= 1`
  * and range budget `R >= 1 + directRestrictRelations` (matching `budgetFor`),
- * `walk` performs at most `W` writes, pushes at most `min(16, W)` frames, and
- * stays within `R` range queries across every step (DESIGN.md:128-141, 253-261).
+ * `walk` performs at most `W` writes, pushes at most `min(16, W)` frames,
+ * stays within `R` range queries across every step, and for a sweep of a leaf
+ * table reads no more rows than the read budget has left and deletes every row
+ * it read (DESIGN.md, "One step" and "Decided while building"; the 2026-12-10
+ * decision below: a sweep used to read past its budget and then delete one row).
+ *
+ * Four more laws come from one decision (Decision by Mike Cann, GitHub mikecann,
+ * 2026-12-10: fix every real finding of the Agatha report). A row whose own
+ * `restrict` field points at itself does not block its delete (finding 19). For
+ * every row the app re-points between two steps, the walker re-reads it before
+ * acting: the final state is a clean delete of what is reachable after the move,
+ * so the moved row and everything queued under it survive, and a row that
+ * another reference still ties to what is being deleted is found again through
+ * it even when the job has frames below the ones the step loaded (finding 1;
+ * the second half from the cross-lab review of 2026-12-11). For every
+ * trigger that deletes or re-points a row the step has already read, the step
+ * neither throws nor writes to the row it no longer owns (finding 12). For every
+ * byte budget, the delete still finishes with the same final state, and on a
+ * graph without cycles no step reads a row past the budget, what a step reads
+ * beyond re-checking its saved rows (counted as Convex counts it: every row a
+ * query returns, every read by id, and the row each patch or delete reads
+ * first) stays within the budget plus three reads of one row, and a sweep of a
+ * table nothing points at never reads a row it does not delete (finding 7). The
+ * same decision lifts the limit of 2026-12-08 on long cycles: a loop of rows
+ * longer than the frames one step loads is deleted like any other, because the
+ * walker asks the job whether a row is already saved below what it loaded
+ * (finding 13).
  *
  * The model computes reachability and cycle membership directly on the input graph
  * without importing production code. Histories generate multi-table graphs with
@@ -61,16 +90,20 @@
  * against an in-memory Convex-compatible database and records the operation order,
  * per-step write/push counts, blocked state, and final snapshot.
  *
- * Limits: pure cycles deeper than the 64-frame window (`MAX_FRAMES`) with no
- * shortcut from the root that span multiple steps are outside this oracle's domain
- * and fail cleanly via the component's no-progress guard (Decision by Mike Cann,
- * GitHub mikecann, 2026-12-08).
+ * Limits: a move is seen when the moved row is in the
+ * loaded window: one saved below the 64 frames a step loads is checked when a
+ * later step reaches it. On a cycle a step may read past the byte budget, by the
+ * rows already on its path. Re-checking the saved rows is outside the byte
+ * bound: it costs one read of each, every step. The oracle's database counts
+ * bytes the way the Convex backend does (crates/database: reads.rs
+ * record_read_document, transaction.rs get_inner under patch and delete); what
+ * an app's triggers and wrappers read on top is not modelled.
  */
 
 import fc from "fast-check";
 import { differs, oracleProperty, pass, violation } from "@tanstack/oracles";
 import { defineSchema, defineTable } from "convex/server";
-import { v } from "convex/values";
+import { getDocumentSize, v } from "convex/values";
 import { resolvePlan, type Plan } from "./rules.js";
 import { recordOps, rootBlocker, walk, type Budget, type StackEntry } from "./walk.js";
 import type { Frame, RangeOp } from "../component/shared.js";
@@ -85,9 +118,11 @@ const oracleSchema = defineSchema({
   members: defineTable({
     workspaceId: v.id("workspaces"),
     managerId: v.union(v.id("members"), v.null()),
+    mentorId: v.optional(v.id("members")),
   })
     .index("by_workspaceId", ["workspaceId"])
-    .index("by_managerId", ["managerId"]),
+    .index("by_managerId", ["managerId"])
+    .index("by_mentorId", ["mentorId"]),
   folders: defineTable({
     workspaceId: v.id("workspaces"),
     parentId: v.union(v.id("folders"), v.null()),
@@ -118,7 +153,11 @@ const oracleSchema = defineSchema({
 });
 
 const oraclePlan: Plan = resolvePlan(oracleSchema, {
-  members: { workspaceId: "cascade", managerId: "setNull" },
+  members: {
+    workspaceId: "cascade",
+    managerId: "setNull",
+    mentorId: { action: "restrict", allowPartialBlock: true },
+  },
   folders: { workspaceId: "cascade", parentId: "cascade" },
   notes: {
     folderId: "cascade",
@@ -147,6 +186,7 @@ type FolderSpec = {
 type MemberSpec = {
   ws: number; // 0 or 1
   managerIdx: number; // -1 = null, else index mod memberCount
+  selfMentor?: boolean; // the member's restrict reference points at itself
 };
 
 type NoteSpec = {
@@ -183,10 +223,14 @@ const folderArb: fc.Arbitrary<FolderSpec> = fc.record({
   tag: fc.integer({ min: 0, max: 6 }),
 });
 
-const memberArb: fc.Arbitrary<MemberSpec> = fc.record({
-  ws: fc.integer({ min: 0, max: 1 }),
-  managerIdx: fc.integer({ min: -1, max: 5 }),
-});
+const memberArb: fc.Arbitrary<MemberSpec> = fc.record(
+  {
+    ws: fc.integer({ min: 0, max: 1 }),
+    managerIdx: fc.integer({ min: -1, max: 5 }),
+    selfMentor: fc.boolean(),
+  },
+  { requiredKeys: ["ws", "managerIdx"] },
+);
 
 const noteArb: fc.Arbitrary<NoteSpec> = fc.record({
   folderIdx: fc.integer({ min: 0, max: 11 }),
@@ -246,7 +290,12 @@ const cleanHistoryArb: fc.Arbitrary<WalkHistory> = fc.record({
 // ---------------------------------------------------------------------------
 
 type WsRow = { _id: string; name: string };
-type MemberRow = { _id: string; workspaceId: string; managerId: string | null };
+type MemberRow = {
+  _id: string;
+  workspaceId: string;
+  managerId: string | null;
+  mentorId?: string;
+};
 type FolderRow = { _id: string; workspaceId: string; parentId: string | null; tag: number };
 type NoteRow = {
   _id: string;
@@ -265,6 +314,9 @@ type DbSnapshot = {
   notes: NoteRow[];
   locks: LockRow[];
 };
+
+/** A byte budget no history reaches, for the laws that are not about bytes. */
+const UNLIMITED_BYTES = Number.MAX_SAFE_INTEGER;
 
 type ResolvedPlan = {
   initial: DbSnapshot;
@@ -288,6 +340,8 @@ function resolveHistory(h: WalkHistory): ResolvedPlan {
     _id: `mem:${i}`,
     workspaceId: `ws:${m.ws % 2}`,
     managerId: m.managerIdx >= 0 && mCount > 0 ? `mem:${m.managerIdx % mCount}` : null,
+    // A restrict reference to itself: the only hold the clean grammar makes.
+    ...(m.selfMentor ? { mentorId: `mem:${i}` } : {}),
   }));
 
   const folders: FolderRow[] = h.folders.map((f, i) => ({
@@ -339,6 +393,7 @@ function resolveHistory(h: WalkHistory): ResolvedPlan {
       writes: h.budgetWrites,
       reads: h.budgetReads,
       ranges: h.budgetRanges,
+      bytes: UNLIMITED_BYTES,
     },
     dropMidWalk: h.dropMidWalk,
   };
@@ -356,15 +411,29 @@ function matchesRange(val: number, op: WalkHistory["rangeOp"], bound: number): b
   return val >= bound;
 }
 
-/** Computes the exact cascade-reachable deleted IDs and final snapshot for a lock-free plan. */
-function modelCleanDelete(plan: ResolvedPlan): {
+/**
+ * Computes the exact cascade-reachable deleted IDs and final snapshot for a lock-free plan.
+ *
+ * `from` restarts the same rule part-way through: the database as it stands
+ * now, and the rows already deleted. Whatever still points (by a cascade
+ * field) at a deleted row is condemned, and so on down; nothing else is.
+ */
+function modelCleanDelete(
+  plan: ResolvedPlan,
+  from: { snapshot: DbSnapshot; alreadyDeleted: ReadonlyArray<string> } = {
+    snapshot: plan.initial,
+    alreadyDeleted: [],
+  },
+): {
   deletedIds: string[];
   deletedByTable: Record<string, number>;
   finalSnapshot: DbSnapshot;
 } {
-  const { workspaces, members, folders, notes, locks } = plan.initial;
+  const { workspaces, members, folders, notes, locks } = from.snapshot;
   const deleted = new Set<string>();
   const queue: string[] = [];
+  const gone = new Set<string>(from.alreadyDeleted);
+  for (const id of gone) queue.push(id);
 
   const mark = (id: string) => {
     if (!deleted.has(id)) {
@@ -401,6 +470,8 @@ function modelCleanDelete(plan: ResolvedPlan): {
 
   const byId = <T extends { _id: string }>(arr: T[]) =>
     arr.sort((a, b) => a._id.localeCompare(b._id));
+  // setNull clears a field that points at any deleted row, now or earlier.
+  const isGone = (id: string) => deleted.has(id) || gone.has(id);
 
   const finalSnapshot: DbSnapshot = {
     workspaces: byId(workspaces.filter((w) => !deleted.has(w._id)).map((w) => ({ ...w }))),
@@ -409,7 +480,7 @@ function modelCleanDelete(plan: ResolvedPlan): {
         .filter((m) => !deleted.has(m._id))
         .map((m) => ({
           ...m,
-          managerId: m.managerId && deleted.has(m.managerId) ? null : m.managerId,
+          managerId: m.managerId && isGone(m.managerId) ? null : m.managerId,
         })),
     ),
     folders: byId(folders.filter((f) => !deleted.has(f._id)).map((f) => ({ ...f }))),
@@ -420,10 +491,10 @@ function modelCleanDelete(plan: ResolvedPlan): {
           const out: NoteRow = {
             _id: n._id,
             folderId: n.folderId,
-            backupId: n.backupId && deleted.has(n.backupId) ? null : n.backupId,
+            backupId: n.backupId && isGone(n.backupId) ? null : n.backupId,
             tag: n.tag,
           };
-          if (n.authorId !== undefined && !deleted.has(n.authorId)) out.authorId = n.authorId;
+          if (n.authorId !== undefined && !isGone(n.authorId)) out.authorId = n.authorId;
           // `auditRef` is `noAction` — preserved untouched even if the member was deleted.
           if (n.auditRef !== undefined) out.auditRef = n.auditRef;
           return out;
@@ -527,7 +598,15 @@ type DeleteEvent = {
   danglingChildren: Array<{ childTable: string; childId: string; field: string; cyclic: boolean }>;
 };
 
-function createDriverDb(initial: DbSnapshot) {
+type DriverOptions = {
+  /**
+   * An app trigger on `notes`: whenever a note is written, the next note in
+   * the same folder is deleted too, the way a trigger tidying siblings would.
+   */
+  siblingTrigger?: boolean;
+};
+
+function createDriverDb(initial: DbSnapshot, options: DriverOptions = {}) {
   const store = new Map<string, Map<string, Record<string, any>>>([
     ["workspaces", new Map(initial.workspaces.map((r, i) => [r._id, { ...r, _creationTime: i + 1 }]))],
     ["members", new Map(initial.members.map((r, i) => [r._id, { ...r, _creationTime: i + 1 }]))],
@@ -547,6 +626,35 @@ function createDriverDb(initial: DbSnapshot) {
   let readCount = 0;
   let rangeCount = 0;
   let rootGetCount = 0;
+  // Bytes of rows that queries have returned in this step, and how many rows
+  // a query returned after that total had already reached the step's budget.
+  let queryBytes = 0;
+  let byteBudget = UNLIMITED_BYTES;
+  let rowsPastByteBudget = 0;
+  let triggerDeletes = 0;
+  // Every byte a step has read the way Convex counts them (a row a query
+  // returns, a read by id, and the row each patch or delete reads first), and
+  // every row any query has returned over the whole run.
+  let stepBytes = 0;
+  let queryRows = 0;
+  const returned = <T extends Record<string, any>>(row: T): T => {
+    if (queryBytes >= byteBudget) rowsPastByteBudget++;
+    queryBytes += getDocumentSize(row);
+    stepBytes += getDocumentSize(row);
+    queryRows++;
+    readCount++;
+    return row;
+  };
+  const runSiblingTrigger = (table: string, row: Record<string, any>) => {
+    if (!options.siblingTrigger || table !== "notes") return;
+    const sibling = [...store.get("notes")!.values()]
+      .sort((a, b) => a._id.localeCompare(b._id))
+      .find((n) => n.folderId === row.folderId && n._id !== row._id);
+    if (sibling) {
+      store.get("notes")!.delete(sibling._id);
+      triggerDeletes++;
+    }
+  };
   const rootIds = new Set<string>();
   const deleteEvents: DeleteEvent[] = [];
 
@@ -566,6 +674,9 @@ function createDriverDb(initial: DbSnapshot) {
       for (const m of store.get("members")!.values()) {
         if (m.managerId === targetId && m._id !== targetId) {
           hits.push({ childTable: "members", childId: m._id, field: "managerId", cyclic: false });
+        }
+        if (m.mentorId === targetId && m._id !== targetId) {
+          hits.push({ childTable: "members", childId: m._id, field: "mentorId", cyclic: false });
         }
       }
       for (const n of store.get("notes")!.values()) {
@@ -613,10 +724,40 @@ function createDriverDb(initial: DbSnapshot) {
     getRootGetCount() {
       return rootGetCount;
     },
-    resetStepCounters() {
+    resetStepCounters(stepByteBudget: number = UNLIMITED_BYTES) {
       writeCount = 0;
       readCount = 0;
       rangeCount = 0;
+      queryBytes = 0;
+      stepBytes = 0;
+      byteBudget = stepByteBudget;
+    },
+    getStepBytes() {
+      return stepBytes;
+    },
+    getQueryRows() {
+      return queryRows;
+    },
+    /** Size of a row as it is now, without counting as a read. 0 if it is gone. */
+    sizeOf(table: string, id: string) {
+      const row = store.get(table)?.get(id);
+      return row ? getDocumentSize(row) : 0;
+    },
+    largestRowBytes() {
+      return Math.max(
+        0,
+        ...[...store.values()].flatMap((rows) => [...rows.values()].map((r) => getDocumentSize(r))),
+      );
+    },
+    getRowsPastByteBudget() {
+      return rowsPastByteBudget;
+    },
+    getTriggerDeletes() {
+      return triggerDeletes;
+    },
+    /** The app re-points a row between steps, outside any step's counters. */
+    appPatch(table: string, id: string, value: Record<string, any>) {
+      store.get(table)!.set(id, { ...store.get(table)!.get(id)!, ...value });
     },
     /** Simulates a concurrent overlapping delete removing a row mid-walk. */
     concurrentRemove(table: string, id: string) {
@@ -627,11 +768,14 @@ function createDriverDb(initial: DbSnapshot) {
       if (rootIds.has(id)) rootGetCount++;
       readCount++;
       const row = store.get(table)?.get(id);
+      if (row) stepBytes += getDocumentSize(row);
       return row ? { ...row } : null;
     },
     async patch(table: string, id: string, value: Record<string, any>) {
       const cur = store.get(table)?.get(id);
       if (!cur) throw new Error(`patch missing ${table}:${id}`);
+      // Convex reads the row to patch it, and counts that read.
+      stepBytes += getDocumentSize(cur);
       const next = { ...cur };
       for (const [k, val] of Object.entries(value)) {
         if (val === undefined) delete next[k];
@@ -639,16 +783,20 @@ function createDriverDb(initial: DbSnapshot) {
       }
       store.get(table)!.set(id, next);
       writeCount++;
+      runSiblingTrigger(table, next);
     },
     async delete(table: string, id: string) {
       const cur = store.get(table)?.get(id);
       if (!cur) throw new Error(`delete missing ${table}:${id}`);
+      // Convex reads the row to delete it, and counts that read.
+      stepBytes += getDocumentSize(cur);
       store.get(table)!.delete(id);
       writeCount++;
       const isRoot = markingRoot;
       if (isRoot) rootIds.add(id);
       const danglingChildren = isRoot ? [] : findReferrers(table, id);
       deleteEvents.push({ table, id, isRoot, danglingChildren });
+      runSiblingTrigger(table, cur);
     },
     query(table: string) {
       return {
@@ -699,17 +847,19 @@ function createDriverDb(initial: DbSnapshot) {
               async first() {
                 rangeCount++;
                 const hit = run()[0] ?? null;
-                if (hit) readCount++;
-                return hit;
+                return hit ? returned(hit) : null;
               },
               async take(n: number) {
                 if (!Number.isInteger(n) || n < 0) {
                   throw new Error(`take expects a non-negative integer, got ${String(n)}`);
                 }
                 rangeCount++;
-                const rows = run().slice(0, n);
-                readCount += rows.length;
-                return rows;
+                return run().slice(0, n).map(returned);
+              },
+              // A query read row by row sees the range as it was when the read began.
+              async *[Symbol.asyncIterator]() {
+                rangeCount++;
+                for (const row of run()) yield returned(row);
               },
             };
           };
@@ -750,6 +900,8 @@ type RunSummary = {
   totalDeleted: number;
   byTable: Record<string, number>;
   firstStepWrites: number;
+  /** Rows queries returned in the first step. */
+  firstStepQueryRows: number;
   firstStepReads: number;
   maxWritesInStep: number;
   maxRangesInStep: number;
@@ -758,6 +910,24 @@ type RunSummary = {
   invalidFrameRootCount: number;
   rootGetCount: number;
   concurrentlyDropped: number;
+  /** Rows a query returned after the step's byte budget was already spent. */
+  rowsPastByteBudget: number;
+  /** The most any step read, as Convex counts it, beyond re-checking the rows it had saved. */
+  maxWorkBytes: number;
+  largestRowBytes: number;
+  /** Rows returned by queries over the whole run. */
+  queryRows: number;
+  triggerDeletes: number;
+  /** The app's move between steps, if one happened: the row, and the database right after. */
+  moved: {
+    id: string;
+    queuedAbove: number;
+    snapshot: DbSnapshot;
+    /** Whether a sweep of every note joined the job at the same moment. */
+    joinedSweep: boolean;
+    /** Whether the job had frames saved below the ones the next step loaded. */
+    framesBelowWindow: boolean;
+  } | null;
   postOrderViolations: Array<{
     deletedTable: string;
     deletedId: string;
@@ -777,9 +947,21 @@ async function executeCascade(
     maxFrames?: number;
     chainedRange?: boolean;
     maxSteps?: number;
+    siblingTrigger?: boolean;
+    /**
+     * Before the first step at or after `fromStep` that finds a saved non-root
+     * row among the frames it will load, the app moves one (`pick` counts up
+     * from the lowest of them) out from under the delete: into the surviving
+     * workspace, with no parent. A `partial` move changes only the reference
+     * that condemned the row and leaves its others as they were.
+     */
+    move?: { fromStep: number; pick: number; joinSweep?: boolean; partial?: boolean };
   } = {},
 ): Promise<RunSummary> {
-  const db = createDriverDb(plan.initial);
+  const db = createDriverDb(plan.initial, { siblingTrigger: opts.siblingTrigger });
+  const largestRowBytes = db.largestRowBytes();
+  let maxWorkBytes = 0;
+  let moved: RunSummary["moved"] = null;
   let fullStack: StackEntry[] = [];
   let frameSeq = 1;
   let totalDeleted = 0;
@@ -798,6 +980,7 @@ async function executeCascade(
         totalDeleted: 0,
         byTable: {},
         firstStepWrites: 0,
+        firstStepQueryRows: 0,
         firstStepReads: 0,
         maxWritesInStep: 0,
         maxRangesInStep: 0,
@@ -806,6 +989,12 @@ async function executeCascade(
         invalidFrameRootCount: 0,
         rootGetCount: 0,
         concurrentlyDropped: 0,
+        rowsPastByteBudget: 0,
+        maxWorkBytes: 0,
+        largestRowBytes: 0,
+        queryRows: 0,
+        triggerDeletes: 0,
+        moved: null,
         postOrderViolations: [],
         orphanedRootsWhileBlocked: [],
         finalSnapshot: db.snapshot(),
@@ -836,6 +1025,7 @@ async function executeCascade(
   let steps = 0;
   let noProgress = 0;
   let firstStepWrites = 0;
+  let firstStepQueryRows = 0;
   let firstStepReads = 0;
   let maxWritesInStep = 0;
   let maxRangesInStep = 0;
@@ -863,15 +1053,74 @@ async function executeCascade(
       }
     }
 
+    if (opts.move && !moved && steps >= opts.move.fromStep) {
+      const saved = fullStack
+        .map((e, at) => ({ frame: e.frame, at }))
+        .filter((e) => e.frame.kind === "row" && !e.frame.root && fullStack.length - e.at <= maxFrames);
+      const target = saved[opts.move.pick % Math.max(1, saved.length)];
+      if (target && target.frame.kind === "row") {
+        const liveWs = plan.mode === "deleteWorkspace" && plan.targetId === "ws:1" ? "ws:0" : "ws:1";
+        const everyReference =
+          target.frame.table === "folders"
+            ? { workspaceId: liveWs, parentId: null }
+            : { workspaceId: liveWs };
+        const via = target.frame.via?.field as keyof typeof everyReference | undefined;
+        db.appPatch(
+          target.frame.table,
+          target.frame.id,
+          opts.move.partial && via ? { [via]: everyReference[via] } : everyReference,
+        );
+        let queuedAbove = 0;
+        for (let i = target.at + 1; i < fullStack.length; i++) {
+          const above = fullStack[i].frame;
+          if (above.kind !== "row" || above.root) break;
+          queuedAbove++;
+        }
+        moved = {
+          id: target.frame.id,
+          queuedAbove,
+          snapshot: db.snapshot(),
+          joinedSweep: false,
+          framesBelowWindow: false,
+        };
+        // A second delete joining the job: a sweep of every note, queued
+        // under what the first delete had saved.
+        if (opts.move.joinSweep) {
+          fullStack.unshift({
+            frame: {
+              kind: "range",
+              table: "notes",
+              index: "by_tag",
+              ops: recordOps((q) => q.gte("tag", 0)),
+            },
+            frameId: `f${frameSeq++}`,
+          });
+          moved.joinedSweep = true;
+        }
+        moved.framesBelowWindow = fullStack.length > maxFrames;
+      }
+    }
+
     const hasMoreBelow = fullStack.length > maxFrames;
     const loaded = fullStack.slice(-maxFrames).map((e) => ({ ...e }));
-    db.resetStepCounters();
-    const r = await walk(db, oraclePlan, loaded, budget, { hasMoreBelow });
+    db.resetStepCounters(budget.bytes);
+    // What re-checking the saved rows costs this step, whatever the budget.
+    const recheckBytes = loaded.reduce(
+      (sum, e) =>
+        e.frame.kind === "row" && !e.frame.root ? sum + db.sizeOf(e.frame.table, e.frame.id) : sum,
+      0,
+    );
+    // What the component answers: is this row saved anywhere in the job's stack?
+    const isQueued = async (table: string, id: string) =>
+      fullStack.some((e) => e.frame.kind === "row" && e.frame.table === table && e.frame.id === id);
+    const r = await walk(db, oraclePlan, loaded, budget, hasMoreBelow ? isQueued : undefined);
     const writes = db.getWriteCount();
     const reads = db.getReadCount();
     const ranges = db.getRangeCount();
+    maxWorkBytes = Math.max(maxWorkBytes, db.getStepBytes() - recheckBytes);
     if (steps === 1) {
       firstStepWrites = writes;
+      firstStepQueryRows = db.getQueryRows();
       firstStepReads = reads;
     }
     if (writes > maxWritesInStep) maxWritesInStep = writes;
@@ -987,6 +1236,7 @@ async function executeCascade(
       totalDeleted,
       byTable,
       firstStepWrites,
+      firstStepQueryRows,
       firstStepReads,
       maxWritesInStep,
       maxRangesInStep,
@@ -995,6 +1245,12 @@ async function executeCascade(
       invalidFrameRootCount,
       rootGetCount: db.getRootGetCount(),
       concurrentlyDropped,
+      rowsPastByteBudget: db.getRowsPastByteBudget(),
+      maxWorkBytes,
+      largestRowBytes,
+      queryRows: db.getQueryRows(),
+      triggerDeletes: db.getTriggerDeletes(),
+      moved,
       postOrderViolations,
       orphanedRootsWhileBlocked,
       finalSnapshot: db.snapshot(),
@@ -1015,9 +1271,10 @@ oracleProperty({
   owns: ["src/client/walk.ts"],
   law: {
     statement:
-      "For every valid lock-free graph of cascade, setNull, and noAction rules, running the cascade to completion never throws, deletes the exact cascade-reachable set, clears setNull fields pointing at deleted docs, and leaves noAction and unreachable docs untouched.",
-    authority: "README.md:3-5, 52-53; DESIGN.md:143-148",
-    limits: "Excludes pure cycles deeper than 64 frames spanning multiple steps (Decision by Mike Cann, GitHub mikecann, 2026-12-08).",
+      "For every valid lock-free graph of cascade, setNull, and noAction rules, running the cascade to completion never throws, deletes the exact cascade-reachable set, clears setNull fields pointing at deleted docs, and leaves noAction and unreachable docs untouched. A row's restrict reference to itself is not a lock: it goes with the row.",
+    authority:
+      "README.md, opening paragraph and \"Declare the rules\"; DESIGN.md, section \"One step\" (no cursors); Decision by Mike Cann (GitHub mikecann), 2026-12-10: a row that references itself through a restrict field can be deleted",
+    limits: "None known.",
   },
   histories: {
     arbitrary: cleanHistoryArb,
@@ -1027,10 +1284,32 @@ oracleProperty({
       "self-cycle",
       "setNull-and-noAction",
       "concurrent-drop",
+      "self-restrict",
     ],
     runs: 60,
     fixedSeeds: [101],
     constructed: [
+      {
+        name: "member-holding-itself-is-deleted-with-its-workspace",
+        enters: ["row-delete", "self-restrict"],
+        build: (): WalkHistory => ({
+          folders: [{ ws: 1, parentIdx: -1, tag: 1 }],
+          members: [
+            { ws: 0, managerIdx: -1, selfMentor: true },
+            { ws: 1, managerIdx: -1, selfMentor: true },
+          ],
+          notes: [],
+          locks: [],
+          mode: "deleteWorkspace",
+          targetIdx: 0,
+          rangeOp: "lt",
+          rangeBound: 3,
+          budgetWrites: 8,
+          budgetReads: 128,
+          budgetRanges: 16,
+          dropMidWalk: false,
+        }),
+      },
       {
         name: "workspace-cascade-with-setNull-and-noAction",
         enters: ["row-delete", "setNull-and-noAction"],
@@ -1143,6 +1422,10 @@ oracleProperty({
       if (res.concurrentlyDropped > 0) {
         observe("reach", "concurrent-drop");
       }
+      const deletedIds = new Set(modelCleanDelete(plan).deletedIds);
+      if (plan.initial.members.some((m) => m.mentorId === m._id && deletedIds.has(m._id))) {
+        observe("reach", "self-restrict");
+      }
       observe("result", {
         threw: null,
         state: res.state,
@@ -1229,16 +1512,27 @@ oracleProperty({
   owns: ["src/client/walk.ts"],
   law: {
     statement:
-      "For every lock-free graph and every write budget down to 1, multi-step execution reaches the exact same final database state and deleted count as an unlimited single pass.",
-    authority: "README.md:5-8; DESIGN.md:128-148",
-    limits: "Excludes pure cycles deeper than 64 frames spanning multiple steps.",
+      "For every lock-free graph, cycles of any length included, and every write budget down to 1, multi-step execution reaches the exact same final database state and deleted count as an unlimited single pass.",
+    authority:
+      "README.md, opening paragraph; DESIGN.md, section \"One step\"; Decision by Mike Cann (GitHub mikecann), 2026-12-10: fix every real finding of the Agatha report, here finding 13 (a loop longer than the frames one step loads must still be deleted), which lifts the limit adopted on 2026-12-08",
+    limits:
+      "The tight run loads 4 frames and writes once a step; the wide run does everything in one pass. Other budgets are not compared.",
   },
   histories: {
     arbitrary: cleanHistoryArb,
-    states: ["multi-step-budget-1"],
+    states: ["multi-step-budget-1", "cycle-longer-than-the-loaded-frames"],
     runs: 50,
     fixedSeeds: [202],
     constructed: [
+      {
+        name: "ring-of-twelve-folders-with-four-frames-loaded",
+        enters: ["multi-step-budget-1", "cycle-longer-than-the-loaded-frames"],
+        build: (): WalkHistory =>
+          withBase({
+            folders: Array.from({ length: 12 }, (_, i) => ({ ws: 0, parentIdx: (i + 1) % 12, tag: 1 })),
+            notes: [{ folderIdx: 5, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 1 }],
+          }),
+      },
       {
         name: "budget-1-multi-table-tree",
         enters: ["multi-step-budget-1"],
@@ -1273,9 +1567,23 @@ oracleProperty({
   model: (plan) => modelCleanDelete(plan),
   driver: async (plan, observe) => {
     const cleanPlan = { ...plan, dropMidWalk: false };
-    const tight = await executeCascade(cleanPlan, { writes: 1, reads: 64, ranges: 16 }, { maxFrames: 4 });
-    const wide = await executeCascade(cleanPlan, { writes: 500, reads: 8000, ranges: 1000 });
+    const tight = await executeCascade(
+      cleanPlan,
+      { writes: 1, reads: 64, ranges: 16, bytes: UNLIMITED_BYTES },
+      { maxFrames: 4 },
+    );
+    const wide = await executeCascade(cleanPlan, {
+      writes: 500,
+      reads: 8000,
+      ranges: 1000,
+      bytes: UNLIMITED_BYTES,
+    });
     if (tight.totalDeleted >= 2) observe("reach", "multi-step-budget-1");
+    // A ring of folders, all condemned, longer than the 4 frames the tight
+    // run loads plus the one it may push in a step.
+    if (longestFolderRing(cleanPlan.initial.folders, wide.finalSnapshot.folders) > 5) {
+      observe("reach", "cycle-longer-than-the-loaded-frames");
+    }
     observe("compare", {
       tightState: tight.state,
       wideState: wide.state,
@@ -1324,7 +1632,7 @@ oracleProperty({
   law: {
     statement:
       "For every non-root document deleted during a cascade, no surviving document still points at it via a cascade, setNull, or restrict relation at the moment of deletion unless both lie on a cycle.",
-    authority: "DESIGN.md:194, 199-201; README.md:74",
+    authority: "DESIGN.md, section \"Root order\"; README.md, section \"Delete\"",
     limits: "Root documents (the target of delete or deleteRange) are intentionally deleted root-first.",
   },
   histories: {
@@ -1465,7 +1773,7 @@ oracleProperty({
     statement:
       "For every graph with a restrict blocker, a root blocker changes nothing, pausing walk on a nested blocker and resuming the saved stack after clearing that blocker finishes the delete, and a non-leaf deleteRange never leaves an earlier matched root's children orphaned when a later matched root blocks.",
     authority:
-      "README.md:73-77; DESIGN.md:158-163; Decision by Mike Cann (GitHub mikecann), 2026-12-08: process one non-leaf root at a time in deleteRange",
+      "README.md, section \"Delete\"; DESIGN.md, section \"Hard cases\" (restrict); Decision by Mike Cann (GitHub mikecann), 2026-12-08: process one non-leaf root at a time in deleteRange",
     limits:
       "Direct children of a single deleted root may point at that root while its own job runs. Whether step 1 rolls back inline vs persists a background job is owned by `runStep` in `src/client/index.ts` and tested in `example/convex/cascade.test.ts`.",
   },
@@ -1721,8 +2029,9 @@ oracleProperty({
   owns: ["src/client/walk.ts"],
   law: {
     statement:
-      "For every step with write budget W >= 1, read budget >= 2, and range budget R >= 1 + directRestrictRelations (at least 2 on this schema), walk performs at most W writes, pushes at most min(16, W) new frames (0 for leaf range deletes), stops before starting another relation once ranges reach R, stops mid-range-loop once reads reach budget.reads after at least one write, and emits only valid string popped IDs and boolean frame.root flags.",
-    authority: "DESIGN.md:128-141, 253-261; src/client/index.ts:budgetFor",
+      "For every step with write budget W >= 1, read budget >= 2, and range budget R >= 1 + directRestrictRelations (at least 2 on this schema), walk performs at most W writes, pushes at most min(16, W) new frames (0 for leaf range deletes), stops before starting another relation once ranges reach R, reads no more rows for a sweep of a leaf table than the read budget has left and deletes every row it read, and emits only valid string popped IDs and boolean frame.root flags.",
+    authority:
+      "DESIGN.md, sections \"One step\" and \"Decided while building\" (per-step budget); src/client/index.ts:budgetFor; Decision by Mike Cann (GitHub mikecann), 2026-12-10 (fix everything real): a sweep keeps to its read budget by reading fewer rows, where it used to read past the budget and then delete only one",
     limits:
       "Assumes budget.ranges >= 1 + directRestrictRelations (a non-leaf range root always checks its restrict relations before deleting). Job-level error clearing on done is verified in example/convex/cascade.test.ts.",
   },
@@ -1765,7 +2074,7 @@ oracleProperty({
         },
       },
       {
-        name: "leaf-range-stops-after-first-write-when-reads-hit-budget",
+        name: "leaf-range-reads-only-what-the-read-budget-allows",
         enters: ["leaf-range-hits-read-budget"],
         build: (): WalkHistory => ({
           folders: [{ ws: 1, parentIdx: -1, tag: 1 }],
@@ -1952,13 +2261,13 @@ oracleProperty({
     const tightCap = plan.mode === "deleteRangeFolders" ? 3 : 2;
     const tightRangeStep = await executeCascade(
       plan,
-      { writes: plan.budget.writes, reads: 256, ranges: tightCap },
+      { writes: plan.budget.writes, reads: 256, ranges: tightCap, bytes: UNLIMITED_BYTES },
       { maxSteps: 1 },
     );
     // Single step with reads = 1 on workspace->folders verifies `skip` counts only same-table frames.
     const tightReadStep = await executeCascade(
       plan,
-      { writes: plan.budget.writes, reads: 1, ranges: 16 },
+      { writes: plan.budget.writes, reads: 1, ranges: 16, bytes: UNLIMITED_BYTES },
       { maxSteps: 1 },
     );
 
@@ -1996,6 +2305,7 @@ oracleProperty({
     observe("bounds", {
       steps: res.steps,
       firstStepWrites: res.firstStepWrites,
+      firstStepQueryRows: res.firstStepQueryRows,
       maxWritesInStep: res.maxWritesInStep,
       maxRangesInStep: res.maxRangesInStep,
       maxPushedInStep: res.maxPushedInStep,
@@ -2054,12 +2364,20 @@ oracleProperty({
         { actual: out.tightReadStepReads, expected: 1 },
       );
     }
-    if (expected.expectReadCutoff && out.firstStepWrites !== 1) {
+    if (expected.expectReadCutoff && out.firstStepWrites !== plan.budget.reads) {
       return violation(
         "bounds",
-        `leaf range hitting read budget should delete 1 doc in step 1, deleted ${out.firstStepWrites}`,
+        `leaf range hitting read budget should read and delete ${plan.budget.reads} docs in step 1, deleted ${out.firstStepWrites}`,
         "L5-step-bounds",
-        { actual: out.firstStepWrites, expected: 1 },
+        { actual: out.firstStepWrites, expected: plan.budget.reads },
+      );
+    }
+    if (expected.expectReadCutoff && out.firstStepQueryRows !== plan.budget.reads) {
+      return violation(
+        "bounds",
+        `leaf range hitting read budget should read ${plan.budget.reads} docs in step 1, read ${out.firstStepQueryRows}`,
+        "L5-step-bounds",
+        { actual: out.firstStepQueryRows, expected: plan.budget.reads },
       );
     }
     if (expected.expectSingleBatchLeaf && out.firstStepWrites !== expected.matchedLeafNotes) {
@@ -2089,6 +2407,665 @@ oracleProperty({
         trace.map((o) =>
           o.checkpoint === "bounds"
             ? { ...o, value: { ...(o.value as any), maxPushedInStep: 25 } }
+            : o,
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------
+// Law 6: A row the app moves away between steps is no longer part of the delete
+// ---------------------------------------------------------------------------
+
+type MoveHistory = {
+  base: WalkHistory;
+  moveFromStep: number;
+  movePick: number;
+  /** A sweep of every note joins the job when the row is moved. */
+  joinSweep?: boolean;
+  /** The app changes only the reference that condemned the row. */
+  partial?: boolean;
+  /** How many frames a step loads, when fewer than the usual 64. */
+  maxFrames?: number;
+};
+type MovePlan = {
+  plan: ResolvedPlan;
+  move: { fromStep: number; pick: number; joinSweep?: boolean; partial?: boolean };
+  maxFrames?: number;
+};
+
+function withBase(base: Partial<WalkHistory>): WalkHistory {
+  return {
+    folders: [{ ws: 0, parentIdx: -1, tag: 1 }],
+    members: [],
+    notes: [],
+    locks: [],
+    mode: "deleteWorkspace",
+    targetIdx: 0,
+    rangeOp: "lt",
+    rangeBound: 3,
+    budgetWrites: 1,
+    budgetReads: 128,
+    budgetRanges: 16,
+    dropMidWalk: false,
+    ...base,
+  };
+}
+
+/** Length of the longest parent ring among the folders that `after` no longer has. */
+function longestFolderRing(before: ReadonlyArray<FolderRow>, after: ReadonlyArray<FolderRow>): number {
+  const kept = new Set(after.map((f) => f._id));
+  const parentOf = new Map(before.map((f) => [f._id, f.parentId]));
+  let longest = 0;
+  for (const start of before) {
+    if (kept.has(start._id)) continue;
+    let at: string | null | undefined = start.parentId;
+    for (let length = 1; at && length <= before.length; length++) {
+      if (at === start._id) {
+        longest = Math.max(longest, length);
+        break;
+      }
+      at = parentOf.get(at);
+    }
+  }
+  return longest;
+}
+
+/** Rows the first snapshot has and the second lacks. */
+function idsMissing(before: DbSnapshot, after: DbSnapshot): string[] {
+  const alive = new Set(
+    [after.workspaces, after.members, after.folders, after.notes, after.locks].flatMap((rows) =>
+      rows.map((r) => r._id),
+    ),
+  );
+  return [before.workspaces, before.members, before.folders, before.notes, before.locks]
+    .flatMap((rows) => rows.map((r) => r._id))
+    .filter((id) => !alive.has(id));
+}
+
+oracleProperty({
+  id: "cascade-moved-rows-survive",
+  owns: ["src/client/walk.ts"],
+  law: {
+    statement:
+      "For every lock-free delete that spans several steps, and every saved row the app re-points between two steps, the delete finishes exactly as a fresh delete would from the database as it stood after the move: a row moved to a surviving parent survives with every row still reachable only through it, and a row that another reference still ties to what is being deleted goes with it, however few frames a step loads. A second delete that joined the job at that moment, queued under the job's stack, still does all of its own work.",
+    authority:
+      "Decision by Mike Cann (GitHub mikecann), 2026-12-10: a row moved to a live parent during a background delete is not deleted, and neither is anything queued under it; README.md, \"Delete\": a document goes only after everything pointing at it is gone",
+    limits:
+      "The app moves one row, once, among the frames the next step loads: out of every cascade relation, or only out of the one that condemned it. A moved ancestor below the frames a step loads is noticed only when the stack shrinks back to it.",
+  },
+  histories: {
+    arbitrary: fc.record(
+      {
+        base: cleanHistoryArb,
+        moveFromStep: fc.integer({ min: 2, max: 6 }),
+        movePick: fc.integer({ min: 0, max: 7 }),
+        joinSweep: fc.boolean(),
+        partial: fc.boolean(),
+        maxFrames: fc.integer({ min: 2, max: 5 }),
+      },
+      { requiredKeys: ["base", "moveFromStep", "movePick"] },
+    ),
+    states: [
+      "moved-row",
+      "moved-row-with-queued-descendants",
+      "moved-row-above-a-joined-sweep-with-work",
+      "row-still-condemned-after-a-partial-move-with-frames-below-the-loaded-ones",
+    ],
+    runs: 60,
+    fixedSeeds: [606],
+    constructed: [
+      {
+        name: "parent-folder-moved-while-its-child-is-queued",
+        enters: ["moved-row", "moved-row-with-queued-descendants"],
+        build: (): MoveHistory => ({
+          base: withBase({
+            folders: [
+              { ws: 0, parentIdx: -1, tag: 1 },
+              { ws: 1, parentIdx: 0, tag: 2 },
+            ],
+            notes: [
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 1 },
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 2 },
+            ],
+          }),
+          moveFromStep: 4,
+          movePick: 0,
+        }),
+      },
+      {
+        name: "folder-moved-while-a-sweep-of-its-notes-joins-the-job",
+        enters: ["moved-row", "moved-row-above-a-joined-sweep-with-work"],
+        build: (): MoveHistory => ({
+          base: withBase({
+            folders: [
+              { ws: 0, parentIdx: -1, tag: 1 },
+              { ws: 1, parentIdx: 0, tag: 2 },
+            ],
+            notes: [
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 1 },
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 2 },
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 3 },
+            ],
+          }),
+          moveFromStep: 4,
+          movePick: 0,
+          joinSweep: true,
+        }),
+      },
+      {
+        // The folder loses its parent and keeps its workspace, the deleted
+        // one. Its frame is dropped, and the same step then finds it again
+        // under the workspace while the job still has that frame saved.
+        name: "folder-taken-from-its-parent-but-not-its-workspace-above-a-joined-sweep",
+        enters: [
+          "moved-row",
+          "row-still-condemned-after-a-partial-move-with-frames-below-the-loaded-ones",
+        ],
+        build: (): MoveHistory => ({
+          base: withBase({
+            folders: [
+              { ws: 0, parentIdx: -1, tag: 1 },
+              { ws: 0, parentIdx: 0, tag: 2 },
+            ],
+            notes: [
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 1 },
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 2 },
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 3 },
+            ],
+            budgetWrites: 2,
+          }),
+          moveFromStep: 2,
+          movePick: 1,
+          joinSweep: true,
+          partial: true,
+          maxFrames: 3,
+        }),
+      },
+      {
+        name: "innermost-folder-moved-with-notes-left",
+        enters: ["moved-row"],
+        build: (): MoveHistory => ({
+          base: withBase({
+            folders: [
+              { ws: 0, parentIdx: -1, tag: 1 },
+              { ws: 1, parentIdx: 0, tag: 2 },
+            ],
+            notes: [
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 1 },
+              { folderIdx: 1, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 2 },
+            ],
+          }),
+          moveFromStep: 4,
+          movePick: 1,
+        }),
+      },
+    ],
+  },
+  resolve: (h: MoveHistory): MovePlan => {
+    // Small write budgets keep rows saved on the stack between steps.
+    const plan = resolveHistory({ ...h.base, dropMidWalk: false });
+    return {
+      plan: { ...plan, budget: { ...plan.budget, writes: Math.min(plan.budget.writes, 3) } },
+      move: {
+        fromStep: h.moveFromStep,
+        pick: h.movePick,
+        joinSweep: h.joinSweep,
+        partial: h.partial,
+      },
+      maxFrames: h.maxFrames,
+    };
+  },
+  // Without a move the delete is the clean one. With one, the check restarts
+  // this same rule from the database the driver saw right after the move.
+  model: ({ plan }) => modelCleanDelete(plan),
+  driver: async ({ plan, move, maxFrames }, observe) => {
+    try {
+      const res = await executeCascade(plan, plan.budget, { move, maxFrames });
+      if (res.moved) observe("reach", "moved-row");
+      if (res.moved && res.moved.queuedAbove > 0) {
+        observe("reach", "moved-row-with-queued-descendants");
+      }
+      // The joined sweep has work only it would do: notes the first delete,
+      // restarted after the move, leaves alone.
+      if (
+        res.moved?.joinedSweep &&
+        modelCleanDelete(plan, {
+          snapshot: res.moved.snapshot,
+          alreadyDeleted: idsMissing(plan.initial, res.moved.snapshot),
+        }).finalSnapshot.notes.length > 0
+      ) {
+        observe("reach", "moved-row-above-a-joined-sweep-with-work");
+      }
+      if (
+        res.moved?.framesBelowWindow &&
+        move.partial &&
+        modelCleanDelete(plan, {
+          snapshot: res.moved.snapshot,
+          alreadyDeleted: idsMissing(plan.initial, res.moved.snapshot),
+        }).deletedIds.includes(res.moved.id)
+      ) {
+        observe(
+          "reach",
+          "row-still-condemned-after-a-partial-move-with-frames-below-the-loaded-ones",
+        );
+      }
+      observe("result", {
+        threw: null,
+        state: res.state,
+        moved: res.moved,
+        finalSnapshot: res.finalSnapshot,
+      });
+    } catch (err) {
+      observe("result", {
+        threw: err instanceof Error ? err.message : String(err),
+        state: "threw",
+        moved: null,
+        finalSnapshot: null,
+      });
+    }
+  },
+  check: ({ plan }, observations, expected) => {
+    const out = observations.find((o) => o.checkpoint === "result")?.value as any;
+    if (!out) return violation("result", "missing result observation", "L6-moved-rows-survive");
+    if (out.threw !== null) {
+      return violation("result", `unexpected throw: ${out.threw}`, "L6-moved-rows-survive");
+    }
+    const moved = out.moved as RunSummary["moved"];
+    const afterMove = moved
+      ? modelCleanDelete(plan, {
+          snapshot: moved.snapshot,
+          alreadyDeleted: idsMissing(plan.initial, moved.snapshot),
+        }).finalSnapshot
+      : expected.finalSnapshot;
+    // A sweep that joined the job takes every note, whoever they belong to.
+    const want = moved?.joinedSweep ? { ...afterMove, notes: [] } : afterMove;
+    return (
+      differs("result", "L6-moved-rows-survive", out.state, "done", "cascade did not finish") ??
+      differs(
+        "result",
+        "L6-moved-rows-survive",
+        out.finalSnapshot,
+        want,
+        "final database is not what a fresh delete from the post-move database leaves",
+      ) ??
+      pass
+    );
+  },
+  calibrations: [
+    {
+      name: "rejects-deleting-the-moved-folder-and-what-is-under-it",
+      law: "L6-moved-rows-survive",
+      history: { constructed: "parent-folder-moved-while-its-child-is-queued" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as any),
+                  finalSnapshot: { ...(o.value as any).finalSnapshot, folders: [], notes: [] },
+                },
+              }
+            : o,
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------
+// Law 7: A trigger that removes a queued sibling does not break the delete
+// ---------------------------------------------------------------------------
+
+oracleProperty({
+  id: "cascade-trigger-removes-sibling",
+  owns: ["src/client/walk.ts"],
+  law: {
+    statement:
+      "For every lock-free workspace delete, and every sweep of all notes, in an app whose trigger deletes the next note in the same folder whenever a note is written, the delete never throws and leaves exactly what it leaves without the trigger.",
+    authority:
+      "Decision by Mike Cann (GitHub mikecann), 2026-12-10: a trigger that deletes a sibling row must not make the delete throw",
+    limits:
+      "The trigger only removes rows the delete would remove anyway (every folder is in the deleted workspace) and only leaf rows; a trigger that deletes a row with children of its own orphans them, as any direct delete does.",
+  },
+  histories: {
+    arbitrary: cleanHistoryArb,
+    states: [
+      "trigger-removed-a-row-read-for-delete",
+      "trigger-removed-a-row-read-for-setNull",
+      "trigger-removed-a-row-read-by-a-sweep",
+    ],
+    runs: 60,
+    fixedSeeds: [707],
+    constructed: [
+      {
+        name: "three-notes-in-one-folder",
+        enters: ["trigger-removed-a-row-read-for-delete"],
+        build: (): WalkHistory =>
+          withBase({
+            notes: [
+              { folderIdx: 0, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 1 },
+              { folderIdx: 0, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 2 },
+              { folderIdx: 0, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 3 },
+            ],
+            budgetWrites: 8,
+          }),
+      },
+      {
+        name: "sweep-over-three-notes-in-one-folder",
+        enters: ["trigger-removed-a-row-read-by-a-sweep"],
+        build: (): WalkHistory =>
+          withBase({
+            mode: "deleteRangeNotes",
+            notes: [
+              { folderIdx: 0, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 1 },
+              { folderIdx: 0, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 2 },
+              { folderIdx: 0, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 3 },
+            ],
+            budgetWrites: 8,
+          }),
+      },
+      {
+        name: "two-notes-by-one-author-in-one-folder",
+        enters: ["trigger-removed-a-row-read-for-setNull"],
+        build: (): WalkHistory =>
+          withBase({
+            members: [{ ws: 0, managerIdx: -1 }],
+            notes: [
+              { folderIdx: 0, authorIdx: 0, backupIdx: -1, auditIdx: -1, tag: 1 },
+              { folderIdx: 0, authorIdx: 0, backupIdx: -1, auditIdx: -1, tag: 2 },
+            ],
+            budgetWrites: 8,
+          }),
+      },
+    ],
+  },
+  // Every folder sits in the deleted workspace, or the sweep covers every
+  // note, so every note is condemned and the trigger never removes a row that
+  // should have survived.
+  resolve: (h: WalkHistory) =>
+    resolveHistory({
+      ...h,
+      ...(h.mode === "deleteRangeNotes"
+        ? { rangeOp: "gte", rangeBound: 0 }
+        : { mode: "deleteWorkspace", targetIdx: 0 }),
+      folders: h.folders.map((f) => ({ ...f, ws: 0 })),
+      dropMidWalk: false,
+    }),
+  model: (plan) => modelCleanDelete(plan),
+  driver: async (plan, observe) => {
+    const notesIn = (folderId: string) => plan.initial.notes.filter((n) => n.folderId === folderId);
+    const target = new Set(
+      plan.initial.members.filter((m) => m.workspaceId === plan.targetId).map((m) => m._id),
+    );
+    const sharedFolder =
+      plan.budget.writes >= 2 && plan.initial.folders.some((f) => notesIn(f._id).length >= 2);
+    if (sharedFolder && plan.mode === "deleteWorkspace") {
+      observe("reach", "trigger-removed-a-row-read-for-delete");
+    }
+    if (sharedFolder && plan.mode === "deleteRangeNotes") {
+      observe("reach", "trigger-removed-a-row-read-by-a-sweep");
+    }
+    // Two notes of one folder that the same deleted member authored: clearing
+    // the first makes the trigger delete the second, already read for clearing.
+    if (
+      plan.budget.writes >= 2 &&
+      plan.initial.folders.some((f) =>
+        [...target].some(
+          (id) => notesIn(f._id).filter((n) => n.authorId === id || n.backupId === id).length >= 2,
+        ),
+      )
+    ) {
+      observe("reach", "trigger-removed-a-row-read-for-setNull");
+    }
+    try {
+      const res = await executeCascade(plan, plan.budget, { siblingTrigger: true });
+      observe("result", { threw: null, state: res.state, finalSnapshot: res.finalSnapshot });
+    } catch (err) {
+      observe("result", {
+        threw: err instanceof Error ? err.message : String(err),
+        state: "threw",
+        finalSnapshot: null,
+      });
+    }
+  },
+  check: (_plan, observations, expected) => {
+    const out = observations.find((o) => o.checkpoint === "result")?.value as any;
+    if (!out) return violation("result", "missing result observation", "L7-trigger-removes-sibling");
+    if (out.threw !== null) {
+      return violation("result", `delete threw: ${out.threw}`, "L7-trigger-removes-sibling");
+    }
+    return (
+      differs("result", "L7-trigger-removes-sibling", out.state, "done", "cascade did not finish") ??
+      differs(
+        "result",
+        "L7-trigger-removes-sibling",
+        out.finalSnapshot,
+        expected.finalSnapshot,
+        "final database differs from the delete without the trigger",
+      ) ??
+      pass
+    );
+  },
+  calibrations: [
+    {
+      name: "rejects-a-delete-that-threw",
+      law: "L7-trigger-removes-sibling",
+      history: { constructed: "three-notes-in-one-folder" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? { ...o, value: { threw: "delete missing notes:note:1", state: "threw", finalSnapshot: null } }
+            : o,
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------
+// Law 8: A step stops reading once it has read its byte budget
+// ---------------------------------------------------------------------------
+
+type ByteHistory = { base: WalkHistory; budgetBytes: number };
+
+oracleProperty({
+  id: "cascade-byte-budget",
+  owns: ["src/client/walk.ts"],
+  law: {
+    statement:
+      "For every lock-free delete and every byte budget of at least 1, once the rows a step's queries have returned add up to the budget, no query returns that step another row; everything a step reads beyond re-checking its saved rows, counted as Convex counts it (each row a query returns, each read by id, and the row every patch or delete reads first), stays within the budget plus three reads of one row; a sweep of a table nothing points at deletes every row it reads, so no row is read by two steps; and the delete still finishes with the same final database as with an unlimited budget.",
+    authority:
+      "README.md, opening paragraph (a parent of any size); DESIGN.md, section \"One step\" (about 4 MiB read per step); Decision by Mike Cann (GitHub mikecann), 2026-12-10: large documents must not make a parent impossible to delete",
+    limits:
+      "Rows already on the path of a cycle are read past whatever the budget, so the bounds are checked on graphs without folder cycles. Re-checking the rows a step had saved is outside the budget: it costs one read of each, every step. The read and range budgets are set high here, so only bytes cut a step short.",
+  },
+  histories: {
+    arbitrary: fc.record({
+      base: cleanHistoryArb,
+      budgetBytes: fc.integer({ min: 1, max: 2000 }),
+    }),
+    states: ["byte-budget-ends-a-step-early"],
+    runs: 60,
+    fixedSeeds: [808],
+    constructed: [
+      {
+        name: "six-notes-under-one-folder-with-room-for-two",
+        enters: ["byte-budget-ends-a-step-early"],
+        build: (): ByteHistory => ({
+          base: withBase({
+            notes: [1, 2, 3, 4, 5, 6].map((tag) => ({
+              folderIdx: 0,
+              authorIdx: -1,
+              backupIdx: -1,
+              auditIdx: -1,
+              tag,
+            })),
+            budgetWrites: 32,
+          }),
+          budgetBytes: 150,
+        }),
+      },
+      {
+        name: "twelve-notes-under-one-folder-with-room-for-about-three",
+        enters: ["byte-budget-ends-a-step-early"],
+        build: (): ByteHistory => ({
+          base: withBase({
+            notes: Array.from({ length: 12 }, (_, i) => ({
+              folderIdx: 0,
+              authorIdx: -1,
+              backupIdx: -1,
+              auditIdx: -1,
+              tag: i % 7,
+            })),
+            budgetWrites: 32,
+          }),
+          budgetBytes: 600,
+        }),
+      },
+      {
+        name: "twelve-notes-under-one-folder-with-room-for-about-seven",
+        enters: ["byte-budget-ends-a-step-early"],
+        build: (): ByteHistory => ({
+          base: withBase({
+            notes: Array.from({ length: 12 }, (_, i) => ({
+              folderIdx: 0,
+              authorIdx: -1,
+              backupIdx: -1,
+              auditIdx: -1,
+              tag: i % 7,
+            })),
+            budgetWrites: 32,
+          }),
+          budgetBytes: 2000,
+        }),
+      },
+      {
+        name: "sweep-of-twelve-notes-with-room-for-about-three",
+        enters: ["byte-budget-ends-a-step-early"],
+        build: (): ByteHistory => ({
+          base: withBase({
+            notes: Array.from({ length: 12 }, (_, i) => ({
+              folderIdx: 0,
+              authorIdx: -1,
+              backupIdx: -1,
+              auditIdx: -1,
+              tag: i % 7,
+            })),
+            mode: "deleteRangeNotes",
+            rangeOp: "gte",
+            rangeBound: 0,
+            budgetWrites: 32,
+          }),
+          budgetBytes: 600,
+        }),
+      },
+      {
+        name: "budget-of-exactly-two-notes",
+        enters: ["byte-budget-ends-a-step-early"],
+        build: (): ByteHistory => {
+          const base = withBase({
+            notes: [1, 2, 3, 4].map((tag) => ({
+              folderIdx: 0,
+              authorIdx: -1,
+              backupIdx: -1,
+              auditIdx: -1,
+              tag,
+            })),
+            mode: "deleteRangeNotes",
+            rangeOp: "gte",
+            rangeBound: 0,
+            budgetWrites: 32,
+          });
+          const notes = resolveHistory(base).initial.notes;
+          // The driver's rows carry `_creationTime` too.
+          const size = (n: NoteRow) => getDocumentSize({ ...n, _creationTime: 1 });
+          return { base, budgetBytes: size(notes[0]) + size(notes[1]) };
+        },
+      },
+    ],
+  },
+  resolve: (h: ByteHistory) => {
+    const plan = resolveHistory({ ...h.base, dropMidWalk: false });
+    return { ...plan, budget: { ...plan.budget, reads: 8000, ranges: 1000, bytes: h.budgetBytes } };
+  },
+  model: (plan) => ({
+    ...modelCleanDelete(plan),
+    acyclic: !plan.initial.folders.some(
+      (f) => f.parentId && inSameFolderCycle(plan.initial.folders, f._id, f.parentId),
+    ),
+  }),
+  driver: async (plan, observe) => {
+    const chainedRange = plan.mode === "deleteRangeFolders" || plan.mode === "deleteRangeNotes";
+    const tight = await executeCascade(plan, plan.budget, { chainedRange, maxSteps: 2000 });
+    const roomy = await executeCascade(
+      plan,
+      { ...plan.budget, bytes: UNLIMITED_BYTES },
+      { chainedRange, maxSteps: 2000 },
+    );
+    if (tight.steps > roomy.steps) observe("reach", "byte-budget-ends-a-step-early");
+    observe("result", {
+      state: tight.state,
+      rowsPastByteBudget: tight.rowsPastByteBudget,
+      workBytesOverBound: Math.max(
+        0,
+        tight.maxWorkBytes - (plan.budget.bytes + 3 * tight.largestRowBytes),
+      ),
+      // In a sweep of notes, which nothing points at, every row a query
+      // returns is deleted: more rows read than deleted means some were read twice.
+      sweepRowsReadAgain:
+        plan.mode === "deleteRangeNotes" ? tight.queryRows - tight.totalDeleted : 0,
+      finalSnapshot: tight.finalSnapshot,
+    });
+  },
+  check: (_plan, observations, expected) => {
+    const out = observations.find((o) => o.checkpoint === "result")?.value as any;
+    if (!out) return violation("result", "missing result observation", "L8-byte-budget");
+    return (
+      differs("result", "L8-byte-budget", out.state, "done", "cascade did not finish") ??
+      differs(
+        "result",
+        "L8-byte-budget",
+        out.finalSnapshot,
+        expected.finalSnapshot,
+        "final database differs from the unlimited-budget delete",
+      ) ??
+      (expected.acyclic
+        ? differs(
+            "result",
+            "L8-byte-budget",
+            out.rowsPastByteBudget,
+            0,
+            "a query returned rows after the step had read its byte budget",
+          )
+        : undefined) ??
+      (expected.acyclic
+        ? differs(
+            "result",
+            "L8-byte-budget",
+            out.workBytesOverBound,
+            0,
+            "a step read more than its byte budget plus three reads of a row, beyond re-checking its saved rows",
+          )
+        : undefined) ??
+      differs(
+        "result",
+        "L8-byte-budget",
+        out.sweepRowsReadAgain,
+        0,
+        "a sweep read rows it did not delete, so a later step read them again",
+      ) ??
+      pass
+    );
+  },
+  calibrations: [
+    {
+      name: "rejects-reading-past-the-byte-budget",
+      law: "L8-byte-budget",
+      history: { constructed: "six-notes-under-one-folder-with-room-for-two" },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === "result"
+            ? { ...o, value: { ...(o.value as any), rowsPastByteBudget: 4 } }
             : o,
         ),
     },

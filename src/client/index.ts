@@ -15,12 +15,13 @@ import {
   type IndexRangeBuilder,
   type IndexRange,
 } from "convex/server";
-import { ConvexError, v, type GenericId, type Infer } from "convex/values";
+import { ConvexError, convexToJson, v, type GenericId, type Infer, type Value } from "convex/values";
 import type { ComponentApi } from "../component/_generated/component.js";
 import {
   vTarget,
   type BlockedBy,
   type Counts,
+  type Frame,
   type Status,
   type Target,
 } from "../component/shared.js";
@@ -43,9 +44,28 @@ export type { CascadeRules, OnDelete, RuleSpec } from "./rules.js";
 export { vBlockedBy, vStatus, type BlockedBy, type Status } from "../component/shared.js";
 export { DirectDeleteError, isDirectDeleteError, type ProtectedRelationSummary };
 
+/**
+ * Document data one step may read. Convex fails a transaction at 16 MiB, and
+ * the first step shares that with whatever the caller's mutation has read.
+ * Convex counts a document each time it is read, and patching or deleting one
+ * reads it too, so a row about to be written counts three times: the query,
+ * the re-read just before the write, and the write. A step stops at the first
+ * row that takes it past this, so it can run over by three reads of one
+ * document (3 MiB at most). Re-checking the rows saved by earlier steps is
+ * never skipped, and comes out of the same budget. What the app's triggers
+ * and wrappers read is not seen here: convex-helpers Triggers reads the row
+ * once more for a delete and twice for a patch.
+ */
+const STEP_BYTES = 4 << 20;
+
 /** Small deletes finish inside this budget, atomically with the caller. */
 function inlineBudgetFor(maxRelations: number): Budget {
-  return { writes: 128, reads: 2048, ranges: Math.max(256, maxRelations + 4) };
+  return {
+    writes: 128,
+    reads: 2048,
+    ranges: Math.max(256, maxRelations + 4),
+    bytes: STEP_BYTES,
+  };
 }
 /** How many of a job's stack frames one step loads. */
 const MAX_FRAMES = 64;
@@ -64,10 +84,26 @@ const vStepArgs = {
 
 /** Convex validator for the return value of `cascade.delete` and `cascade.deleteRange`. */
 export const vDeleteResult = v.object({
-  status: v.union(v.literal("done"), v.literal("running"), v.literal("skipped")),
+  /**
+   * - `done`: everything was deleted in this transaction.
+   * - `running`: a background job (`jobId`) is carrying on.
+   * - `blocked` / `failed`: the background job (`jobId`) that owns this delete
+   *   has stopped and needs `cascade.retry` or `cascade.cancel`.
+   * - `skipped`: there was nothing to delete.
+   */
+  status: v.union(
+    v.literal("done"),
+    v.literal("running"),
+    v.literal("blocked"),
+    v.literal("failed"),
+    v.literal("skipped"),
+  ),
   jobId: v.optional(v.string()),
+  /** Rows this call deleted itself, before any background work. */
   deleted: v.number(),
   nulled: v.number(),
+  /** `deleted`, split by table. */
+  byTable: v.record(v.string(), v.number()),
 });
 
 const vStepResult = vDeleteResult;
@@ -92,13 +128,24 @@ function budgetFor(batchSize: number, maxRelations: number): Budget {
     writes: batchSize,
     reads: Math.max(64, batchSize * 16),
     ranges: Math.max(16, maxRelations + 4, batchSize * 2),
+    bytes: STEP_BYTES,
   };
 }
 
+/**
+ * What one job at a time works on: a row, or the sweeps of one index. Sweeps
+ * whose `eq` bounds differ match different rows (one user's, another's), so
+ * each gets a job of its own and neither waits for the other. Sweeps that
+ * differ only in a `lt` or `gt` bound share one, so a cron with a moving
+ * cutoff doesn't pile up jobs over the same rows.
+ */
 function dedupKey(target: Target) {
-  return target.kind === "row"
-    ? `row:${target.id}`
-    : `range:${target.table}:${target.index}`;
+  if (target.kind === "row") return `row:${target.id}`;
+  const fixed = target.ops
+    .filter((o) => o.op === "eq")
+    .map(({ field, value }) => ({ field, value }));
+  const key = `range:${target.table}:${target.index}`;
+  return fixed.length === 0 ? key : `${key}:${JSON.stringify(convexToJson(fixed as Value))}`;
 }
 
 type StepMutation = RegisteredMutation<"internal", StepArgs, Promise<DeleteResult>>;
@@ -122,7 +169,9 @@ type RunQueryCtx = Pick<GenericQueryCtx<GenericDataModel>, "runQuery">;
  * export const cascade = rules.client(internal.cascade.step);
  * ```
  *
- * Every `v.id` field needs a rule (`"noAction"` to opt out), and each one
+ * Every field that holds an id of one of your tables needs a rule (`"noAction"`
+ * to opt out, and the only choice for ids held any other way than one `v.id`),
+ * and each one
  * that acts needs an index starting with the field. Both are checked here,
  * when the module loads.
  */
@@ -176,14 +225,31 @@ async function runStep(
   if (args.start) {
     const { target, stepHandle, metadata } = args.start;
     const key = dedupKey(target);
-    const existing = await ctx.runQuery(component.jobs.active, { dedupKey: key });
-    if (existing) return { status: "running", jobId: existing, deleted: 0, nulled: 0 };
+    const zero: Counts = { deleted: 0, nulled: 0, byTable: {} };
+    /** Hands `frames` to the job for this key (a new one, or the active one) and reports its real state. */
+    const handOver = async (frames: Frame[], counts: Counts): Promise<DeleteResult> => {
+      const jobId = await ctx.runMutation(component.jobs.start, {
+        target,
+        dedupKey: key,
+        stepHandle,
+        frames,
+        counts,
+        metadata,
+      });
+      const job = await ctx.runQuery(component.jobs.status, { jobId });
+      return { status: job!.state as "running" | "blocked" | "failed", jobId, ...counts };
+    };
+    if (await ctx.runQuery(component.jobs.active, { dedupKey: key })) {
+      // A job already owns this key. A row's job has the whole subtree; a
+      // sweep takes on this call's range too, so no caller's rows are dropped.
+      return await handOver(target.kind === "range" ? [{ ...target }] : [], zero);
+    }
 
     const stack: StackEntry[] = [];
     const counts: Counts = { deleted: 0, nulled: 0, byTable: {} };
     if (target.kind === "row") {
       const doc = await db.get(target.table as any, target.id as any);
-      if (!doc) return { status: "skipped", deleted: 0, nulled: 0 };
+      if (!doc) return { status: "skipped", deleted: 0, nulled: 0, byTable: {} };
       const blockedBy = await rootBlocker(db, plan, target.table, target.id);
       if (blockedBy) throw restrictedError(blockedBy);
       // Root first: the row the app deleted goes now; what's under it follows.
@@ -197,9 +263,7 @@ async function runStep(
       stack.push({ frame: { ...target } });
     }
 
-    const r = await walk(db, plan, stack, inlineBudgetFor(plan.maxRelations), {
-      hasMoreBelow: false,
-    });
+    const r = await walk(db, plan, stack, inlineBudgetFor(plan.maxRelations));
     // In the first transaction a restrict anywhere rolls the whole delete back.
     if (r.blockedBy) throw restrictedError(r.blockedBy);
     const total = {
@@ -211,17 +275,15 @@ async function runStep(
       total.byTable[t] = (total.byTable[t] ?? 0) + n;
     }
     if (r.stack.length === 0) {
-      return { status: "done", deleted: total.deleted, nulled: total.nulled };
+      return { status: "done", ...total };
     }
-    const jobId = await ctx.runMutation(component.jobs.start, {
-      target,
-      dedupKey: key,
-      stepHandle,
-      frames: r.stack.map((e) => e.frame),
-      counts: total,
-      metadata,
-    });
-    return { status: "running", jobId, deleted: total.deleted, nulled: total.nulled };
+    // A trigger fired by this step may have started a job for the same key
+    // in the meantime; `start` adds this step's ranges and root rows to it
+    // rather than dropping them.
+    return await handOver(
+      r.stack.map((e) => e.frame),
+      total,
+    );
   }
 
   if (args.jobId === undefined || args.gen === undefined) {
@@ -232,11 +294,18 @@ async function runStep(
     gen: args.gen,
     maxFrames: MAX_FRAMES,
   });
-  if (!job) return { status: "skipped", deleted: 0, nulled: 0 };
+  if (!job) return { status: "skipped", deleted: 0, nulled: 0, byTable: {} };
   const stack: StackEntry[] = job.frames.map((f) => ({ frame: f.frame, frameId: f.frameId }));
-  const r = await walk(db, plan, stack, budgetFor(job.batchSize, plan.maxRelations), {
-    hasMoreBelow: job.hasMoreBelow,
-  });
+  const jobId = args.jobId;
+  const r = await walk(
+    db,
+    plan,
+    stack,
+    budgetFor(job.batchSize, plan.maxRelations),
+    job.hasMoreBelow
+      ? (table, id) => ctx.runQuery(component.jobs.hasRow, { jobId, rowKey: `${table}:${id}` })
+      : undefined,
+  );
   const state = await ctx.runMutation(component.jobs.commit, {
     jobId: args.jobId,
     gen: args.gen,
@@ -246,10 +315,10 @@ async function runStep(
     blockedBy: r.blockedBy,
   });
   return {
-    status: state === "done" ? "done" : "running",
+    // A background step reports where it left the job: done, blocked, failed or still running.
+    status: state === "canceled" ? "skipped" : state,
     jobId: args.jobId,
-    deleted: r.counts.deleted,
-    nulled: r.counts.nulled,
+    ...r.counts,
   };
 }
 
@@ -311,8 +380,11 @@ export class Cascade<DM extends GenericDataModel> {
    *   (q) => q.lt("createdAt", Date.now() - 30 * DAY));
    * ```
    *
-   * While a sweep of the same table and index is running, another call
-   * just returns that job.
+   * One job at a time sweeps a table and index with the same `q.eq(...)`
+   * values. A call made while that job is active adds its range to the job
+   * and returns it, with the job's real state: `running`, or `blocked` /
+   * `failed` if it needs `retry` first. Calls whose `q.eq(...)` values differ
+   * run as separate jobs.
    */
   async deleteRange<
     T extends TableNamesInDataModel<DM>,

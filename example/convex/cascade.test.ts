@@ -1,8 +1,10 @@
 /// <reference types="vite/client" />
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { isRestrictedError } from "@convex-dev/cascade-delete";
+import { createFunctionHandle } from "convex/server";
 import { api, components, internal } from "./_generated/api";
 import { initConvexTest } from "./setup.test";
+import { testHooks } from "./triggers";
 
 const TABLES = [
   "workspaces",
@@ -41,6 +43,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  delete testHooks.onEventDelete;
 });
 
 describe("small deletes", () => {
@@ -76,6 +79,14 @@ describe("small deletes", () => {
     expect(r.jobId).toBeUndefined();
     // 1 workspace + 2 users + 2 channels + 6 messages + 6 reactions + 3 folders
     expect(r.deleted).toBe(20);
+    expect(r.byTable).toEqual({
+      workspaces: 1,
+      users: 2,
+      channels: 2,
+      messages: 6,
+      reactions: 6,
+      folders: 3,
+    });
     // Users go before channels, so their messages are nulled before they're deleted.
     expect(r.nulled).toBe(7);
 
@@ -175,6 +186,58 @@ describe("big deletes", () => {
     await settle(t);
   });
 
+  test("a row moved out from under the parent mid-delete is kept, with its children", async () => {
+    const t = initConvexTest();
+    const { rootId, subId } = await t.run(async (ctx) => {
+      const rootId = await ctx.db.insert("fsFolders", { name: "root", parentId: null });
+      const subId = await ctx.db.insert("fsFolders", { name: "sub", parentId: rootId });
+      for (let i = 0; i < 300; i++) {
+        await ctx.db.insert("fsFiles", { name: `file ${i}`, folderId: subId });
+      }
+      return { rootId, subId };
+    });
+    const r = await t.mutation(api.fs.deleteFolder, { id: rootId });
+    expect(r.status).toBe("running");
+    // The app moves the half-emptied folder to the top level before the next step.
+    const kept = await t.run(async (ctx) => {
+      await ctx.db.patch("fsFolders", subId, { parentId: null });
+      return (await ctx.db.query("fsFiles").collect()).length;
+    });
+    expect(kept).toBeGreaterThan(0);
+    await settle(t);
+
+    const job = await t.query(components.cascadeDelete.jobs.status, { jobId: r.jobId! });
+    expect(job?.state).toBe("done");
+    expect(await t.run((ctx) => ctx.db.get("fsFolders", subId))).not.toBeNull();
+    expect(await t.run(async (ctx) => (await ctx.db.query("fsFiles").collect()).length)).toBe(kept);
+  });
+
+  test("a trigger that deletes another row the delete was about to reach doesn't break it", async () => {
+    const t = initConvexTest();
+    const a = await t.mutation(internal.seed.workspace, {
+      name: "a",
+      users: 1,
+      channels: 0,
+      messagesPerChannel: 0,
+    });
+    const [userId] = a.userIds;
+    await t.run(async (ctx) => {
+      for (const kind of ["killer", "killer", "victim", "victim"]) {
+        await ctx.db.insert("events", { kind, at: 0, userId });
+      }
+    });
+    testHooks.onEventDelete = async (ctx, event) => {
+      if (event.kind !== "killer") return;
+      const victim = (await ctx.db.query("events").withIndex("by_userId", (q) => q.eq("userId", event.userId)).collect()).find(
+        (e) => e.kind === "victim",
+      );
+      if (victim) await ctx.db.delete("events", victim._id);
+    };
+    const r = await t.mutation(api.workspaces.remove, { id: a.workspaceId });
+    expect(r.status).toBe("done");
+    expect(await counts(t)).toMatchObject({ workspaces: 0, users: 0, events: 0 });
+  });
+
   test("rows added under a parent mid-delete are swept up too", async () => {
     const t = initConvexTest();
     const a = await t.mutation(internal.seed.workspace, {
@@ -242,6 +305,9 @@ describe("restrict", () => {
     expect(await t.run((ctx) => ctx.db.get("users", blocker))).not.toBeNull();
     expect(await t.run((ctx) => ctx.db.get("users", other))).toBeNull();
     expect((await counts(t)).events).toBe(200);
+    // Asking again says the job is stuck, not that it is running.
+    const again = await t.mutation(api.workspaces.remove, { id: a.workspaceId });
+    expect(again).toMatchObject({ status: "blocked", jobId: r.jobId, deleted: 0 });
 
     await t.run((ctx) => ctx.db.delete("payouts", payout));
     await t.mutation(api.workspaces.retryDelete, { jobId: blocked!.jobId });
@@ -277,6 +343,9 @@ describe("failures", () => {
     const failed = await t.query(api.workspaces.deleteStatus, { id: a.workspaceId });
     expect(failed?.state).toBe("failed");
     expect(failed?.error).toContain("trigger failed");
+    // Asking again says the job has failed, not that it is running.
+    const again = await t.mutation(api.workspaces.remove, { id: a.workspaceId });
+    expect(again).toMatchObject({ status: "failed", jobId: r.jobId, deleted: 0 });
     // Everything before the bad row was still deleted, in smaller batches.
     expect((await counts(t)).messages).toBe(1);
 
@@ -341,7 +410,7 @@ describe("failures", () => {
 });
 
 describe("cycles & no-progress guard", () => {
-  test("resolves both short (A <-> B) and deep (>64) folder cycles", async () => {
+  test("resolves both short (A <-> B) and deep (150) folder cycles", async () => {
     const t = initConvexTest();
     const ws = await t.mutation(internal.seed.workspace, {
       name: "cycles",
@@ -363,9 +432,10 @@ describe("cycles & no-progress guard", () => {
       });
       await ctx.db.patch("folders", a, { parentId: b });
 
-      // Deep 75-node cycle (deeper than MAX_FRAMES = 64)
+      // A 150-node cycle: far deeper than the 64 frames one step loads, so the
+      // step that closes it has to ask the job about rows saved further down.
       const ring = [];
-      for (let i = 0; i < 75; i++) {
+      for (let i = 0; i < 150; i++) {
         ring.push(
           await ctx.db.insert("folders", {
             name: `ring-${i}`,
@@ -582,6 +652,141 @@ describe("deleteRange (TTL)", () => {
     expect(again.jobId).toBe(r.jobId);
     await settle(t);
     expect((await counts(t)).events).toBe(7);
+  });
+
+  test("a later run with a newer cutoff joins the sweep and its rows go too", async () => {
+    const t = initConvexTest();
+    vi.setSystemTime(new Date("2026-11-24T00:00:00Z"));
+    const day = 24 * 60 * 60 * 1000;
+    await t.mutation(internal.seed.workspace, {
+      name: "old",
+      users: 2,
+      channels: 0,
+      messagesPerChannel: 0,
+      eventsPerUser: 200,
+      eventsAt: Date.now() - 40 * day,
+    });
+    // Too new for the first run, old enough for one a day later.
+    await t.mutation(internal.seed.workspace, {
+      name: "nearly",
+      users: 1,
+      channels: 0,
+      messagesPerChannel: 0,
+      eventsPerUser: 50,
+      eventsAt: Date.now() - 29.5 * day,
+    });
+    await t.mutation(internal.seed.workspace, {
+      name: "new",
+      users: 1,
+      channels: 0,
+      messagesPerChannel: 0,
+      eventsPerUser: 7,
+      eventsAt: Date.now(),
+    });
+    const first = await t.mutation(internal.events.purgeOld, {});
+    expect(first.status).toBe("running");
+    vi.setSystemTime(Date.now() + day);
+    const second = await t.mutation(internal.events.purgeOld, {});
+    expect(second).toMatchObject({ status: "running", jobId: first.jobId });
+    await settle(t);
+    expect((await counts(t)).events).toBe(7);
+  });
+
+  test("sweeps of one index with different `eq` values don't wait for each other", async () => {
+    const t = initConvexTest();
+    const big = await t.mutation(internal.seed.workspace, {
+      name: "big",
+      users: 1,
+      channels: 0,
+      messagesPerChannel: 0,
+      eventsPerUser: 300,
+    });
+    const small = await t.mutation(internal.seed.workspace, {
+      name: "small",
+      users: 1,
+      channels: 0,
+      messagesPerChannel: 0,
+      eventsPerUser: 5,
+    });
+    const first = await t.mutation(internal.events.purgeUserEvents, { userId: big.userIds[0] });
+    expect(first.status).toBe("running");
+    // Another user's events are other rows: deleted here and now, not queued
+    // behind the first user's job.
+    const other = await t.mutation(internal.events.purgeUserEvents, { userId: small.userIds[0] });
+    expect(other).toMatchObject({ status: "done", deleted: 5 });
+    expect((await counts(t)).events).toBeLessThan(300);
+    // The same user again is the same rows: that joins.
+    const again = await t.mutation(internal.events.purgeUserEvents, { userId: big.userIds[0] });
+    expect(again).toMatchObject({ status: "running", jobId: first.jobId, deleted: 0 });
+    await settle(t);
+    expect((await counts(t)).events).toBe(0);
+  });
+
+  test("a job for the same index that appears during the first step takes that step's work too", async () => {
+    const t = initConvexTest();
+    vi.setSystemTime(new Date("2026-11-24T00:00:00Z"));
+    const day = 24 * 60 * 60 * 1000;
+    for (const eventsAt of [Date.now() - 40 * day, Date.now()]) {
+      await t.mutation(internal.seed.workspace, {
+        name: "a",
+        users: 1,
+        channels: 0,
+        messagesPerChannel: 0,
+        eventsPerUser: 300,
+        eventsAt,
+      });
+    }
+    // Stands in for a trigger that began its own sweep of this index, so its
+    // job exists by the time the outer delete hands its work over. (A real
+    // nested `cascade.deleteRange` can't run here: convex-helpers Triggers
+    // holds one process-wide write lock, which convex-test shares between the
+    // outer step and the nested one.)
+    const ops = [{ op: "gte" as const, field: "at", value: Date.now() - day }];
+    let started = false;
+    testHooks.onEventDelete = async (ctx) => {
+      if (started) return;
+      started = true;
+      await ctx.runMutation(components.cascadeDelete.jobs.start, {
+        target: { kind: "range", table: "events", index: "by_at", ops },
+        dedupKey: "range:events:by_at",
+        stepHandle: await createFunctionHandle(internal.cascade.step),
+        frames: [{ kind: "range", table: "events", index: "by_at", ops }],
+        counts: { deleted: 0, nulled: 0, byTable: {} },
+      });
+    };
+    const r = await t.mutation(internal.events.purgeOld, {});
+    expect(r.status).toBe("running");
+    await settle(t);
+    const job = await t.query(components.cascadeDelete.jobs.status, { jobId: r.jobId! });
+    expect(job?.state).toBe("done");
+    expect((await counts(t)).events).toBe(0);
+  });
+
+  test("matches rows whose optional field is unset", async () => {
+    const t = initConvexTest();
+    const a = await t.mutation(internal.seed.workspace, {
+      name: "a",
+      users: 1,
+      channels: 1,
+      messagesPerChannel: 3,
+      reactionsPerMessage: 1,
+    });
+    const [channel] = await t.run((ctx) =>
+      ctx.db
+        .query("channels")
+        .withIndex("by_workspaceId", (q) => q.eq("workspaceId", a.workspaceId))
+        .collect(),
+    );
+    // More than one step's worth, so the saved range is replayed from storage.
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 300; i++) await ctx.db.insert("messages", { body: "anon", channelId: channel._id });
+    });
+    const r = await t.mutation(internal.events.purgeUnauthored, {});
+    expect(r.status).toBe("running");
+    await settle(t);
+    const job = await t.query(components.cascadeDelete.jobs.status, { jobId: r.jobId! });
+    expect(job).toMatchObject({ state: "done", deleted: 300 });
+    expect(await counts(t)).toMatchObject({ messages: 3, reactions: 3 });
   });
 });
 

@@ -50,10 +50,10 @@ export const step = rules.step(internalMutation);
 export const cascade = rules.client(components.cascadeDelete, internal.cascade.step);
 ```
 
-- **Every `v.id` field needs a rule** (Fable). The keys are typed from the data
-  model, so a missing one is a type error and a throw when the module loads.
-  This is what fixes "the agent forgot ON DELETE". `noAction` is the explicit
-  way out.
+- **Every field that holds an app table's id needs a rule** (Fable). The keys
+  are typed from the data model, so a missing one is a type error and a throw
+  when the module loads. This is what fixes "the agent forgot ON DELETE".
+  `noAction` is the explicit way out.
 - **Nested `{ table: { field: action } }` rather than `"table.field"` strings**
   (Neon): it autocompletes better and leaves room for
   `{ action: "cascade", index: "by_author_date" }`.
@@ -62,7 +62,23 @@ export const cascade = rules.client(components.cascadeDelete, internal.cascade.s
     prints the exact `.index(...)` line to add;
   - a `setNull` field accepts `null` (patched to null) or is `v.optional`
     (field removed);
-  - arrays of ids are rejected, with a pointer to join tables;
+  - a field that holds ids any other way than one `v.id` (an array of ids, a
+    union of different tables or types, ids nested in an object, array or
+    record, a `v.id` beside a `v.any()`) only takes `"noAction"`: a missing
+    rule says why, and any other action points to join tables. Every `v.id`
+    written in the schema is read, so a `v.any()` hides only what is stored
+    in it, never a `v.id` written beside it;
+  - a field with a `v.any()` in it and no `v.id` of an app table owes no
+    rule, and accepts `"noAction"` and nothing else: it may hold ids, and
+    saying so changes nothing about the plan. A field with neither accepts no
+    rule;
+  - a table defined as a union of objects is checked field by field like an
+    object table, each field being the union of what its members let it hold;
+    a table with rows that have no named fields (`v.record` rows, or `v.any()`
+    rows beside object rows) is rejected when a `v.id` is written in it, since
+    those rows have no field to put a rule on. Convex itself refuses to deploy
+    such a table (a table is an object, a union of objects, or `v.any()`), so
+    this only shows up in tests;
   - a `cascade` path that leads into a `restrict` throws unless it is marked
     `{ action: "restrict", allowPartialBlock: true }` (Neon). Otherwise an agent
     copying a Postgres schema won't realise a big delete can stop half-way.
@@ -91,7 +107,13 @@ cascade.cancel(ctx, jobId); cascade.retry(ctx, jobId)
 
 - `deleteRange` runs the builder against a recording proxy (`eq/gt/gte/lt/lte`),
   stores the bounds as data and replays them on every step (Fable). Only one
-  sweep can run per table and index, so an overlapping cron call does nothing.
+  job runs per table, index and set of `eq` bounds. An overlapping call adds
+  its bounds to that job (unless the same bounds are already queued), so
+  nothing it asked for is dropped. Calls whose `eq` bounds differ match
+  different rows (one tenant's, another's), so each has its own job: a small
+  sweep for one tenant never waits behind, or is canceled with, a big or
+  blocked one for another. Bounds that differ only in `lt`/`gt` share a job, so
+  a cron with a moving cutoff doesn't stack up jobs over the same rows.
 - There is no total or percentage, because counting up front would need the
   unbounded read we're avoiding.
 
@@ -112,9 +134,9 @@ Tables:
 Steps run through a Workpool nested in the component (both reviewers, and I
 agree). A scheduled mutation that dies on a limit is not retried, and its
 try/catch never runs, so a self-rescheduling chain would sit in "running"
-forever. Workpool's `onComplete` fires even then. It halves `batchSize`, backs
-off and retries; after 5 failures in a row the job is marked `failed` with the
-error. On success the batch size grows back slowly, which also copes with big
+forever. Workpool's `onComplete` fires even then. It quarters `batchSize`
+(256, 64, 16, 4, 1), backs off and retries; the fifth failure in a row marks
+the job `failed` with the error. On success the batch size grows back slowly, which also copes with big
 documents and expensive triggers. A `gen` token stops two chains running for
 one job.
 
@@ -123,20 +145,39 @@ one job.
 The step always runs as the app's `step` mutation, so every write goes through
 the app's trigger-wrapped `ctx.db`.
 
-1. Load the job and up to 16 top frames. Exit if the job isn't `running` or
+1. Load the job and up to 64 top frames. Exit if the job isn't `running` or
    `gen` doesn't match.
-2. Work the top frame while the budget lasts. The defaults are 128 writes,
-   about 4 MiB read and about 2k range reads, and the budget shrinks on failure.
-   For each relation pointing at the frame's table:
-   - `restrict`: `first()`. A hit stops the job as blocked.
-   - `setNull`: `take(n)` and patch.
-   - `cascade` into a **leaf table** (nothing points at it): `take(n)` and
-     delete directly. No frames are pushed, so 200k messages cost no frames.
-   - `cascade` into a **non-leaf table**: `take(min(16, n))` and push a frame
-     for each row.
-3. When every relation of a frame reads empty, the frame is finished: delete its
-   row (the root's row is already gone, see root order) and pop it.
-4. `commitStep` adds to the counters, pops and pushes frames, and marks the job
+2. Re-read every saved row. A row frame remembers the reference that condemned
+   it (`via`: field and parent id). If the row no longer points there, the app
+   moved it since the last step: drop its frame and every frame above it. Those
+   are its descendants, because a delete that joins a job is queued under the
+   stack, never between a row and its children, and brings only its ranges and
+   root rows (see overlapping deletes). A row that is gone keeps its
+   frame, so what was under it is still cleared. These re-reads are never
+   skipped and count toward the byte budget.
+3. Work the top frame while the budget lasts. The defaults are 128 writes,
+   about 4 MiB read and about 2k range reads, and the write budget shrinks on
+   failure. Rows are read one at a time and their size is counted the
+   way Convex counts it: once per read, and a patch or delete reads its row
+   too. So a row about to be written counts three times (the query, the
+   re-read before the write, the write), and a step stops reading once it is
+   past the byte budget (it can run over by three reads of one document). A step never reads rows to write that it has no budget left
+   to write, so no row is read by two steps. For each relation pointing at the frame's table:
+   - `restrict`: read up to two rows. A hit that isn't the row itself stops the
+     job as blocked.
+   - `setNull`: read up to `n` rows and patch.
+   - `cascade` into a **leaf table** (nothing points at it): read up to `n`
+     rows and delete directly. No frames are pushed, so 200k messages cost no
+     frames.
+   - `cascade` into a **non-leaf table**: push a frame for the first child that
+     isn't already on the path, so the stack is always one chain of ancestors.
+
+   A row read before another write in the same step is read again before it is
+   written, because that write's triggers may have deleted or moved it.
+4. When every relation of a frame reads empty, the frame is finished: delete its
+   row if it still points at its parent (the root's row is already gone, see
+   root order) and pop it.
+5. `commitStep` adds to the counters, pops and pushes frames, and marks the job
    done when no frames are left. All of this is in the same transaction as the
    app deletes.
 
@@ -165,12 +206,43 @@ is created and enqueued in the caller's transaction.
   that keeps inserting keeps the job alive, so it should check `isDeleting`.
 - **Diamonds:** whichever path reaches a row first deletes it, and the other
   range no longer contains it.
-- **Cycles** (self-referencing folders, A ↔ B): see root order. If a step writes
-  nothing and goes no deeper three times in a row, the job fails with "no
-  progress".
-- **Overlapping deletes:** a second delete of the same root returns the
-  existing job. Nested roots both run and both tolerate rows that have already
-  gone.
+- **Cycles** (self-referencing folders, A ↔ B): see root order. A row already
+  on the path counts as cleared. A step loads only the top 64 frames, so when
+  the job has more below, it asks the component whether a row is saved further
+  down (`jobs.hasRow`); that closes a loop of any length. If a step still
+  writes nothing and goes no deeper three times in a row, the job fails with
+  "no progress".
+- **Overlapping deletes:** a second delete of the same root, or a sweep of the
+  same table, index and `eq` bounds, joins the existing job: it does no inline work, its
+  frames are queued under the job's stack, so the work in progress finishes
+  first, and it is told the job's real state (`running`, `blocked` or
+  `failed`). A stopped job still takes joins, so a cron keeps adding ranges to
+  a job that stays `blocked`; `resume` runs them and `cancel` drops them. The same happens when a job for the key
+  appears during the caller's inline step (a trigger started one): the counts
+  of that step are added to the job, and so are its ranges and root rows. The
+  child rows it had saved under a root are left out, because the root finds
+  them again. That keeps one delete's half-cleared children from sitting under
+  another delete's frames, where a move of one would be read as a move of
+  everything above it. Nested roots both run and both
+  tolerate rows that have already gone.
+- **Rows moved mid-delete:** see step 2. Only frames in the loaded window are
+  checked, so a moved ancestor more than 64 frames down is noticed when the
+  stack shrinks back to it; what was queued above it has been deleted by then.
+  A row matched by a range is only checked to still exist: a trigger that
+  moves one out of the range's bounds in the same step doesn't save it.
+  Saved rows are checked once, at the start of a step. A trigger that moves a
+  saved row while the step is deleting its children saves the row (it is read
+  again before it is deleted) and not the children the step goes on to delete.
+  Checking the row before every child write would read it once per write,
+  which the byte budget can't afford for a large row.
+  A row the app re-points on one reference while another still ties it to
+  what is being deleted is found again through the other one, also in the
+  same step: the walker doesn't ask the job about frames it has just dropped.
+- **Paths of very large rows:** step 2 re-reads every loaded row frame
+  whatever the budget. Once those reads pass the byte budget, the step does
+  one unit of work and stops, so the delete crawls. If the loaded frames
+  together pass Convex's 16 MiB read limit (64 rows of 300 KB would), the
+  step fails every time and the job ends `failed`.
 - **Triggers:** they fire on every write because the step uses the app's
   builder. A trigger that does `(await ctx.db.get(parentId))!` will break
   whenever a parent goes before its children. The docs will say to guard it.
@@ -178,15 +250,18 @@ is created and enqueued in the caller's transaction.
 
 ## Left out of v0.1
 
-- arrays of ids and unions of id types;
+- acting on arrays of ids, unions of id types and nested ids (they have to be
+  declared `noAction`);
 - skipping blocked rows in a sweep (that needs cursors);
 - fan-out across parallel workers within one job;
 - totals and ETAs;
 - undo and soft delete;
 - `_storage` clean-up and per-relation hooks (triggers cover them);
-- automatic crons;
-- a guard that makes a raw `ctx.db.delete(parent)` throw, and a lint rule for
-  the same (good v0.2 candidates).
+- automatic crons.
+
+The guard that makes a raw `ctx.db.delete(parent)` throw, and the lint rule
+for the same, were on this list; both shipped (see "Direct-delete guard" under
+"Decided while building").
 
 ## Root order (decided 24 Nov 2026: root first, the rest post-order)
 
@@ -215,12 +290,20 @@ every level and a blocked job leaves children pointing at nothing).
    half-way. The load-time path check and the exhaustive rule (which makes
    `noAction` a deliberate choice) are the guard; watch what agents actually
    write.
-2. **Budget blindness.** A mutation can't measure its own read cost or a
-   trigger's, so pacing relies on Workpool catching failures and halving the
-   batch size. Heavy triggers will waste a few failed steps before the size
+2. **Budget blindness.** A step counts the bytes of the documents it reads
+   itself, but it can't measure a trigger's reads or writes (convex-helpers
+   Triggers reads the row once more for a delete and twice for a patch, which
+   the 4 MiB budget leaves room for), so pacing still
+   relies on Workpool catching failures and shrinking the batch size. Heavy triggers will waste a few failed steps before the size
    settles.
-3. **Raw `ctx.db.delete` still skips everything.** Until the v0.2 guard or lint
-   rule lands, the guidelines have to say "delete through `cascade.delete`".
+3. **A raw `ctx.db.delete` skips everything where the guard isn't installed.**
+   `cascade.wrapDB` and the lint rule now catch it, but only in mutations
+   built with the wrapped builders and in files the linter sees, so the
+   guidelines still say "delete through `cascade.delete`". The guard is a
+   safety net against mistakes, not a security boundary: code in the same
+   deployment can reach past it (a mutation built without the wrapper, a
+   writer method taken from the prototype and called with `.call`, the guards
+   list the wrapper puts on `ctx`, the slot the step listens on).
 
 ## Still to verify before building
 
@@ -237,9 +320,21 @@ The prototype is in `src/` with an example app in `example/convex`. There are
 22 tests (`npm test`), and a run on a local backend deleted a workspace with
 7,412 rows under it in 46 steps (about 7 s) with trigger-kept counts right.
 
-- **Types:** `CascadeRules<DataModel>` makes every `v.id` field to a single
-  app table a required key, and only allows `setNull` where the field can be
-  null or missing. `rules.client(internal.cascade.step)` in the same file as
+- **Types:** `CascadeRules<DataModel>` makes every field that holds an app
+  table's id a required key, only allows `setNull` where the field can be null
+  or missing, and only allows `"noAction"` where the ids aren't a single
+  `v.id`. It demands exactly what `resolvePlan` accepts, field kind by field
+  kind (`src/client/rules.test.ts` holds the two together), with one stated
+  exception: where a validator has a `v.any()`, TypeScript sees `any` and
+  can't tell whether a `v.id` is written beside it, so the type accepts an
+  optional `"noAction"` there. `resolvePlan` accepts the same `"noAction"`
+  and nothing else, and adds the one thing the type can't: it asks for the
+  rule when a `v.id` is beside the `v.any()`. A table `resolvePlan` always
+  rejects (ids in `v.record` rows) is a type no rules object satisfies, also
+  when the record's key takes a literal beside its other keys. One limit: a
+  record whose keys are all literals is an object to TypeScript, so the type
+  asks for rules on it while `resolvePlan` rejects it; Convex refuses to
+  deploy any record table, so this only shows up in tests. `rules.client(internal.cascade.step)` in the same file as
   `export const step` compiles, but only because the client takes the step as a
   loose `FunctionReference<"mutation", "internal", any, any>`. The exact type was
   circular and came out as `unknown`.
@@ -276,18 +371,63 @@ The prototype is in `src/` with an example app in `example/convex`. There are
   because it's a Convex repo and that library is private.
 - **Direct-delete guard, real `Triggers`, ESLint rule & agent instructions:**
   `cascade.wrapDB` (and `rules.wrapDB`) wraps `ctx.db` with a Proxy that throws
-  `DirectDeleteError` on both 1-arg and 2-arg `ctx.db.delete(...)` calls against
-  any table with active ON DELETE rules, while allowing leaf tables and
-  `"noAction"` targets. Wrapping `triggers.wrapDB(cascade.wrapDB(ctx))` guards
-  both app mutations AND deletes inside trigger handlers: `cascade.step` uses a
-  per-context single-use authorization token (consumed before triggers drain),
-  so triggers still run and remain guarded even during a cascade step.
+  `DirectDeleteError` on 1-arg and 2-arg `ctx.db.delete(...)` and on
+  `ctx.db.table(name).delete(id)` against any table with active ON DELETE
+  rules, while allowing leaf tables and `"noAction"` targets. Wrapping
+  `triggers.wrapDB(cascade.wrapDB(ctx))` guards both app mutations AND deletes
+  inside trigger handlers: `cascade.step` uses a per-guard single-use
+  authorization token (consumed before triggers drain), so triggers still run
+  and remain guarded even during a cascade step. The step authorizes the
+  guards named on the `ctx` that `cascade.wrapDB` returned, plus the ones a
+  wrapper hid by passing on only `{ db }` (row-level security): before each
+  delete it makes one synchronous `db.normalizeId` call that every guard
+  beneath answers, so no shared state outlives the call and one mutation can't
+  authorize another's delete. A wrapper that passes on only `db` and doesn't
+  forward `normalizeId` hides its guard; when that guard refuses the step's
+  delete, the step throws a configuration error that says so. A delete that
+  names no table (`ctx.db.delete(undefined, id)`, `ctx.db.table(undefined)`)
+  is judged by the table its id belongs to, as Convex itself resolves it.
+  `DirectDeleteError` is a `ConvexError`, so `isDirectDeleteError` still
+  recognizes it after `ctx.runMutation` and on the client. `ConvexError` data
+  is sent to clients in production, past the redaction every other server
+  error gets, and a direct delete is a programming bug, so the data is one
+  opaque tag (`{ kind: "@convex-dev/cascade-delete:directDelete" }`) with no
+  table, field or action names. Those are in the message, which Convex logs
+  and redacts for production clients, and in `table` and `relations` on the
+  instance in the function that threw it; after `ctx.runMutation` only the tag
+  is left. `isDirectDeleteError` checks the tag and nothing else, never writes
+  to the error and never throws. When a guard the step couldn't reach refuses
+  the row the step was deleting, the step reports the hidden guard; a refusal
+  of any other row (a trigger that wrapped its own `ctx` and deleted a sibling)
+  stays a `DirectDeleteError`. The guarded `db` is a `Proxy` over the one it
+  wraps, and it answers for the property descriptors of what it overrides
+  (`delete`, `normalizeId`, `table`) and nothing else, so a spread,
+  `Object.assign` or descriptor copy of it is as guarded as it is and keeps
+  every other property as the wrapped `db` holds it. The one thing a `Proxy`
+  can't do is stand in for a property that isn't configurable (a getter
+  defined without `configurable: true`, or a frozen method): a copy would get
+  the wrapped `db`'s own, and the unguarded `delete` with it. So
+  `cascade.wrapDB` refuses such a `db`, and `db.table(name)` such a table
+  writer, with an error that names the property and the fix. The refusal is at
+  the wrap, not in the descriptor: a `Proxy` stacked on the guard reads that
+  descriptor on every `db.delete`, so an error there would break ordinary
+  calls too. The
+  guard is a safety net against mistakes, not a security boundary (see Risk 3).
   `example/convex/` now uses real `convex-helpers` `Triggers` (`triggers.ts` →
   `cascade.ts` → `functions.ts`, acyclic). `@convex-dev/cascade-delete/eslint` ships a
   `no-direct-delete` rule that auto-discovers protected tables from `schema.ts`
-  and `defineCascade(...)` (and errors loudly instead of silently disabling
-  itself if discovery is incomplete), and `llms.txt` ships copy-paste agent
-  instructions in the npm package.
+  and every `defineCascade(...)` call in the functions directory. It reads both
+  with the TypeScript parser (`src/eslint/analyze.ts`), never with regexes, and
+  finds the files in `src/eslint/discover.ts`. Names are resolved by scope, an
+  object that is written to or handed to unknown code is not read as final, and
+  imports are followed into packages through `exports` (so Convex Auth's
+  `authTables` is read). The rule fails closed: a
+  database delete it can't verify is reported, whether because the rules
+  couldn't be found or read (a wrong option path is an error, never "no
+  rules") or because nothing narrows the delete to specific tables (an
+  `any`-typed id, a generic table name, or the one-argument form without typed
+  linting). Only a discovery that read everything and found no protected table
+  is quiet. `llms.txt` ships copy-paste agent instructions in the npm package.
 
 - **React hooks (`@convex-dev/cascade-delete/react`):** `useCascadeProgress`,
   `useCascadeDelete`, and `useCascadeJobs` wrap Convex's `useQuery` /

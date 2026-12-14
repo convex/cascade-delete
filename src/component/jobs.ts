@@ -10,6 +10,7 @@ import {
 } from "./shared.js";
 import {
   activeHandler,
+  hasRowHandler,
   cancelHandler,
   cleanupHandler,
   cleanupScheduledHandler,
@@ -24,7 +25,18 @@ import {
   statusHandler,
 } from "./jobsCore.js";
 
-/** The active job for a key, if any, so a second delete joins it. */
+/**
+ * Whether a row (`table:id`) is saved anywhere in a job's stack. A step loads
+ * only the top frames, so it asks this to recognise a cycle that closes on a
+ * row further down.
+ */
+export const hasRow = query({
+  args: { jobId: v.string(), rowKey: v.string() },
+  returns: v.boolean(),
+  handler: hasRowHandler,
+});
+
+/** The active (running, blocked or failed) job for a key, if any, so a second delete joins it. */
 export const active = query({
   args: { dedupKey: v.string() },
   returns: v.union(v.string(), v.null()),
@@ -33,8 +45,10 @@ export const active = query({
 
 /**
  * Called by the app's step after its first, inline batch didn't finish: saves
- * what's left of the stack and queues the next step. Joins an active job for
- * the same key instead of starting a second one.
+ * what's left of the stack and queues the next step. If a job is already
+ * active for the key, the frames go on top of its stack instead (a range it
+ * already has queued is skipped) and its id is returned: nothing is dropped.
+ * A stopped job (blocked or failed) is not restarted by this.
  */
 export const start = mutation({
   args: {
@@ -87,8 +101,9 @@ export const commit = mutation({
 /**
  * Workpool calls this after every step, even one that died on a limit (when
  * the step's own code never got to run its catch). Success queues the next
- * step; failure halves/shrinks the batch size and backs off, then gives up
- * after MAX_FAILURES in a row at batchSize 1.
+ * step and grows the batch size back by half. Failure quarters the batch size
+ * (256 → 64 → 16 → 4 → 1) and backs off; the fifth failure in a row
+ * (MAX_FAILURES), by then at batch size 1, marks the job failed.
  */
 export const onStepComplete = internalMutation({
   args: vOnCompleteArgs(v.object({ jobId: v.id("jobs"), gen: v.number() })),
@@ -110,7 +125,7 @@ export const statusFor = query({
   handler: statusForHandler,
 });
 
-/** Recent jobs, newest first, optionally filtered by state and/or target table. */
+/** Recent jobs, newest (latest started) first, optionally filtered by state and/or target table. */
 export const list = query({
   args: {
     state: v.optional(vStatus.fields.state),
@@ -121,7 +136,7 @@ export const list = query({
   handler: listHandler,
 });
 
-/** Cursor-paginated job listing, optionally filtered by target table and/or state. */
+/** Cursor-paginated job listing, newest (latest started) first, optionally filtered by target table and/or state. */
 export const listPage = query({
   args: {
     table: v.optional(v.string()),
@@ -160,7 +175,10 @@ const vCleanupResult = v.object({
   hasMore: v.boolean(),
 });
 
-/** Prunes finished (done/canceled) jobs older than `olderThanMs` (default 7 days). */
+/**
+ * Prunes finished (done/canceled) jobs older than `olderThanMs` (default 7
+ * days), deleting at most `maxDeletes` rows (default 256, clamped to 1..1000).
+ */
 export const cleanup = mutation({
   args: {
     olderThanMs: v.optional(v.number()),

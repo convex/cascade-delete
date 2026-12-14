@@ -13,10 +13,13 @@ export const removeWorkspace = mutation({
     });
   },
 });
-// → { status: "done", deleted, nulled }            (small tree finished atomically)
-// → { status: "running", jobId, deleted, nulled }  (big tree continuing in background)
-// → { status: "skipped", deleted: 0, nulled: 0 }   (document was already gone)
+// → { status: "done", deleted, nulled, byTable }            (small tree finished atomically)
+// → { status: "running", jobId, deleted, nulled, byTable }  (big tree continuing in background)
+// → { status: "blocked" | "failed", jobId, ... }            (this document's job already exists and has stopped)
+// → { status: "skipped", deleted: 0, nulled: 0, byTable: {} } (document was already gone)
 ```
+
+`deleted`, `nulled` and `byTable` count what this call did itself. Use the exported `vDeleteResult` as the mutation's `returns` validator. Deleting a document that already has a job doesn't start a second one: the call does no deleting itself and returns that job's id and state.
 
 ## Hybrid sync / async semantics
 
@@ -51,9 +54,28 @@ const { jobs, running, blocked, failed, activeCount } = useCascadeJobs(
 );
 ```
 
+`useCascadeDelete` shows the latest `remove` call started. Show a Retry button while `del.canRetry` is true and a Cancel button while `del.canCancel` is true. `del.state` says where the delete stands:
+
+| `state` | Meaning |
+| --- | --- |
+| `idle`, `submitting` | Nothing asked yet; `remove` is in flight. |
+| `done`, `skipped` | Finished in the call; there was nothing to delete. |
+| `restricted` | A restrict rule stopped it in the first transaction. Nothing was deleted and there is no job. `blockedBy` names the row in the way. |
+| `error` | Your delete mutation threw (nothing was deleted), or it returned something that is not the result of `cascade.delete` (the delete may have run). |
+| `running`, `blocked`, `failed`, `canceled`, `done` | A background job (`jobId`) owns the delete; this is its state, live from your status query. |
+| `missing` | The job's record can't be seen. Finished jobs are cleaned up after a week, so it has most likely finished. |
+
+- `del.remove(args)` never rejects. It resolves with your mutation's result, `{ status: "restricted", blockedBy }` or `{ status: "error", error }`.
+- `del.retry()` resumes a `blocked` or `failed` job. After `restricted` or `error` it sends the delete again with the last arguments, and rejects if that fails.
+- `del.cancel()` stops a `running`, `blocked` or `failed` job. `retry()` and `cancel()` reject when there is nothing to act on.
+- `del.reset()` goes back to `idle` at any time.
+- `isBlocked` is also true for `restricted`, and `isFailed` for `error`, where there is no job to cancel. That is why buttons go on `canRetry` / `canCancel`.
+
+`useCascadeProgress` and `useCascadeJobs` report what their query says now. Pass `"skip"` and they are `isSkipped`, not `isLoading`.
+
 ## Batched TTL clean-up (`deleteRange`)
 
-The same Workpool machinery sweeps index ranges from a cron, with automatic deduplication so overlapping cron runs join the active sweep:
+The same Workpool machinery sweeps index ranges from a cron. One job runs per table, index and set of `q.eq(...)` values: an overlapping run joins it, and its bounds are added to that job, so a newer cutoff is never lost. Sweeps whose `q.eq(...)` values differ (one user's rows, another's) each get their own job:
 
 ```ts
 // convex/events.ts
