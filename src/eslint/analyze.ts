@@ -1568,6 +1568,16 @@ function collectIdTables(
   const resolved = resolveExpression(validator, context, hops);
   const { node, module } = resolved;
   const compiler = module.compiler;
+  // Convex also spells v.optional(validator) as validator.optional().
+  if (
+    compiler.isCallExpression(node) &&
+    compiler.isPropertyAccessExpression(node.expression) &&
+    node.expression.name.text === "optional" &&
+    node.arguments.length === 0
+  ) {
+    collectIdTables({ node: node.expression.expression, module }, context, hops, found);
+    return;
+  }
   const kind = compiler.isCallExpression(node)
     ? readValidatorKind(node, module)
     : null;

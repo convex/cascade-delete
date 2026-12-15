@@ -1154,6 +1154,16 @@ describe("reading schema.ts and the rules", () => {
     }
   });
 
+  test("reads optional id validators in method form, including aliases", () => {
+    for (const field of ['v.id("workspaces").optional()', "workspaceId.optional()"]) {
+      const schema = 'const workspaceId = v.id("workspaces");\n' +
+        SCHEMA.replace('workspaceId: v.id("workspaces")', "workspaceId: " + field);
+      const result = analyzeProtectedTables(schema, CASCADE);
+      expect(result.status, result.reasons.join("\n")).toBe("ok");
+      expect([...result.tables]).toEqual(["workspaces"]);
+    }
+  });
+
   test("a rule on a field the schema does not define as one table's id is incomplete", () => {
     const schemaSource = `
       export default defineSchema({

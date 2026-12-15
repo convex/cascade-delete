@@ -189,7 +189,24 @@ function functionsFor(stack: Stack) {
   };
 }
 
-const fns = Object.assign({}, ...STACKS.map(functionsFor));
+const filteredMutation = customMutation(
+  rawMutation,
+  customCtx((ctx) => ({
+    db: wrapDatabaseWriter(ctx, rules.wrapDB(ctx).db, { notes: { read: async () => false } }),
+  })),
+);
+const fns = Object.assign({
+  removeWithFilteredReads: filteredMutation({
+    args: { id: v.id("users") },
+    handler: async (ctx, { id }) => {
+      const user = await ctx.db.get("users", id);
+      if (!user || user.name !== "u") throw new Error("Permission denied");
+      const visible = await ctx.db.query("notes").first();
+      const cascade = rules.client(anyApi.fns.triggers_step as any);
+      return { visible, result: await cascade.delete(ctx, "users", id) };
+    },
+  }),
+}, ...STACKS.map(functionsFor));
 const modules = {
   "/convex/_generated/api.js": async () => ({}),
   "/convex/fns.ts": async () => fns,
@@ -210,6 +227,23 @@ async function setup(noteBodies: string[] = ["a", "b"], name = "u") {
     }));
   return { t, id, counts };
 }
+
+test("the step builder requires an internal mutation", () => {
+  expectTypeOf(rawMutation).not.toMatchTypeOf<Parameters<typeof rules.step>[0]>();
+  expect(() => rules.step(rawMutation as any)).toThrow("internalMutation");
+  expect(rules.step(rawInternalMutation).isInternal).toBe(true);
+});
+
+test("filter reads on the caller while the internal step sees all children", async () => {
+  const { t, id, counts } = await setup();
+  const result = await t.mutation(anyApi.fns.removeWithFilteredReads, { id });
+  expect(result).toMatchObject({ visible: null, result: { status: "done", deleted: 3 } });
+  expect(await counts()).toEqual({ users: 0, notes: 0 });
+  const denied = await setup(["hidden"], "other");
+  await expect(denied.t.mutation(anyApi.fns.removeWithFilteredReads, { id: denied.id }))
+    .rejects.toThrow("Permission denied");
+  expect(await denied.counts()).toEqual({ users: 1, notes: 1 });
+});
 
 describe("copying a guarded db", () => {
   /** A db with a getter that can't be reconfigured and a setter with no getter, neither of them the guard's business. */

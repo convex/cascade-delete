@@ -2,6 +2,8 @@
 
 Use `@convex-dev/cascade-delete` whenever a Convex schema has `v.id(...)` references that need `ON DELETE` behavior (`cascade`, `setNull`, `restrict`), or for batched TTL clean-up over an index range. Do NOT hand-roll `.collect()` delete loops or self-rescheduling `ctx.scheduler.runAfter` delete chains.
 
+Use `convex@^1.47.0` or later within 1.x for Workpool. Authorize the whole delete in the calling mutation. Build `step` with an internal mutation that sees all rows. A read filter can silently hide children. Background triggers must work without a signed-in user.
+
 ## 1. Register the component
 
 ```ts
@@ -126,6 +128,7 @@ Import `mutation` and `internalMutation` from `./functions` everywhere else in `
 - Leaf tables (and tables referenced only with `"noAction"`) can still use `ctx.db.delete(...)` normally.
 - `cascade.wrapDB` throws `DirectDeleteError` at runtime if code accidentally calls `ctx.db.delete(...)` or `ctx.db.table(name).delete(id)` on a protected parent table. It is a `ConvexError`: `isDirectDeleteError(err)` is true in the mutation and after `ctx.runMutation`. Its message (function logs) names the table and rules, and `err.table` / `err.relations` exist only on the `DirectDeleteError` instance in the function that threw it (`err instanceof DirectDeleteError`). The only data that leaves the function or reaches clients is the opaque tag `{ kind: "@convex-dev/cascade-delete:directDelete" }`; browser code should check `error.data?.kind` against that string instead of importing the server entry, and has nothing to show the user (it is a server bug). The guard is a safety net against mistakes, not a security boundary.
 - If a wrapper passes on only `db` (e.g. row-level security: `customCtx((ctx) => ({ db: wrapDatabaseWriter(ctx, cascade.wrapDB(ctx).db, rules) }))`), `cascade.delete` still works as long as the wrapper's `db.normalizeId` calls the one it wraps (convex-helpers' wrappers do).
+- Run `npx eslint convex` from each app directory in CI. If `convex.json` sets `functions`, lint that directory instead. Framework lint commands may omit this folder.
 - Also enable the ESLint rule in `eslint.config.js` to catch bypasses before runtime:
 
 ```js
@@ -181,6 +184,8 @@ export const removeWorkspace = mutation({
 - Root-first order: the target document is deleted in the first transaction; descendants are deleted bottom-up (post-order).
 - Inline `restrict` throws `ConvexError` (`isRestrictedError(err) === true`) and rolls back the entire transaction.
 - Background `restrict` transitions the job to `state: "blocked"` with `blockedBy`; once the blocker is cleared, call `await cascade.retry(ctx, jobId)`.
+- A recurring expiry cron must handle the result of `deleteRange`. If `result.status === "failed" && result.jobId`, run `await cascade.retry(ctx, result.jobId)`. Joining alone leaves the sweep stopped. Clear a restriction before retrying a blocked job.
+- Cancel is permanent. A second delete cannot find an already deleted root. Keep the old `step` export when moving it until outstanding jobs finish.
 - Query progress from your own auth-checked query:
   - `await cascade.statusFor(ctx, id)`
   - `await cascade.status(ctx, jobId)`

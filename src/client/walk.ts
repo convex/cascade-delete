@@ -57,7 +57,7 @@ export function recordOps(build: (q: any) => unknown): RangeOp[] {
  * rows of a range are always the work that's left.
  *
  * Nothing saved or read earlier is trusted when it's time to write. A row on
- * the stack from an earlier step is dropped, with everything above it, unless
+ * the stack from an earlier step is dropped, with its queued descendants, unless
  * it still points at the row that condemned it. A row read before another
  * write in this step is read again first, because that write's triggers may
  * have deleted or re-pointed it. A row matched by a range is only checked to
@@ -181,19 +181,22 @@ export async function walk(
 
   // A saved row is still ours to delete only while it points at the row that
   // condemned it. If the app moved it since the last step, forget it and
-  // everything above it: those are its descendants, since a delete that joins
-  // a job is queued under the stack and brings no saved children. Every saved
-  // row is checked whatever the budget says, because skipping one is never
-  // safe; the bytes still count, so the rest of the step reads less.
-  for (let i = 0; i < stack.length; i++) {
+  // its queued descendants, stopping at the next independent root. Every
+  // saved child is checked whatever the budget says. The bytes still count.
+  let end = stack.length;
+  for (let i = stack.length - 1; i >= 0; i--) {
     const f = stack[i].frame;
-    if (f.kind !== "row" || f.root) continue;
+    if (f.kind !== "row" || f.root) {
+      end = i;
+      continue;
+    }
     const doc = await db.get(f.table as any, f.id as any);
     if (doc) bytes += getDocumentSize(doc);
     // A row that is gone stays: an overlapping delete took it, and what was
     // under it is still ours to clear.
     if (!doc || pointsAt(doc, f.via)) continue;
-    drop(i, stack.length);
+    drop(i, end);
+    end = i;
   }
 
   outer: while (stack.length > 0 && !spent()) {
@@ -233,6 +236,7 @@ export async function walk(
       continue;
     }
 
+    const writesBeforePass = writes;
     for (const rel of plan.into.get(f.table) ?? []) {
       if (spent()) break outer;
       const via = { field: rel.field, id: f.id };
@@ -257,9 +261,6 @@ export async function walk(
             await deleted(rel.child, doc._id);
           }
         }
-        // A read cut short by a budget may have left rows behind; a full or
-        // empty one was everything there is.
-        if (docs.length === limit || spent()) continue outer;
         continue;
       }
       // A cascade into a table that has children of its own: push one child at
@@ -270,7 +271,9 @@ export async function walk(
       let next: any;
       await stream(children(rel.child, rel.index, rel.field, f.id), 1, async (docs) => {
         const doc = docs[docs.length - 1];
-        if (await onPath(rel.child, doc._id)) return false;
+        // A deleted root breaks the cycle. Its children are still ours even
+        // if an earlier frame also found them through a different reference.
+        if (!f.root && await onPath(rel.child, doc._id)) return false;
         next = doc;
         return true;
       });
@@ -281,14 +284,24 @@ export async function walk(
       }
     }
 
-    // Every relation pointing at this row reads empty.
+    // A trigger can refill this relation or an earlier one. Give later
+    // relations a turn, then require a pass without writes before leaving.
+    if (writes !== writesBeforePass) continue;
+
     if (!f.root) {
       const doc = await db.get(f.table as any, f.id as any);
       reads++;
       const mine = doc && pointsAt(doc, f.via);
       // The delete reads the row once more.
       if (doc) bytes += (mine ? 2 : 1) * getDocumentSize(doc);
-      if (mine) await deleted(f.table, f.id);
+      if (mine) {
+        await deleted(f.table, f.id);
+        // Its delete trigger can create children. This cleanup now belongs
+        // to a deleted root, even if an ancestor moves or another job joins.
+        popTop();
+        pushFrame({ kind: "row", table: f.table, id: f.id, root: true });
+        continue;
+      }
     }
     popTop();
   }

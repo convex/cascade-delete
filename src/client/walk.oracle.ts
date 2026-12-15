@@ -604,6 +604,7 @@ type DriverOptions = {
    * the same folder is deleted too, the way a trigger tidying siblings would.
    */
   siblingTrigger?: boolean;
+  delayedFolder?: { row: FolderRow; onDelete: "notes" | "folders" };
 };
 
 function createDriverDb(initial: DbSnapshot, options: DriverOptions = {}) {
@@ -614,6 +615,11 @@ function createDriverDb(initial: DbSnapshot, options: DriverOptions = {}) {
     ["notes", new Map(initial.notes.map((r, i) => [r._id, { ...r, _creationTime: i + 1 }]))],
     ["locks", new Map(initial.locks.map((r, i) => [r._id, { ...r, _creationTime: i + 1 }]))],
   ]);
+
+  // A delete trigger creates one of the parent's children. Delaying a
+  // child with no descendants leaves the reachability model unchanged.
+  let pending = options.delayedFolder;
+  if (pending) store.get("folders")!.delete(pending.row._id);
 
   const indexFields = new Map<string, Map<string, string[]>>();
   for (const [table, def] of Object.entries(oracleSchema.tables) as [string, any][]) {
@@ -796,6 +802,13 @@ function createDriverDb(initial: DbSnapshot, options: DriverOptions = {}) {
       if (isRoot) rootIds.add(id);
       const danglingChildren = isRoot ? [] : findReferrers(table, id);
       deleteEvents.push({ table, id, isRoot, danglingChildren });
+      if (pending && table === pending.onDelete &&
+          pending.row.parentId === (table === "notes" ? cur.folderId : id)) {
+        store.get("folders")!.set(pending.row._id, {
+          ...pending.row, _creationTime: initial.folders.length + 1,
+        });
+        pending = undefined;
+      }
       runSiblingTrigger(table, cur);
     },
     query(table: string) {
@@ -948,6 +961,7 @@ async function executeCascade(
     chainedRange?: boolean;
     maxSteps?: number;
     siblingTrigger?: boolean;
+    delayedFolder?: DriverOptions["delayedFolder"];
     /**
      * Before the first step at or after `fromStep` that finds a saved non-root
      * row among the frames it will load, the app moves one (`pick` counts up
@@ -958,7 +972,7 @@ async function executeCascade(
     move?: { fromStep: number; pick: number; joinSweep?: boolean; partial?: boolean };
   } = {},
 ): Promise<RunSummary> {
-  const db = createDriverDb(plan.initial, { siblingTrigger: opts.siblingTrigger });
+  const db = createDriverDb(plan.initial, opts);
   const largestRowBytes = db.largestRowBytes();
   let maxWorkBytes = 0;
   let moved: RunSummary["moved"] = null;
@@ -1132,6 +1146,8 @@ async function executeCascade(
 
     const pushed: Frame[] = r.stack.filter((e) => !e.frameId).map((e) => e.frame);
     for (const pf of pushed) {
+      // The component validates vFrame when committing the stack.
+      if (pf.kind !== "range" && pf.kind !== "row") throw new Error("Invalid frame kind");
       if (pf.kind === "row" && typeof pf.root !== "boolean") invalidFrameRootCount++;
     }
     if (pushed.length > maxPushedInStep) maxPushedInStep = pushed.length;
@@ -1285,10 +1301,45 @@ oracleProperty({
       "setNull-and-noAction",
       "concurrent-drop",
       "self-restrict",
+      "trigger-adds-child",
+      "parent-trigger-adds-child",
     ],
     runs: 60,
     fixedSeeds: [101],
     constructed: [
+      {
+        name: "folder-delete-creates-a-child-under-that-folder",
+        enters: ["row-delete", "parent-trigger-adds-child"],
+        build: (base): WalkHistory => ({
+          ...base,
+          folders: [
+            { ws: 0, parentIdx: -1, tag: 1 },
+            { ws: 1, parentIdx: 0, tag: 2 },
+          ],
+          notes: [],
+          mode: "deleteWorkspace",
+          targetIdx: 0,
+          dropMidWalk: false,
+        }),
+      },
+      {
+        name: "note-delete-creates-a-subfolder-under-the-open-parent",
+        enters: ["row-delete", "trigger-adds-child"],
+        build: (base): WalkHistory => ({
+          ...base,
+          folders: [
+            { ws: 0, parentIdx: -1, tag: 1 },
+            { ws: 0, parentIdx: 0, tag: 2 },
+          ],
+          notes: [{ folderIdx: 0, authorIdx: -1, backupIdx: -1, auditIdx: -1, tag: 1 }],
+          mode: "deleteFolder",
+          targetIdx: 0,
+          budgetWrites: 8,
+          budgetReads: 128,
+          budgetRanges: 16,
+          dropMidWalk: false,
+        }),
+      },
       {
         name: "member-holding-itself-is-deleted-with-its-workspace",
         enters: ["row-delete", "self-restrict"],
@@ -1405,9 +1456,26 @@ oracleProperty({
   model: (plan) => modelCleanDelete(plan),
   driver: async (plan, observe) => {
     try {
+      const { folders, notes } = plan.initial;
+      // Only delay a leaf guaranteed to be reached through its parent.
+      // In the workspace case a second workspace owns it, so scanning the
+      // workspace index again cannot mask a failure to clear the folder.
+      const delayed = !plan.dropMidWalk && folders.find((f) => {
+        if (!f.parentId || f.parentId === f._id ||
+            folders.some((child) => child.parentId === f._id) ||
+            notes.some((n) => n.folderId === f._id)) return false;
+        if (plan.mode === "deleteFolder") {
+          return f.parentId === plan.targetId && notes.some((n) => n.folderId === f.parentId);
+        }
+        return plan.mode === "deleteWorkspace" && f.workspaceId !== plan.targetId &&
+          folders.some((p) => p._id === f.parentId && p.workspaceId === plan.targetId);
+      });
+      const onDelete = plan.mode === "deleteFolder" ? "notes" : "folders";
       const res = await executeCascade(plan, plan.budget, {
+        delayedFolder: delayed ? { row: delayed, onDelete } : undefined,
         chainedRange: plan.mode === "deleteRangeFolders" || plan.mode === "deleteRangeNotes",
       });
+      if (delayed) observe("reach", onDelete === "notes" ? "trigger-adds-child" : "parent-trigger-adds-child");
       if (plan.mode === "deleteWorkspace" || plan.mode === "deleteFolder") {
         observe("reach", "row-delete");
       } else {
@@ -2418,6 +2486,8 @@ oracleProperty({
 // ---------------------------------------------------------------------------
 
 type MoveHistory = {
+  /** A folder's own delete trigger inserts its last child before the move. */
+  addLastChild?: boolean;
   base: WalkHistory;
   moveFromStep: number;
   movePick: number;
@@ -2429,6 +2499,7 @@ type MoveHistory = {
   maxFrames?: number;
 };
 type MovePlan = {
+  delayedFolder?: DriverOptions["delayedFolder"];
   plan: ResolvedPlan;
   move: { fromStep: number; pick: number; joinSweep?: boolean; partial?: boolean };
   maxFrames?: number;
@@ -2498,6 +2569,7 @@ oracleProperty({
     arbitrary: fc.record(
       {
         base: cleanHistoryArb,
+        addLastChild: fc.boolean(),
         moveFromStep: fc.integer({ min: 2, max: 6 }),
         movePick: fc.integer({ min: 0, max: 7 }),
         joinSweep: fc.boolean(),
@@ -2515,6 +2587,21 @@ oracleProperty({
     runs: 60,
     fixedSeeds: [606],
     constructed: [
+      {
+        name: "parent-moves-after-child-delete-trigger-adds-a-grandchild",
+        enters: ["moved-row"],
+        build: (): MoveHistory => ({
+          base: withBase({
+            folders: [
+              { ws: 0, parentIdx: -1, tag: 1 },
+              { ws: 1, parentIdx: 0, tag: 2 },
+            ],
+          }),
+          addLastChild: true,
+          moveFromStep: 3,
+          movePick: 0,
+        }),
+      },
       {
         name: "parent-folder-moved-while-its-child-is-queued",
         enters: ["moved-row", "moved-row-with-queued-descendants"],
@@ -2605,7 +2692,14 @@ oracleProperty({
   resolve: (h: MoveHistory): MovePlan => {
     // Small write budgets keep rows saved on the stack between steps.
     const plan = resolveHistory({ ...h.base, dropMidWalk: false });
+    // The new row only exists if its parent was deleted. It must be gone
+    // at completion, whether it arrived before or after the move.
+    const parent = h.addLastChild && plan.initial.folders.find((f) => f.parentId);
     return {
+      delayedFolder: parent ? {
+        row: { _id: "dir:trigger", workspaceId: "ws:1", parentId: parent._id, tag: 0 },
+        onDelete: "folders",
+      } : undefined,
       plan: { ...plan, budget: { ...plan.budget, writes: Math.min(plan.budget.writes, 3) } },
       move: {
         fromStep: h.moveFromStep,
@@ -2619,9 +2713,9 @@ oracleProperty({
   // Without a move the delete is the clean one. With one, the check restarts
   // this same rule from the database the driver saw right after the move.
   model: ({ plan }) => modelCleanDelete(plan),
-  driver: async ({ plan, move, maxFrames }, observe) => {
+  driver: async ({ plan, move, maxFrames, delayedFolder }, observe) => {
     try {
-      const res = await executeCascade(plan, plan.budget, { move, maxFrames });
+      const res = await executeCascade(plan, plan.budget, { move, maxFrames, delayedFolder });
       if (res.moved) observe("reach", "moved-row");
       if (res.moved && res.moved.queuedAbove > 0) {
         observe("reach", "moved-row-with-queued-descendants");

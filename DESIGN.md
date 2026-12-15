@@ -36,9 +36,9 @@ the reason are noted. Root order was settled with Mike (see below).
 import { defineCascade } from "@convex-dev/cascade-delete";
 import schema from "./schema";
 import { components, internal } from "./_generated/api";
-import { internalMutation } from "./functions"; // the app's trigger-wrapped builder
+import { internalMutation } from "./_generated/server";
 
-const rules = defineCascade(schema, {
+const rules = defineCascade(components.cascadeDelete, schema, {
   channels:  { workspaceId: "cascade" },
   messages:  { channelId: "cascade", authorId: "setNull" },
   reactions: { messageId: "cascade" },
@@ -47,7 +47,7 @@ const rules = defineCascade(schema, {
 });
 
 export const step = rules.step(internalMutation);
-export const cascade = rules.client(components.cascadeDelete, internal.cascade.step);
+export const cascade = rules.client(internal.cascade.step);
 ```
 
 - **Every field that holds an app table's id needs a rule** (Fable). The keys
@@ -134,7 +134,8 @@ Tables:
 Steps run through a Workpool nested in the component (both reviewers, and I
 agree). A scheduled mutation that dies on a limit is not retried, and its
 try/catch never runs, so a self-rescheduling chain would sit in "running"
-forever. Workpool's `onComplete` fires even then. It quarters `batchSize`
+forever. If the worker also dies, Workpool can take five minutes or more to
+recover it. When `onComplete` reports a failure, the job quarters `batchSize`
 (256, 64, 16, 4, 1), backs off and retries; the fifth failure in a row marks
 the job `failed` with the error. On success the batch size grows back slowly, which also copes with big
 documents and expensive triggers. A `gen` token stops two chains running for
@@ -149,11 +150,10 @@ the app's trigger-wrapped `ctx.db`.
    `gen` doesn't match.
 2. Re-read every saved row. A row frame remembers the reference that condemned
    it (`via`: field and parent id). If the row no longer points there, the app
-   moved it since the last step: drop its frame and every frame above it. Those
-   are its descendants, because a delete that joins a job is queued under the
-   stack, never between a row and its children, and brings only its ranges and
-   root rows (see overlapping deletes). A row that is gone keeps its
-   frame, so what was under it is still cleared. These re-reads are never
+   moved it since the last step. Drop its frame and queued descendants up to
+   the next root. A deleted descendant has its own cleanup root, so moving an
+   ancestor cannot discard children added by a trigger. A row removed by
+   another delete keeps its frame as well. These re-reads are never
    skipped and count toward the byte budget.
 3. Work the top frame while the budget lasts. The defaults are 128 writes,
    about 4 MiB read and about 2k range reads, and the write budget shrinks on
@@ -170,23 +170,25 @@ the app's trigger-wrapped `ctx.db`.
      rows and delete directly. No frames are pushed, so 200k messages cost no
      frames.
    - `cascade` into a **non-leaf table**: push a frame for the first child that
-     isn't already on the path, so the stack is always one chain of ancestors.
+     isn't already on the path. A deleted root breaks a cycle, so its direct
+     children can still be reached independently of any earlier path.
 
    A row read before another write in the same step is read again before it is
    written, because that write's triggers may have deleted or moved it.
-4. When every relation of a frame reads empty, the frame is finished: delete its
-   row if it still points at its parent (the root's row is already gone, see
-   root order) and pop it.
+   Finish the pass if the budget allows, then repeat it after any writes.
+   A trigger can put a child under the same parent on any of its relations.
+4. Once a pass finds no more work, delete the non-root row if it still points
+   at its parent. Replace the frame with a cleanup root in case that delete's
+   own trigger created children. Pop the frame once a pass needs no writes.
 5. `commitStep` adds to the counters, pops and pushes frames, and marks the job
    done when no frames are left. All of this is in the same transaction as the
    app deletes.
 
 **No cursors.** Every row a step handles is either deleted or patched out of
 `withIndex(field, eq(parentId))`, so "the first K rows" is always the work that
-remains and resume costs nothing. All three designs agreed on this. Fable's
-extra point: the transaction that deletes a parent has read every child range
-as empty, so OCC guarantees no concurrent insert is left orphaned. A design with
-cursors can't give that.
+remains. The final pass reads every child range. A concurrent insert that
+changes a range before this transaction commits causes a conflict. Once the
+frame is gone the app must avoid new references to the deleted parent.
 
 **Inline first step.** `cascade.delete` runs the first step with a small budget
 through `ctx.runMutation(step)`. That gives small and large deletes the same
@@ -202,8 +204,9 @@ is created and enqueued in the caller's transaction.
   `blocked`, naming the row and its blocker, with nothing undone; `retry`
   continues once it's cleared. Treat `blocked` as an ordinary state, and the
   load-time path check makes it opt-in.
-- **Inserts under a parent being deleted:** later steps sweep them up. An app
-  that keeps inserting keeps the job alive, so it should check `isDeleting`.
+- **Inserts under a parent being deleted:** the walker can pick them up while
+  the parent frame is still open. A trigger that keeps inserting can keep a
+  job alive forever. Check that the parent still exists before linking to it.
 - **Diamonds:** whichever path reaches a row first deletes it, and the other
   range no longer contains it.
 - **Cycles** (self-referencing folders, A ↔ B): see root order. A row already
@@ -217,7 +220,8 @@ is created and enqueued in the caller's transaction.
   frames are queued under the job's stack, so the work in progress finishes
   first, and it is told the job's real state (`running`, `blocked` or
   `failed`). A stopped job still takes joins, so a cron keeps adding ranges to
-  a job that stays `blocked`; `resume` runs them and `cancel` drops them. The same happens when a job for the key
+  a job that stays `blocked`. After clearing the hold, `retry` runs them.
+  Calling `cancel` drops them. The same happens when a job for the key
   appears during the caller's inline step (a trigger started one): the counts
   of that step are added to the job, and so are its ranges and root rows. The
   child rows it had saved under a root are left out, because the root finds
@@ -290,12 +294,11 @@ every level and a blocked job leaves children pointing at nothing).
    half-way. The load-time path check and the exhaustive rule (which makes
    `noAction` a deliberate choice) are the guard; watch what agents actually
    write.
-2. **Budget blindness.** A step counts the bytes of the documents it reads
-   itself, but it can't measure a trigger's reads or writes (convex-helpers
-   Triggers reads the row once more for a delete and twice for a patch, which
-   the 4 MiB budget leaves room for), so pacing still
-   relies on Workpool catching failures and shrinking the batch size. Heavy triggers will waste a few failed steps before the size
-   settles.
+2. **Trigger cost.** The walker estimates its own reads. Convex exposes actual
+   usage through `ctx.meta.getTransactionMetrics()`, but the walker doesn't
+   use that to pace triggers. A hard limit can abort the inline call or tie
+   up a background worker until recovery. A single expensive trigger can
+   exceed the limit even at batch size one.
 3. **A raw `ctx.db.delete` skips everything where the guard isn't installed.**
    `cascade.wrapDB` and the lint rule now catch it, but only in mutations
    built with the wrapped builders and in files the linter sees, so the
