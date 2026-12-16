@@ -78,12 +78,26 @@ const { jobs, running, blocked, failed, activeCount } = useCascadeJobs(
 The same Workpool machinery sweeps index ranges from a cron. One job runs per table, index and set of `q.eq(...)` values: an overlapping run joins it, and its bounds are added to that job, so a newer cutoff is never lost. Sweeps whose `q.eq(...)` values differ (one user's rows, another's) each get their own job:
 
 ```ts
-// convex/events.ts
+// convex/events.ts, run from crons.ts
+import { internalMutation } from "./functions";
+import { cascade } from "./cascade";
+
+const DAY = 86_400_000;
+
 export const purgeOld = internalMutation({
   args: {},
-  handler: async (ctx) =>
-    await cascade.deleteRange(ctx, "events", "by_at", (q) =>
-      q.lt("at", Date.now() - 30 * 24 * 60 * 60 * 1000),
-    ),
+  handler: async (ctx) => {
+    const result = await cascade.deleteRange(ctx, "events", "by_at", (q) =>
+      q.lt("at", Date.now() - 30 * DAY),
+    );
+    if (result.status === "failed" && result.jobId) {
+      await cascade.retry(ctx, result.jobId);
+      return { ...result, status: "running" as const };
+    }
+    return result;
+  },
 });
 ```
+
+The cron retries a failed job once per tick. Monitor repeated failures.
+If a job is `blocked`, clear the blocking reference before retrying it.

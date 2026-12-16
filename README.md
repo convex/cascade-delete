@@ -12,6 +12,8 @@ for TTL clean-up from a cron.
 
 ## Install
 
+Use Convex 1.47.0 or later in the 1.x series. Workpool requires it for background jobs.
+
 ```sh
 npm install @convex-dev/cascade-delete
 ```
@@ -32,7 +34,7 @@ export default app;
 // convex/cascade.ts
 import { defineCascade } from "@convex-dev/cascade-delete";
 import { components, internal } from "./_generated/api";
-import { internalMutation } from "./_generated/server"; // or your trigger-wrapped one
+import { internalMutation } from "./_generated/server";
 import schema from "./schema";
 
 const rules = defineCascade(components.cascadeDelete, schema, {
@@ -55,9 +57,12 @@ export const cascade = rules.client(internal.cascade.step);
   line to add.
 - `setNull` works on `v.optional(v.id(...))` (the field is removed) and
   `v.union(v.id(...), v.null())` (it's set to `null`).
-- Build `step` with the same `internalMutation` the rest of your app uses. If
-  you use convex-helpers `Triggers`, that's the wrapped one, so aggregates and
-  counts stay right for every document the cascade deletes.
+- Build `step` with `internalMutation`. If you use Triggers, follow the
+  [wrapper example](#runtime-guard-cascadewrapdb) below.
+- Check permission to delete the **whole tree** in the calling mutation.
+  Keep row-level read filters off `step`, including its first batch. A filter
+  can hide children and the step can report `done` with those rows still there.
+  Background steps have no signed-in user. Their triggers must work without one.
 - A field that holds ids any other way than one `v.id` (an array of ids, a
   union of different tables or types, ids nested in an object, array or
   record) only takes `"noAction"`. Convex can't index into those, so the
@@ -114,13 +119,18 @@ or `failed` here means the job is waiting for `cascade.retry` or
 Your app keeps running between batches, and the delete checks again before
 each write:
 
-- A document added under the parent is deleted too.
+- While the walker is clearing a parent, it also clears children added by
+  triggers, even on a relation it already checked. Once it finishes that
+  parent it won't go back. Avoid writing new references to a deleted row.
+  A trigger that replaces every row the walker deletes can keep a job
+  running forever.
 - A document moved to another parent before the delete reaches it is left
   alone, with everything under it.
 - A trigger that deletes or moves a document the delete was about to handle
   doesn't break it.
-- Large documents make a batch smaller, not fail: a batch stops once it has
-  read about 4 MiB.
+- The walker budgets about 4 MiB of reads per batch. The calling mutation and
+  triggers share the transaction limits with it. Split large, unrelated
+  deletes across mutations so their first batches don't all share one limit.
 - A document whose own `restrict` field points at itself doesn't block its
   own delete.
 
@@ -138,6 +148,24 @@ The edges of that, which [DESIGN.md](./DESIGN.md) covers in full:
 - A path of very large documents (each close to 1 MiB, dozens deep) can use
   the whole 4 MiB re-checking itself, which slows the delete to a document a
   batch.
+- A `restrict` check looks at the rows present when it runs. A row scheduled
+  for deletion through a different relation can still block it. Table order
+  can affect which relation runs first. Clear such a reference explicitly
+  before deleting the parent.
+- Keep trigger work bounded. For example, update a count by one instead of
+  reading every message to count them again. A limit hit in the first batch
+  rolls back the call before a job exists. In the background, Workpool can
+  take five minutes or more to recover a lost worker. If all four workers
+  stall, other jobs wait too.
+- Canceling a row delete is permanent. The root is already gone, so calling
+  delete again can return `skipped` and leave children behind. To finish a
+  failed or blocked job, fix the cause and retry it instead.
+- Jobs store the function handle for `step`. If you move it, keep the old
+  export until existing jobs finish.
+- Before restoring a tree, stop any job still deleting it. Restoring a root
+  with the same ID won't stop its job from clearing the restored children.
+  After a backup restore, check that running jobs still advance. If scheduled work is missing, inspect the
+  nested Workpool's recovery tools before starting more jobs.
 
 Progress, from your own query (so you do your own auth checks):
 
@@ -149,6 +177,9 @@ export const deleteStatus = query({
 // → { state: "running" | "blocked" | "failed" | "canceled" | "done",
 //     deleted, nulled, byTable, blockedBy?, error? }
 ```
+
+If you have a job ID, use `await cascade.status(ctx, jobId)` after checking
+that the caller may see that job.
 
 ## React hooks (`@convex-dev/cascade-delete/react`)
 
@@ -260,16 +291,24 @@ export const internalMutation = customMutation(
 );
 ```
 
-When using `convex-helpers` `Triggers`, keep `triggers` in its own
-`convex/triggers.ts` file so `cascade.ts` and `functions.ts` don't form an
-import cycle (see `example/convex/`).
-
-`cascade.delete` also works when a wrapper passes on only `db`, as the
-row-level-security pattern does:
+Define `triggers` in `convex/triggers.ts`. In `convex/cascade.ts`, replace
+the original `step` declaration with the following. Keep the import of
+`internalMutation` from `./_generated/server`. Importing it from
+`./functions` here would create a cycle because that module imports `cascade`.
 
 ```ts
-customCtx((ctx) => ({ db: wrapDatabaseWriter(ctx, cascade.wrapDB(ctx).db, rules) }));
+import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
+import { triggers } from "./triggers";
+
+const stepInternalMutation = customMutation(
+  internalMutation,
+  customCtx((ctx) => triggers.wrapDB(rules.wrapDB(ctx))),
+);
+export const step = rules.step(stepInternalMutation);
 ```
+
+Ordinary app mutations can return only `{ db }` from a row-level security
+wrapper. Use the unfiltered builder above for the cascade itself.
 
 The cascade step finds the guard through `db.normalizeId`, which convex-helpers'
 wrappers pass down. A wrapper of your own that passes on only `db` has to do the
@@ -334,6 +373,10 @@ export default [
   ...cascadePlugin.configs.recommended,
 ];
 ```
+
+Run `npx eslint convex` from each app directory in CI. If you set
+`functions` in `convex.json`, pass that directory instead of `convex`.
+Framework lint commands can skip the functions folder.
 
 The `no-direct-delete` rule reports a direct delete of a table that has ON
 DELETE rules pointing at it: `ctx.db.delete("workspaces", id)`,
@@ -523,14 +566,28 @@ cascadeTest.register(t); // registers both cascade and its nested workpool
 
 ```ts
 // convex/events.ts, run from crons.ts
+import { internalMutation } from "./functions";
+import { cascade } from "./cascade";
+
+const DAY = 86_400_000;
+
 export const purgeOld = internalMutation({
   args: {},
-  handler: async (ctx) =>
-    await cascade.deleteRange(ctx, "events", "by_at", (q) =>
+  handler: async (ctx) => {
+    const result = await cascade.deleteRange(ctx, "events", "by_at", (q) =>
       q.lt("at", Date.now() - 30 * DAY),
-    ),
+    );
+    if (result.status === "failed" && result.jobId) {
+      await cascade.retry(ctx, result.jobId);
+      return { ...result, status: "running" as const };
+    }
+    return result;
+  },
 });
 ```
+
+The cron retries a failed job once per tick. Monitor repeated failures.
+If a job is `blocked`, clear the blocking reference before retrying it.
 
 Each matched document is deleted with its rules applied. One job runs per
 table, index and set of `q.eq(...)` values. If one is still going, the call

@@ -200,13 +200,17 @@ export function defineCascade<S extends SchemaDefinition<GenericSchema, boolean>
      * `internalMutation` so triggers (convex-helpers `Triggers`, aggregates)
      * see every delete. Export it from the same file as `rules.client`.
      */
-    step(internalMutation: (def: any) => any): StepMutation {
-      return internalMutation({
+    step(internalMutation: (def: any) => RegisteredMutation<"internal", any, any>): StepMutation {
+      const step = internalMutation({
         args: vStepArgs,
         returns: vStepResult,
         handler: (ctx: GenericMutationCtx<GenericDataModel>, args: StepArgs) =>
           runStep(ctx, component, plan, args),
       });
+      if (!step.isInternal) {
+        throw new Error("Build the cascade step with internalMutation, including any trigger wrapper.");
+      }
+      return step;
     },
     /** What the rest of your code calls: delete, deleteRange, status... */
     client(step: StepRef) {
@@ -376,8 +380,9 @@ export class Cascade<DM extends GenericDataModel> {
    * in batches. For TTL clean-up, call it from a cron:
    *
    * ```ts
-   * await cascade.deleteRange(ctx, "events", "by_createdAt",
+   * const result = await cascade.deleteRange(ctx, "events", "by_createdAt",
    *   (q) => q.lt("createdAt", Date.now() - 30 * DAY));
+   * if (result.status === "failed" && result.jobId) await cascade.retry(ctx, result.jobId);
    * ```
    *
    * One job at a time sweeps a table and index with the same `q.eq(...)`

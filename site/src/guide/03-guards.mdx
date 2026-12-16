@@ -19,8 +19,19 @@ export const triggers = new Triggers<DataModel>();
 
 ```ts
 // convex/cascade.ts
+import { defineCascade } from "@convex-dev/cascade-delete";
+import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
+import { components, internal } from "./_generated/api";
+import {
+  internalMutation as rawInternalMutation,
+  type MutationCtx,
+} from "./_generated/server";
+import schema from "./schema";
+import { triggers } from "./triggers";
+
 const rules = defineCascade(components.cascadeDelete, schema, { /* ... */ });
 
+/** Shared ctx wrapper so wrapper order lives in one place (triggers outside guard). */
 export function wrapMutationCtx<Ctx extends MutationCtx>(ctx: Ctx): Ctx {
   return triggers.wrapDB(rules.wrapDB(ctx));
 }
@@ -33,6 +44,11 @@ export const cascade = rules.client(internal.cascade.step);
 
 ```ts
 // convex/functions.ts
+import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
+import {
+  internalMutation as rawInternalMutation,
+  mutation as rawMutation,
+} from "./_generated/server";
 import { wrapMutationCtx } from "./cascade";
 
 export const mutation = customMutation(rawMutation, customCtx(wrapMutationCtx));
@@ -45,7 +61,7 @@ export const internalMutation = customMutation(
 - Direct `ctx.db.delete(...)` (both 1-arg and 2-arg) and `ctx.db.table(name).delete(id)` on any protected parent table throw `DirectDeleteError` pointing to `cascade.delete(...)`.
 - Leaf tables and `"noAction"` targets continue allowing normal `ctx.db.delete(...)`.
 - `cascade.step` authorizes each of its own deletes for that one delete only, before triggers run, so triggers fire on every cascade delete while remaining guarded against bypassing cascade themselves.
-- `cascade.delete` also works when a wrapper passes on only `db` (the row-level-security pattern), as long as that wrapper forwards `db.normalizeId`, which convex-helpers' wrappers do. If it doesn't, `cascade.delete` throws an error that says so.
+- Check that the caller may delete the whole tree before calling `cascade.delete`. Use row-level read filters only in the calling mutation. The internal `step` must see all children or it may report `done` while hidden children remain. Background triggers run without a signed-in user.
 - `DirectDeleteError` is a `ConvexError`, so `isDirectDeleteError(err)` recognizes it in the mutation that threw it and after `ctx.runMutation`. A direct delete is a bug in your code, so the detail stays on the server: the message (in your function logs) names the table and its rules, and `err.table` and `err.relations` are on the `DirectDeleteError` instance in the function that made the delete. The only data that leaves the function is `{ kind: "@convex-dev/cascade-delete:directDelete" }`, with no table, field or action names. That, and Convex's redacted `Server Error` message, is all a client in production sees. In browser code check `error.data?.kind` against that string; in Convex functions use `isDirectDeleteError(err)`.
 - The guard is a safety net against mistakes, not a security boundary: code in the same deployment that sets out to get past it can.
 
@@ -53,7 +69,7 @@ export const internalMutation = customMutation(
 
 ## ESLint plugin (`@convex-dev/cascade-delete/eslint`)
 
-Zero-dependency ESLint flat-config plugin that flags accidental `ctx.db.delete(...)` calls on protected tables before runtime:
+Run `npx eslint convex` in each app in CI. If `convex.json` sets `functions`, lint that directory instead. Framework lint commands can skip the functions folder. Add the plugin to your flat config to catch accidental deletes on protected tables.
 
 ```js
 // eslint.config.js

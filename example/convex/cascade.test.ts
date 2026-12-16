@@ -238,6 +238,30 @@ describe("big deletes", () => {
     expect(await counts(t)).toMatchObject({ workspaces: 0, users: 0, events: 0 });
   });
 
+  test("a trigger refills an earlier setNull relation and the same cascade relation", async () => {
+    const t = initConvexTest();
+    const a = await t.mutation(internal.seed.workspace, {
+      name: "a", users: 1, channels: 0, messagesPerChannel: 0,
+    });
+    const other = await t.run(async (ctx) => {
+      const workspaceId = await ctx.db.insert("workspaces", { name: "keep" });
+      const channelId = await ctx.db.insert("channels", { name: "keep", workspaceId });
+      await ctx.db.insert("events", { kind: "original", at: 0, userId: a.userIds[0] });
+      return channelId;
+    });
+    testHooks.onEventDelete = async (ctx, event) => {
+      if (event.kind !== "original") return;
+      await ctx.db.insert("messages", { body: "audit", channelId: other, authorId: event.userId });
+      await ctx.db.insert("events", { kind: "audit", at: 1, userId: event.userId });
+    };
+    const result = await t.mutation(api.workspaces.remove, { id: a.workspaceId });
+    expect(result).toMatchObject({ status: "done", nulled: 1, byTable: { events: 2 } });
+    const message = await t.run((ctx) => ctx.db.query("messages").unique());
+    expect(message?.body).toBe("audit");
+    expect(message).not.toHaveProperty("authorId");
+    expect((await counts(t)).events).toBe(0);
+  });
+
   test("rows added under a parent mid-delete are swept up too", async () => {
     const t = initConvexTest();
     const a = await t.mutation(internal.seed.workspace, {
@@ -652,6 +676,32 @@ describe("deleteRange (TTL)", () => {
     expect(again.jobId).toBe(r.jobId);
     await settle(t);
     expect((await counts(t)).events).toBe(7);
+  });
+
+  test("the next expiry cron resumes a failed sweep and includes the new cutoff", async () => {
+    const t = initConvexTest();
+    const day = 86_400_000;
+    const { userIds } = await t.mutation(internal.seed.workspace, {
+      name: "old", users: 1, channels: 0, messagesPerChannel: 0,
+      eventsPerUser: 150, eventsAt: Date.now() - 40 * day,
+    });
+    const first = await t.mutation(internal.events.purgeOld, {});
+    expect(first.status).toBe("running");
+    testHooks.onEventDelete = async () => { throw new Error("temporary outage"); };
+    await settle(t);
+    const jobId = first.jobId!;
+    const status = () => t.query(components.cascadeDelete.jobs.status, { jobId });
+    expect((await status())?.state).toBe("failed");
+    delete testHooks.onEventDelete;
+    await t.run((ctx) => ctx.db.insert("events", {
+      kind: "newly expired", userId: userIds[0], at: Date.now() - 29.5 * day,
+    }));
+    vi.setSystemTime(Date.now() + day);
+    const next = await t.mutation(internal.events.purgeOld, {});
+    expect(next).toMatchObject({ jobId, status: "running" });
+    await settle(t);
+    expect((await status())?.state).toBe("done");
+    expect((await counts(t)).events).toBe(0);
   });
 
   test("a later run with a newer cutoff joins the sweep and its rows go too", async () => {

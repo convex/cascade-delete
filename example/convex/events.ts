@@ -7,8 +7,16 @@ const DAY = 24 * 60 * 60 * 1000;
 /** TTL: drop events older than 30 days. crons.ts runs this hourly. */
 export const purgeOld = internalMutation({
   args: {},
-  handler: async (ctx) =>
-    await cascade.deleteRange(ctx, "events", "by_at", (q) => q.lt("at", Date.now() - 30 * DAY)),
+  handler: async (ctx) => {
+    const result = await cascade.deleteRange(ctx, "events", "by_at", (q) =>
+      q.lt("at", Date.now() - 30 * DAY),
+    );
+    if (result.status === "failed" && result.jobId) {
+      await cascade.retry(ctx, result.jobId);
+      return { ...result, status: "running" as const };
+    }
+    return result;
+  },
 });
 
 /** Drops the messages nobody is the author of any more. */

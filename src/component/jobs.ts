@@ -99,8 +99,8 @@ export const commit = mutation({
 });
 
 /**
- * Workpool calls this after every step, even one that died on a limit (when
- * the step's own code never got to run its catch). Success queues the next
+ * Workpool reports the result here. If a transaction limit also kills the
+ * worker, this can wait for Workpool's recovery scan. Success queues the next
  * step and grows the batch size back by half. Failure quarters the batch size
  * (256 → 64 → 16 → 4 → 1) and backs off; the fifth failure in a row
  * (MAX_FAILURES), by then at batch size 1, marks the job failed.
