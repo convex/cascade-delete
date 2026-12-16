@@ -31,12 +31,18 @@ the reason are noted. Root order was settled with Mike (see below).
 
 ## App-facing API
 
+This example uses [the app's triggers](./example/convex/triggers.ts).
+Wrap the generated internal mutation here so the step runs the same triggers
+as app mutations without importing `./functions` back into `./cascade`.
+
 ```ts
 // convex/cascade.ts
 import { defineCascade } from "@convex-dev/cascade-delete";
-import schema from "./schema";
+import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
 import { components, internal } from "./_generated/api";
-import { internalMutation } from "./_generated/server";
+import { internalMutation as rawInternalMutation } from "./_generated/server";
+import schema from "./schema";
+import { triggers } from "./triggers";
 
 const rules = defineCascade(components.cascadeDelete, schema, {
   channels:  { workspaceId: "cascade" },
@@ -46,7 +52,12 @@ const rules = defineCascade(components.cascadeDelete, schema, {
   auditLogs: { actorId: "noAction" },        // explicit opt-out
 });
 
-export const step = rules.step(internalMutation);
+const stepInternalMutation = customMutation(
+  rawInternalMutation,
+  customCtx((ctx) => triggers.wrapDB(rules.wrapDB(ctx))),
+);
+
+export const step = rules.step(stepInternalMutation);
 export const cascade = rules.client(internal.cascade.step);
 ```
 
@@ -247,9 +258,9 @@ is created and enqueued in the caller's transaction.
   one unit of work and stops, so the delete crawls. If the loaded frames
   together pass Convex's 16 MiB read limit (64 rows of 300 KB would), the
   step fails every time and the job ends `failed`.
-- **Triggers:** they fire on every write because the step uses the app's
-  builder. A trigger that does `(await ctx.db.get(parentId))!` will break
-  whenever a parent goes before its children. The docs will say to guard it.
+- **Triggers:** the step must use the trigger wrapper for cascade writes to
+  fire triggers. A child trigger must handle a missing parent because the
+  first transaction deletes the root before its children.
 - **Cancel:** sets the state and bumps `gen`. Rows already deleted stay deleted.
 
 ## Left out of v0.1
