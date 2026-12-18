@@ -14,15 +14,15 @@
     "react-dom": "^19.2.0"
   },
   "devDependencies": {
-    "@mdx-js/rollup": "^3.1.0",
-    "@shikijs/rehype": "^3.0.0",
-    "@types/mdx": "^2.0.13",
-    "@types/react": "^19.2.0",
-    "@types/react-dom": "^19.2.0",
-    "@vitejs/plugin-react": "^6.0.0",
-    "remark-gfm": "^4.0.0",
-    "shiki": "^3.0.0",
-    "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "vite": "^8.4.0"
+    "@mdx-js/rollup": "3.1.1",
+    "@shikijs/rehype": "3.23.0",
+    "@types/mdx": "2.0.14",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "remark-gfm": "4.0.1",
+    "shiki": "3.23.0",
+    "typescript": "npm:@typescript/typescript6@6.0.2",
+    "vite": "8.4.2"
   }
 }
