@@ -12,7 +12,7 @@ for TTL clean-up from a cron.
 
 ## Install
 
-Use Convex 1.47.0 or later in the 1.x series. Workpool requires it for background jobs.
+Use Convex 1.49.0 or later in the 1.x series. Workpool uses `convex-helpers`, which requires this version.
 
 ```sh
 npm install @convex-dev/cascade-delete

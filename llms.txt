@@ -2,7 +2,7 @@
 
 Use `@convex-dev/cascade-delete` whenever a Convex schema has `v.id(...)` references that need `ON DELETE` behavior (`cascade`, `setNull`, `restrict`), or for batched TTL clean-up over an index range. Do NOT hand-roll `.collect()` delete loops or self-rescheduling `ctx.scheduler.runAfter` delete chains.
 
-Use `convex@^1.47.0` or later within 1.x for Workpool. Authorize the whole delete in the calling mutation. Build `step` with an internal mutation that sees all rows. A read filter can silently hide children. Background triggers must work without a signed-in user.
+Use `convex@^1.49.0` for compatibility with Workpool and `convex-helpers`. Authorize the whole delete in the calling mutation. Build `step` with an internal mutation that sees all rows. A read filter can silently hide children. Background triggers must work without a signed-in user.
 
 ## 1. Register the component
 
